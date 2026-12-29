@@ -195,6 +195,57 @@ execution. Promote a kernel only after representative same-machine runs establis
 a useful, repeatable signal and its added release runtime is justified. A future
 promotion must update the shared measurement plan and its coverage tests together.
 
+### Comparing la-stack versions
+
+The manual `realization_validation` target keeps the Criterion IDs from
+[#727](https://github.com/acgetchell/delaunay/issues/727). Its `exact727`
+cases measure five public operations in each dimension from 2D through 5D.
+Include the existing periodic scan for 21 cases in all.
+
+| Case | Timed work | Check before timing |
+|---|---|---|
+| `prefix_axis`, `prefix_dense` | Insert the origin and D − 1 axis vectors, optionally shifted by 0.1 | D vertices and no published simplex. |
+| `active_set` | Intersect a unit simplex with a collapsed simplex | The witness includes all first labels and a nonshared second label. |
+| `insphere` | Classify the opposite corner of the unit cube | The distinct query lies exactly on the sphere. |
+| `center` | Recover a circumcenter when a squared edge length rounds to one | A height of 2⁻²⁸ yields a final center coordinate of 2⁻²⁹. |
+| `periodic_property_validation/t2_7v` | Scan the seven-vertex T² quotient for empty-sphere violations | The triangulation passes all five validation levels. |
+
+Rank checks start at vertex three, so the two 2D prefixes are controls.
+Run the fixture checks first. Save the baseline before changing la-stack,
+then compare on the same machine with the same compiler and harness. Use a
+fresh baseline name for each comparison. The ignored `benches/results`
+directory keeps Criterion data across `cargo clean`.
+
+```bash
+cases='exact727/|periodic_property_validation/t2_7v'
+cargo bench --locked --profile perf --bench realization_validation -- "$cases" --test
+
+CRITERION_HOME="$PWD/benches/results/la-stack" \
+  cargo bench --locked --profile perf --bench realization_validation -- "$cases" \
+  --noplot --warm-up-time 0.5 --measurement-time 1.5 --sample-size 30 --save-baseline la-stack-0.6.1
+
+# After updating la-stack and the lockfile
+CRITERION_HOME="$PWD/benches/results/la-stack" \
+  cargo bench --locked --profile perf --bench realization_validation -- "$cases" \
+  --noplot --warm-up-time 0.5 --measurement-time 1.5 --sample-size 30 --baseline la-stack-0.6.1
+```
+
+These diagnostics measure the cost to Delaunay callers, including exact
+coordinate assembly and result handling. They stay outside the release plan.
+
+The [#727 follow-up measurements](../docs/archive/performance/la_stack_exact_geometry.md#circumcenter-and-measure-recovery)
+use the same four `exact727/center` cases and 16 ordinary and thin simplex
+cases from `math_kernels`. Eight additional `math/geometry/recovery` cases
+cover partial loss of a squared height, LU overflow, oversized and subnormal
+triangle areas, and 4D Gram determinant range loss. Each checks an analytic
+answer before timing. Use this filter to include all 24 math cases when
+comparing future versions.
+
+```bash
+geometry='^math/geometry/((thin_)?axis_simplex/(volume/[234]d|facet_measure/3d|circumradius/[2345]d)$|recovery/)'
+cargo bench --locked --profile perf --bench math_kernels -- "$geometry" --test
+```
+
 ### Targeted Math Kernels
 
 ```bash
@@ -213,20 +264,18 @@ cargo bench --profile perf --bench math_kernels -- --baseline before --noplot
 ```
 
 `math_kernels` defaults to 30 samples, one second of warm-up, and two seconds of
-measurement per case; Criterion CLI overrides remain available. Its 170 cases
-are investigations, not new performance claims. Use the same filter, profile,
+measurement per case. Criterion CLI overrides remain available. Use the same filter, profile,
 hardware, and sampling settings before and after an implementation change.
 `just bench-compile` includes this target in the ordinary benchmark compile
 gate; `just bench all` runs it with the broader suite. No new release command or
 saved-baseline suite alias is needed.
 
-The orientation setup checks the actual `la-stack` determinant/error-bound
-decision on the same homogeneous matrix used by `simplex_orientation`.
-Well-conditioned 2D-3D cases must use the filter; 4D-5D are exact-path references
-because their homogeneous matrices exceed the direct filter's 4×4 limit. Both cancellation
-and zero cases must require exact arithmetic. This measures ordinary exact
-orientation separately from SoS, whose nonzero symbolic ordering has its own
-existing benchmark.
+The orientation setup checks both `Matrix::det_sign_exact()` and
+`simplex_orientation` against analytical signs. The direct determinant API
+certifies well-conditioned cases through 4D (order five). It can also certify
+the 4D cancellation fixture after exact replay. That certificate alone cannot
+identify the internal path taken by the sign API. The 5D cases require exact
+integer arithmetic. SoS has its own benchmark for symbolic ordering.
 
 Geometry fixtures cover 2D-6D with axis lengths `(1, ..., 1, h)` and `h = 1` or
 `h = 1/1024`. Volume, opposite-origin facet measure, total boundary measure,
@@ -271,23 +320,28 @@ operations abort on error so a failed path cannot silently publish a fast result
 | `checkpoint_serialization.rs` | Scalar and nested manifest and JSON writes, scalar reload | 64-vertex 2D owner | <1 min | Checkpoint tuning |
 | `ci_performance_suite.rs` | Public workflow regression contract | Calibrated 2D-5D canaries | ~5-10 min | CI, baselines, `just performance-local` |
 | `circumsphere_containment.rs` | Circumsphere predicates and solves | 2D-5D predicates, 3D LU/exact solves | ~5 min | Predicate/circumcenter tuning |
-| `cold_path_predicates.rs` | Track predicate paths | Hot, centered, and certified exact cases in 2D-5D | ~2-5 min | Predicate tuning |
+| `cold_path_predicates.rs` | Track predicate paths | Hot, centered, exact and robust 2D–5D cases, 7D distance fallback | Manual | Predicate tuning |
+| `coordinate_workflows.rs` | Parse, hash, quantize, wrap and deduplicate coordinates | 2D–5D, including tiny distances | Manual | Preprocessing |
+| `hilbert_ordering.rs` | Bound parsing, indices, permutations and sorting | 2D–5D, fixed and runtime bounds | Manual | Hilbert ordering |
 | `delaunay_repair.rs` | Flip-based Delaunay repair plus transaction-pressure cases | 2D-5D repair-convergent fixtures | ~2-5 min | Repair tuning |
 | `pachner_stress.rs` | Unified Pachner move API stress | Accepted 4D microcases plus forward/inverse round trips | Manual | Pachner move workflow tuning |
 | `pl_manifold_repair.rs` | Over-shared facet and targeted topology repair | 2D/3D synthetic repair fixtures | <1 min | PL-manifold repair tuning |
 | `construction_scaling.rs` | Construction scaling | Original profiling scales | Hours; filter explicitly | Manual only |
 | `memory_footprint.rs` | RSS and allocations | Original profiling scales | Hours; filter explicitly | Manual only |
+| `mutation_workflows.rs` | Construction, insertion, deletion and Pachner proposals | Planar meshes and T^2 | Manual | Mutation and validation costs |
+| `repair_workflows.rs` | Ridge handles, single-flip repair and quotient construction | 3D triangular bipyramid and T^3 | Manual | Repair and facet search |
 | `traversal.rs` | Neighbor and element traversal | Original profiling scales | Filter explicitly | Manual only |
 | `validation_components.rs` | Validation layer costs | Ordinary/adversarial 2D–5D | Filter explicitly | Manual only |
 | `circumsphere_queries.rs` | Batched circumsphere queries | 3D 1k/10k/30k | Filter explicitly | Manual only |
 | `hull_queries.rs` | Boundary and hull extraction, snapshot certification | 3D 10k and small 2D–6D fixtures | Filter explicitly | Manual only |
 | `insertion_rollback.rs` | Rejected public insertion and rollback | 3D conflict predicate, 16 and 128 vertices | <1 min | Insertion rollback tuning |
-| `realization_validation.rs` | Level 4 validation and periodic Level 5 reports | Realistic/near-degenerate 2D-5D; periodic T^2 | ~1-5 min | Validation tuning |
+| `realization_validation.rs` | [Exact geometry](#comparing-la-stack-versions) and validation | 2D–8D and periodic T^2 | ~1-8 min | Manual tuning |
 | `delete_vertex.rs` | Vertex deletion and rollback cost | 2D/3D seeded cases; 4D/5D inverse-k1; 2D-5D rollback | ~1-5 min | Vertex deletion |
 | `locate.rs` | Point-location facet-walk latency (no-hint vs exact-hint) | 2D-5D fixed cases | ~1-3 min | Locate/walk tuning |
-| `math_kernels.rs` | Geometry and topology kernels | 170 cases: geometry 2D-6D, others 2D-5D | Several minutes | Manual kernel investigations |
+| `math_kernels.rs` | Geometry and topology kernels | 180 cases, geometry 2D–6D, others 2D–5D | Several minutes | Manual kernel investigations |
 | `tds_clone.rs` | Owner clone and topology-view cost | Deterministic 2D-5D triangulations | ~1-3 min | Rollback and incidence baselines |
 | `topology_guarantee_construction.rs` | Cost of PL-manifold validation audit cadences | 2D-5D construction cases | ~45-60 min | Manual topology policy work |
+| `topology_workflows.rs` | Adjacency, incidence, links and policy decisions | 2D four-triangle fan | Manual | Query and storage costs |
 
 ### Checkpoint Serialization Workload Identity
 
@@ -606,15 +660,78 @@ cargo bench --profile perf --bench cold_path_predicates -- --noplot
 
 `cold_path_predicates.rs` tracks the fast filter and exact fallback paths used
 by `insphere`, `insphere_lifted`, and their orientation predicates. Orientation
-uses a determinant error bound through D = 3 and an exact integer determinant
+uses a determinant error bound through D = 4 and an exact integer determinant
 otherwise. In-sphere uses query-relative interval filtering through D = 6 and
-an exact rational fallback. The hot group uses well-separated random queries. The
-historically named `near_boundary` group samples around the circumsphere center
-and remains only for saved-baseline compatibility; it does not establish exact
-fallback. The `exact_fallback` group validates known cospherical 2D-4D fixtures
-before timing them, making it the benchmark's correctness-certified Stage-2
-signal. The 5D hot group requires exact orientation, but its in-sphere interval
-filter can still succeed.
+an exact rational fallback. The 5D hot group requires exact orientation, but its
+in-sphere interval filter can still succeed.
+
+Before timing, the `hot` group checks both predicates on 10,000 seeded queries
+per dimension against the known sphere of the unit simplex. The `exact_fallback`
+group verifies that the opposite unit-cube corner is on that sphere in 2D-5D.
+Use this group to measure Stage 2. The historical `near_boundary` group samples
+around the circumsphere center for saved-baseline compatibility and does not
+establish exact fallback.
+
+The `kernels` group exercises the adaptive and robust kernels on regular and
+degenerate inputs. A separate 7D case reaches the distance fallback beyond the
+exact dispatch limit. The [Rust 1.101.0 predicate pilot](../docs/archive/performance/rust_1_101_hints/README.md#predicate-pilot)
+compares compiler hints on the hot and exact in-sphere paths in 2D–5D.
+
+## Isolated compiler hints
+
+The [compiler hint study](../docs/archive/performance/rust_1_101_hints/README.md)
+compares production builds with one hint added or removed. The
+[original evidence](../docs/archive/performance/rust_1_101_hints/evidence.zip)
+includes the per-site measurements and exact Criterion case names. To check
+the fixtures before timing them, run the following command.
+
+```bash
+cargo bench --locked --profile perf --bench cold_path_predicates \
+  --bench coordinate_workflows --bench hilbert_ordering --bench topology_workflows \
+  --bench mutation_workflows --bench repair_workflows --bench math_kernels -- --test
+```
+
+For timing, select one target and an exact case from the archived workload
+CSVs. Keep inputs, the harness and the profile fixed across builds. The
+`duplicate`, `reject` and `reject_collinear_2d` cases check a specific
+rejection. Compare those timings only with the same rejection. The
+`tiny_center_2d` case requires a successful circumcenter even though the
+squared edge length underflows.
+
+## Call frequencies
+
+Use the optional `count-calls` feature for a separate profiling pass. For
+example, run the following from the repository root and repeat for 3, 4 and 5.
+
+```bash
+cargo bench --locked --profile perf --features count-calls \
+  --bench construction_scaling -- --count-calls=2
+```
+
+The flag runs one seeded workflow and writes CSV to stdout. It bypasses
+Criterion sampling. The workflow builds a mesh from 24 points, inserts
+another point, validates all five levels, then evaluates normalized volume
+and radius ratio on every simplex. Each phase starts with fresh counters.
+The seed comes from the [profiling fixtures](common/profiling_fixtures.rs).
+Record the seed, dimension, revision and final simplex count with the data.
+Counts are per operation, including nested calls and failed attempts. The
+bucket records the operation's own dimension. A 5D mesh can factor 4D
+facet matrices. Helpers without a dimension use `Independent`. The report
+omits empty buckets.
+
+Downstream applications can use `delaunay::call_counts::reset()` and
+`delaunay::call_counts::take()` around their own workflows. Collect each
+worker's snapshot before it exits. The counters are thread-local and
+saturate at `u64::MAX`. The feature has no export or network service.
+Only the caller chooses where to store a snapshot.
+
+Keep `count-calls`, `--all-features` and compiler coverage flags off for
+ordinary timing. For [performance tradeoffs](../docs/dev/TUNING-PERFORMANCE.md#using-production-profiles),
+pair call counts with uninstrumented timings for the same operation and
+input family. The
+[Rust 1.101.0 study](../docs/archive/performance/rust_1_101_hints/README.md#isolated-trials-and-call-frequencies)
+reports profiling overhead and explains the limits of applying microbenchmark
+results to meshes.
 
 ## Profiling Suite
 

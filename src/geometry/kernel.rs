@@ -582,7 +582,7 @@ impl<const D: usize> Kernel<D> for RobustKernel<f64> {
 /// # Evaluation strategy
 ///
 /// **Orientation** (exact + `SoS` tie-breaking):
-/// 1. [`la_stack::Matrix::det_sign_exact`] filters the homogeneous determinant for D ≤ 3.
+/// 1. [`la_stack::Matrix::det_sign_exact`] filters the homogeneous determinant for D ≤ 4.
 /// 2. The same call resolves uncertain signs and higher dimensions with exact
 ///    integer expansion through order four and Bareiss elimination above it.
 /// 3. **`SoS` tie-breaking**: Simulation of Simplicity for degenerate cases

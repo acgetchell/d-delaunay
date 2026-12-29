@@ -4,18 +4,18 @@
 //!
 //! This benchmark exercises the Stage-1 interval filters of the [`insphere`] /
 //! [`insphere_lifted`] predicates in 2D–5D. The orientation predicate they both
-//! invoke uses exact arithmetic in both 4D and 5D. A secondary centered-query
+//! invoke always uses exact integers in 5D. A secondary centered-query
 //! group retains its historical `near_boundary` benchmark
 //! identifier for saved-baseline compatibility, but it does not independently
 //! establish Stage-2 entry. The `exact_fallback` group uses known cospherical
 //! points and validates their boundary classification before timing, so it is
-//! the correctness-certified Stage-2 signal for 2D-4D.
+//! the correctness-certified Stage-2 signal for 2D-5D.
 //!
 //! ## Stage anatomy
 //!
-//! Orientation uses a determinant error bound through D = 3, followed by an
+//! Orientation uses a determinant error bound through D = 4, followed by an
 //! exact integer determinant (direct expansion through matrix order 4, then
-//! Bareiss elimination); D = 4–6 goes directly to exact orientation. In-sphere
+//! Bareiss elimination); D = 5–6 goes directly to exact orientation. In-sphere
 //! uses query-relative outward-rounded intervals through D = 6, followed by an
 //! exact rational determinant.
 //! Non-finite or unrepresentable intermediates return typed errors.
@@ -48,7 +48,8 @@ use criterion::{
 };
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
-    CoordinateRange, InSphere, sos_insphere_sign, sos_orientation_sign,
+    AdaptiveKernel, CoordinateRange, InSphere, Kernel, RobustKernel, robust_insphere,
+    sos_insphere_sign, sos_orientation_sign,
 };
 use delaunay::prelude::query::*;
 use std::hint::black_box;
@@ -103,13 +104,36 @@ fn degenerate_orientation_points<const D: usize>() -> Vec<Point<D>> {
     points
 }
 
-/// Generate well-separated hot-path query points for dimension `D`.
+/// Check the seeded queries against the unit simplex's circumsphere before timing.
 ///
-/// Uses the range `[-10, 10]` against a unit simplex so that the Shewchuk
-/// errbound comfortably resolves the sign in Stage 1.
-fn hot_queries<const D: usize>() -> Vec<Point<D>> {
-    generate_random_points_in_range_seeded(HOT_QUERIES, coordinate_range(-10.0, 10.0), HOT_SEED)
-        .or_abort()
+/// The squared distance to the center minus the squared radius is Σ xᵢ(xᵢ − 1).
+/// Each term has magnitude at most 110 here. The exclusion band around zero
+/// exceeds the rounding error of five such terms.
+fn hot_queries<const D: usize>(simplex: &[Point<D>]) -> Vec<Point<D>> {
+    let queries = generate_random_points_in_range_seeded(
+        HOT_QUERIES,
+        coordinate_range(-10.0, 10.0),
+        HOT_SEED,
+    )
+    .or_abort();
+    for (index, query) in queries.iter().enumerate() {
+        let power: f64 = query.coords().iter().map(|&x| x * (x - 1.0)).sum();
+        let expected = if power < -1e-9 {
+            InSphere::INSIDE
+        } else if power > 1e-9 {
+            InSphere::OUTSIDE
+        } else {
+            abort_benchmark(format_args!(
+                "{D}D hot query {index} is too close to the sphere"
+            ))
+        };
+        if insphere(simplex, *query).or_abort() != expected
+            || insphere_lifted(simplex, *query).or_abort() != expected
+        {
+            abort_benchmark(format_args!("{D}D hot query {index} must be {expected}"));
+        }
+    }
+    queries
 }
 
 /// Generate centered query points for dimension `D`.
@@ -177,12 +201,64 @@ fn bench_exact_fallback_case<const D: usize>(group: &mut BenchmarkGroup<'_, Wall
     });
 }
 
-/// Benchmark correctness-certified Stage-2 exact fallback in 2D-4D.
+/// Benchmark correctness-certified Stage-2 exact fallback in 2D-5D.
 fn bench_exact_fallback(c: &mut Criterion) {
     let mut group = c.benchmark_group("predicates/exact_fallback");
     bench_exact_fallback_case::<2>(&mut group);
     bench_exact_fallback_case::<3>(&mut group);
     bench_exact_fallback_case::<4>(&mut group);
+    bench_exact_fallback_case::<5>(&mut group);
+    group.finish();
+}
+
+/// Exercise both kernel conventions and the degenerate-orientation branch.
+fn kernel_case<const D: usize>(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let simplex = standard_simplex::<D>();
+    let center = finite_point([0.5; D]);
+    let adaptive = AdaptiveKernel::<f64>::new();
+    let robust = RobustKernel::<f64>::new();
+    let degenerate = degenerate_orientation_points::<D>();
+    assert_eq!(adaptive.in_sphere(&simplex, &center).or_abort(), 1);
+    assert_eq!(robust.in_sphere(&simplex, &center).or_abort(), 1);
+    assert_eq!(
+        robust_insphere(&degenerate, &center).or_abort(),
+        InSphere::BOUNDARY
+    );
+    group.bench_function(format!("adaptive_{D}d"), |b| {
+        b.iter(|| {
+            adaptive
+                .in_sphere(black_box(&simplex), black_box(&center))
+                .or_abort()
+        });
+    });
+    group.bench_function(format!("robust_{D}d"), |b| {
+        b.iter(|| {
+            robust
+                .in_sphere(black_box(&simplex), black_box(&center))
+                .or_abort()
+        });
+    });
+    group.bench_function(format!("degenerate_{D}d"), |b| {
+        b.iter(|| robust_insphere(black_box(&degenerate), black_box(&center)).or_abort());
+    });
+}
+
+/// Above the exact dispatch limit the robust predicate uses the distance fallback.
+fn bench_kernels(c: &mut Criterion) {
+    let mut group = c.benchmark_group("predicates/kernels");
+    kernel_case::<2>(&mut group);
+    kernel_case::<3>(&mut group);
+    kernel_case::<4>(&mut group);
+    kernel_case::<5>(&mut group);
+    let simplex = standard_simplex::<7>();
+    let center = finite_point([0.5; 7]);
+    assert_eq!(
+        robust_insphere(&simplex, &center).or_abort(),
+        InSphere::INSIDE
+    );
+    group.bench_function("distance_7d", |b| {
+        b.iter(|| robust_insphere(black_box(&simplex), black_box(&center)).or_abort());
+    });
     group.finish();
 }
 
@@ -249,7 +325,7 @@ fn bench_hot_path(c: &mut Criterion) {
     // 2D
     {
         let simplex = standard_simplex::<2>();
-        let queries = hot_queries::<2>();
+        let queries = hot_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_2d", HOT_QUERIES),
             &(),
@@ -269,7 +345,7 @@ fn bench_hot_path(c: &mut Criterion) {
     // 3D
     {
         let simplex = standard_simplex::<3>();
-        let queries = hot_queries::<3>();
+        let queries = hot_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_3d", HOT_QUERIES),
             &(),
@@ -289,7 +365,7 @@ fn bench_hot_path(c: &mut Criterion) {
     // 4D
     {
         let simplex = standard_simplex::<4>();
-        let queries = hot_queries::<4>();
+        let queries = hot_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_4d", HOT_QUERIES),
             &(),
@@ -310,7 +386,7 @@ fn bench_hot_path(c: &mut Criterion) {
     // filter can still certify well-separated queries.
     {
         let simplex = standard_simplex::<5>();
-        let queries = hot_queries::<5>();
+        let queries = hot_queries(&simplex);
         group.bench_with_input(
             BenchmarkId::new("insphere_5d", HOT_QUERIES),
             &(),
@@ -400,6 +476,7 @@ criterion_group!(
     bench_hot_path,
     bench_centered_queries,
     bench_exact_fallback,
+    bench_kernels,
     bench_sos_degenerate
 );
 criterion_main!(benches);

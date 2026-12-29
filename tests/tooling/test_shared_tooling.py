@@ -59,9 +59,15 @@ def test_published_pin_configuration_and_inventory() -> None:
     assert toolchain["inherit-rust"] is True
     assert toolchain["inherit-rust-msrv"] is True
     channel = shared_rust_channel()
-    assert tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"] == channel
+    assert toolchain["rust-msrv-projects"] == ["checkpoint-fixture"]
+    installed = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]
+    assert installed["channel"] == channel
+    assert set(installed["components"]) == {"clippy", "rustfmt", "rust-src", "llvm-tools-preview"}
     for manifest in ("Cargo.toml", FIXTURE_MANIFEST):
-        assert tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))["package"]["rust-version"] == channel
+        cargo = tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))
+        assert cargo["package"]["rust-version"] == channel
+        for profile in ("dev", "release"):
+            assert cargo["profile"][profile]["trim-paths"] == "all", (manifest, profile)
     assert tomllib.loads((ROOT / "clippy.toml").read_text(encoding="utf-8"))["msrv"] == channel
     reusable = (ROOT / ".github/workflows/dependabot-auto-merge.yml").read_text(encoding="utf-8")
     assert re.search(r"dependabot-approve\.yml@[0-9a-f]{40} # v" + re.escape(supplier) + r"$", reusable, re.MULTILINE)
@@ -111,6 +117,7 @@ def recording_recipes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "import json, os, sys\nfrom pathlib import Path\n"
         "log = Path('calls.jsonl')\n"
         "with log.open('a', encoding='utf-8') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "with Path('profiles.txt').open('a', encoding='utf-8') as stream: print(os.environ.get('CARGO_BUILD_PROFILE', ''), file=stream)\n"
         "sys.exit(23 if len(log.read_text(encoding='utf-8').splitlines()) == int(os.environ.get('FAIL_STEP', '0')) else 0)\n",
     )
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
@@ -124,6 +131,69 @@ def invoke_recipe(root: Path, recipe: str, *args: str) -> tuple[subprocess.Compl
     log = root / "calls.jsonl"
     calls: list[list[str]] = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     return result, calls
+
+
+@pytest.mark.parametrize(
+    ("recipe", "prefix", "count"),
+    [
+        ("check-fast", ["check", "--profile", "dev"], 1),
+        ("clippy", ["clippy", "--profile", "dev"], 2),
+        ("doc-check", ["doc", "--profile", "dev"], 1),
+        ("coverage", ["llvm-cov", "--profile", "test"], 1),
+        ("coverage-ci", ["llvm-cov", "nextest", "--cargo-profile", "test"], 1),
+        ("test-allocation", ["nextest", "run", "--cargo-profile", "test", "--profile", "ci"], 1),
+        ("test-diagnostics", ["nextest", "run", "--cargo-profile", "test", "--profile", "ci"], 1),
+    ],
+)
+def test_managed_recipes_pin_cargo_profile(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, recipe: str, prefix: list[str], count: int) -> None:
+    """Cargo's build profile is independent of the nextest runner profile."""
+    monkeypatch.setenv("CARGO_BUILD_PROFILE", "release")
+    result, calls = invoke_recipe(recording_recipes, recipe)
+    assert result.returncode == 0, result.stderr
+    commands = [call[call.index("cargo") + 1 :] for call in calls if "cargo" in call]
+    assert len(commands) == count
+    for command in commands:
+        assert command[: len(prefix)] == prefix
+        if recipe == "coverage-ci":
+            assert command[command.index("-P") + 1] == "coverage"
+
+
+@pytest.mark.parametrize(("recipe", "expected"), [("clean", ["dev", "missing"]), ("doc-package-check", ["dev", "dev"])])
+def test_recipes_scope_cargo_profile_override(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, recipe: str, expected: list[str]) -> None:
+    """Override the default for both Rustdoc builds and only the Cargo step of cleanup."""
+    monkeypatch.setenv("CARGO_BUILD_PROFILE", "missing")
+    result, _ = invoke_recipe(recording_recipes, recipe)
+    assert result.returncode == 0, result.stderr
+    assert (recording_recipes / "profiles.txt").read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.parametrize("recipe", ["coverage", "coverage-ci"])
+def test_coverage_filters_trimmed_dependency_paths(recording_recipes: Path, recipe: str) -> None:
+    """Keep Cargo's remapped dependencies out of reports without dropping workspace sources."""
+    result, calls = invoke_recipe(recording_recipes, recipe)
+    assert result.returncode == 0, result.stderr
+    (command,) = [call for call in calls if "llvm-cov" in call]
+    ignored = re.compile(command[command.index("--ignore-filename-regex") + 1])
+    assert ignored.search("/cargo/registry/25cdd57fae9f0462/proptest-1.12.0/src/sugar.rs")
+    assert ignored.search("/cargo/git/source/revision/src/lib.rs")
+    assert not ignored.search("src/geometry/point.rs")
+    assert not ignored.search("/workspace/src/cargo/registry/mod.rs")
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_shared_cleanup_previews_unless_explicitly_applied(recording_recipes: Path, *, apply: bool) -> None:
+    """Record the argv only. Never prune the developer's caches in a test."""
+    roots = ["--keep-root", "sibling project"]
+    result, calls = invoke_recipe(recording_recipes, "clean-shared", *(["--apply"] if apply else []), *roots)
+    assert result.returncode == 0, result.stderr
+    command = ["run", "--locked", "--no-cache", "--no-sync", "--no-python-downloads", "research-repo-tools", "clean"]
+    assert calls == [[*command, "--apply" if apply else "--dry-run", *roots]]
+
+
+def test_build_cleanup_stays_local(recording_recipes: Path) -> None:
+    result, calls = invoke_recipe(recording_recipes, "clean")
+    assert result.returncode == 0, result.stderr
+    assert [call[call.index("research-repo-tools") + 1 :] for call in calls] == [["toolchain", "run", "--", "cargo", "clean"], ["coverage", "clean", "--apply"]]
 
 
 def test_release_run_uses_external_uv_before_bootstrap(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch) -> None:

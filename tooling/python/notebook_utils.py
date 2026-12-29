@@ -3,12 +3,12 @@
 import json
 import math
 import os
-import shutil
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from research_repo_tools.files import replace_many
+from research_repo_tools.process import ExecutableNotFoundError, resolve_executable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -198,8 +198,9 @@ def delaunay_command_prefix(root: Path, *, require_built_binary: bool = False) -
     if require_built_binary:
         raise FileNotFoundError(f"build the notebook CLI first: {local_binary}")
 
-    cargo = shutil.which("cargo")
-    if cargo is None:
+    try:
+        cargo = resolve_executable("cargo", cwd=root)
+    except ExecutableNotFoundError as error:
         message = "cargo executable was not found on PATH; set DELAUNAY_BINARY to a built binary"
-        raise RuntimeError(message)
-    return [cargo, "run", "--locked", "--profile", "perf", "--features", "cli", "--bin", "delaunay", "--"]
+        raise RuntimeError(message) from error
+    return [str(cargo), "run", "--locked", "--profile", "perf", "--features", "cli", "--bin", "delaunay", "--"]

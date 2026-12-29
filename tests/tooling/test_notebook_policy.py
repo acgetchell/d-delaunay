@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from research_repo_tools.config import load
-from research_repo_tools.process import run_safe_command
+from research_repo_tools.process import run_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -40,7 +40,7 @@ def test_native_notebook_lint_rejects_popen(tmp_path: Path, source: str, *, proh
         ),
         encoding="utf-8",
     )
-    result = run_safe_command(
+    result = run_command(
         sys.executable,
         ["-m", "ruff", "check", "--config", str(REPO_ROOT / "pyproject.toml"), "--output-format", "json", str(notebook)],
         check=False,

@@ -45,27 +45,14 @@ jobs:
           # A previous valid report is retained on failure. Only this attempt's
           # newly published reports may be uploaded.
           rm -f target/semgrep.attempt.json
-          set +e
-          just semgrep-scan target/semgrep
-          status=$?
-          set -e
-          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
-          uv run --locked --no-sync python - <<'PY'
-          import os
-          from pathlib import Path
-
-          from research_repo_tools.semgrep_scan import require_current_reports
-
-          try:
-              require_current_reports(Path("target/semgrep"))
-          except (OSError, ValueError):
-              current = False
-          else:
-              current = True
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
-              stream.write(f"report_current={str(current).lower()}\n")
-          PY
-          exit 0
+          status=0
+          just semgrep-scan target/semgrep || status=$?
+          current=false
+          if uv run --locked --no-sync research-repo-tools semgrep check-reports --output target/semgrep; then
+            current=true
+          fi
+          exit_code="$status" report_current="$current" \
+            uv run --locked --no-sync research-repo-tools ci export --file "$GITHUB_OUTPUT" exit_code report_current
 
       - name: Upload SARIF results
         if: >-

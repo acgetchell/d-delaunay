@@ -16,6 +16,8 @@ fn downstream_command(repository: &Path) -> Command {
     command
         .args([
             "run",
+            "--profile",
+            "dev",
             "--quiet",
             "--offline",
             "--locked",
@@ -67,6 +69,8 @@ fn downstream_json_without_float_roundtrip_preserves_checkpoint_bits() {
         return;
     }
     let output = downstream_command(&repository)
+        // The parent workspace defines this profile, but the isolated consumer does not.
+        .env("CARGO_BUILD_PROFILE", "perf")
         .output()
         .expect("isolated downstream fixture should run");
     assert!(

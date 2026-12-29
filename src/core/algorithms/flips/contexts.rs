@@ -632,7 +632,7 @@ where
         SmallBuffer::with_capacity(D + 1),
     ];
     for vertices in &mut simplex_vertices {
-        vertices.extend_from_slice(facet_vertices);
+        vertices.extend(facet_vertices);
     }
     simplex_vertices[0].push(opposite_a);
     simplex_vertices[1].push(opposite_b);
@@ -729,7 +729,7 @@ pub(super) fn flip_would_create_degenerate_simplex<U, V, const D: usize>(
     for &omit in removed_face_vertices {
         let mut vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
             SmallBuffer::with_capacity(D + 1);
-        vertices.extend_from_slice(inserted_face_vertices);
+        vertices.extend(inserted_face_vertices);
         for &v in removed_face_vertices {
             if v != omit {
                 vertices.push(v);
@@ -1133,8 +1133,8 @@ where
     let missing = triangle[2];
     let mut simplex_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
         SmallBuffer::with_capacity(D + 1);
-    simplex_vertices.extend_from_slice(ridge_vertices);
-    simplex_vertices.extend_from_slice(&triangle[..2]);
+    simplex_vertices.extend(ridge_vertices);
+    simplex_vertices.extend(&triangle[..2]);
     simplex_vertices.sort_unstable_by_key(|v| v.data().as_ffi());
 
     let (points, missing_point) =
@@ -2024,7 +2024,7 @@ mod tests {
         for &omit in &context.removed_face_vertices {
             let mut verts: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
                 SmallBuffer::with_capacity(3);
-            verts.extend_from_slice(&context.inserted_face_vertices);
+            verts.extend(&context.inserted_face_vertices);
             for &v in &context.removed_face_vertices {
                 if v != omit {
                     verts.push(v);

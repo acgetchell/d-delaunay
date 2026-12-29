@@ -8,7 +8,7 @@
 
 use core::{array::from_fn, ops::ControlFlow};
 
-use la_stack::{BigRational, FromPrimitive, Signed, column_basis, rational_dot};
+use la_stack::{BigRational, FromPrimitive, Signed, column_basis, norm_factors, rational_dot};
 
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 use crate::geometry::matrix::{
@@ -133,12 +133,7 @@ fn project_shared_face_rays<const N: usize, const D: usize>(
 ) -> Result<(), LaError> {
     let edges: [LaVector<D>; N] = from_fn(|index| deltas[index]);
     let gram = gram_matrix(&edges)?;
-    let scale = gram
-        .as_rows()
-        .iter()
-        .flatten()
-        .fold(1.0_f64, |max, x| max.max(x.abs()));
-    let factors = gram.lu(provisional_tolerance(scale)?)?;
+    let factors = gram.lu(provisional_tolerance(&gram)?)?;
     for ray in rays {
         let vector = LaVector::try_new(*ray)?;
         let mut residuals = [0.0; N];
@@ -173,15 +168,13 @@ where
     }
 }
 
-/// Keep only usable unit directions for provisional separator refinement.
+/// A finite nonzero ray has a unit direction even when its full norm
+/// overflows or rounds to a subnormal with too few significant bits.
 fn normalize_ray<const D: usize>(ray: &mut [f64; D]) -> bool {
-    let Ok(norm) = LaVector::try_new(*ray).and_then(|vector| vector.norm()) else {
+    let Ok(Some(norm)) = norm_factors(ray) else {
         return false;
     };
-    if norm <= 0.0 {
-        return false;
-    }
-    *ray = ray.map(|component| component / norm);
+    *ray = ray.map(|component| (component / norm.scale()) / norm.scaled_norm());
     true
 }
 
@@ -496,20 +489,22 @@ where
     }
 
     let mut witness = None;
-    let result = visit_intersection_vertices(second_vertices_in_first, MAX_ACTIVE_SETS, |beta| {
-        let alpha = alpha_from_beta(beta, second_vertices_in_first);
-        let first_only_witness = positive_nonshared_labels(&alpha, first.labels(), shared_labels);
-        let second_only_witness = positive_nonshared_labels(beta, second.labels(), shared_labels);
-        if first_only_witness.is_empty() && second_only_witness.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        witness = Some(SimplexIntersectionWitness {
-            shared: shared_labels.iter().cloned().collect(),
-            first_only_witness,
-            second_only_witness,
+    let result =
+        visit_intersection_vertices(second_vertices_in_first, MAX_ACTIVE_SETS, |alpha, beta| {
+            let first_only_witness =
+                positive_nonshared_labels(alpha, first.labels(), shared_labels);
+            let second_only_witness =
+                positive_nonshared_labels(beta, second.labels(), shared_labels);
+            if first_only_witness.is_empty() && second_only_witness.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            witness = Some(SimplexIntersectionWitness {
+                shared: shared_labels.iter().cloned().collect(),
+                first_only_witness,
+                second_only_witness,
+            });
+            ControlFlow::Break(())
         });
-        ControlFlow::Break(())
-    });
     match result {
         Err(ActiveSetFailure::Solver { source }) => IntersectionLinearProgramResult::SolverFailed {
             source: Box::new(source),
@@ -604,9 +599,24 @@ fn visit_intersection_vertices<F>(
     mut on_vertex: F,
 ) -> Result<(), ActiveSetFailure>
 where
-    F: FnMut(&[BigRational]) -> ControlFlow<()>,
+    F: FnMut(&[BigRational], &[BigRational]) -> ControlFlow<()>,
 {
     let variable_count = second_vertices_in_first.len();
+    if let Some(row) = second_vertices_in_first
+        .iter()
+        .find(|row| row.len() != variable_count)
+    {
+        return Err(ActiveSetFailure::Solver {
+            source: StackMatrixDispatchError::ActiveBlockDimensionMismatch {
+                k: row.len(),
+                dim: variable_count,
+            },
+        });
+    }
+    // Each row of the transpose is both an active constraint and the
+    // linear form giving one first-simplex weight for a candidate beta.
+    let alpha_constraints = transpose_square_matrix(second_vertices_in_first);
+    let mut alpha = Vec::with_capacity(variable_count);
     let active_count = variable_count.saturating_sub(1);
     let constraint_count = variable_count * 2;
     let mut active_set = Vec::with_capacity(active_count);
@@ -621,16 +631,30 @@ where
                 return Err(ActiveSetFailure::Budget { limit });
             }
             completed += 1;
-            match intersection_vertex_for_active_set(second_vertices_in_first, active_constraints) {
-                Ok(beta) if beta_is_feasible(&beta, second_vertices_in_first) => {
-                    Ok(on_vertex(&beta))
-                }
-                Ok(_)
-                | Err(StackMatrixDispatchError::La {
-                    source: LaError::Singular { .. },
-                }) => Ok(ControlFlow::Continue(())),
-                Err(source) => Err(ActiveSetFailure::Solver { source }),
+            let beta =
+                match intersection_vertex_for_active_set(&alpha_constraints, active_constraints) {
+                    Ok(beta) => beta,
+                    Err(StackMatrixDispatchError::La {
+                        source: LaError::Singular { .. },
+                    }) => return Ok(ControlFlow::Continue(())),
+                    Err(source) => return Err(ActiveSetFailure::Solver { source }),
+                };
+            if beta.iter().any(Signed::is_negative) {
+                return Ok(ControlFlow::Continue(()));
             }
+            alpha.clear();
+            for coefficients in &alpha_constraints {
+                let weight = rational_dot(coefficients, &beta).map_err(|source| {
+                    ActiveSetFailure::Solver {
+                        source: source.into(),
+                    }
+                })?;
+                if weight.is_negative() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                alpha.push(weight);
+            }
+            Ok(on_vertex(&alpha, &beta))
         },
     )?;
     Ok(())
@@ -671,10 +695,10 @@ where
 
 /// Solves one active-constraint system and returns the candidate beta weights.
 fn intersection_vertex_for_active_set(
-    second_vertices_in_first: &[Vec<BigRational>],
+    alpha_constraints: &[Vec<BigRational>],
     active_constraints: &[usize],
 ) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
-    let variable_count = second_vertices_in_first.len();
+    let variable_count = alpha_constraints.len();
     let mut matrix = Vec::with_capacity(variable_count);
     let mut rhs = Vec::with_capacity(variable_count);
 
@@ -682,59 +706,17 @@ fn intersection_vertex_for_active_set(
     rhs.push(BigRational::ONE);
 
     for &constraint in active_constraints {
-        matrix.push(constraint_coefficients(
-            second_vertices_in_first,
-            constraint,
-        ));
+        if constraint < variable_count {
+            let mut unit = vec![BigRational::ZERO; variable_count];
+            unit[constraint] = BigRational::ONE;
+            matrix.push(unit);
+        } else {
+            matrix.push(alpha_constraints[constraint - variable_count].clone());
+        }
         rhs.push(BigRational::ZERO);
     }
 
     solve_rational_system(&matrix, &rhs)
-}
-
-/// Builds coefficients for either a beta non-negativity or alpha non-negativity constraint.
-fn constraint_coefficients(
-    second_vertices_in_first: &[Vec<BigRational>],
-    constraint: usize,
-) -> Vec<BigRational> {
-    let variable_count = second_vertices_in_first.len();
-    if constraint < variable_count {
-        let mut coefficients = vec![BigRational::ZERO; variable_count];
-        coefficients[constraint] = BigRational::ONE;
-        return coefficients;
-    }
-
-    let alpha_index = constraint - variable_count;
-    second_vertices_in_first
-        .iter()
-        .map(|barycentric| barycentric[alpha_index].clone())
-        .collect()
-}
-
-/// Checks whether beta weights and the induced alpha weights are all non-negative.
-fn beta_is_feasible(beta: &[BigRational], second_vertices_in_first: &[Vec<BigRational>]) -> bool {
-    beta.iter().all(|value| !value.is_negative())
-        && alpha_from_beta(beta, second_vertices_in_first)
-            .iter()
-            .all(|value| !value.is_negative())
-}
-
-/// Converts second-simplex beta weights into first-simplex alpha weights.
-fn alpha_from_beta(
-    beta: &[BigRational],
-    second_vertices_in_first: &[Vec<BigRational>],
-) -> Vec<BigRational> {
-    let variable_count = second_vertices_in_first.len();
-    let mut alpha = vec![BigRational::ZERO; variable_count];
-
-    for (beta_index, beta_value) in beta.iter().enumerate() {
-        for (alpha_index, alpha_value) in alpha.iter_mut().enumerate() {
-            *alpha_value = alpha_value.clone()
-                + beta_value.clone() * second_vertices_in_first[beta_index][alpha_index].clone();
-        }
-    }
-
-    alpha
 }
 
 /// Result of an exact non-negative equality-constrained linear program.
@@ -1073,7 +1055,7 @@ fn navigate_simplex_basis_f64_values(
     }
 
     for _ in 0..MAX_SIMPLEX_ITERATIONS {
-        let current_basis_matrix = basis_matrix_f64(matrix, basis)?;
+        let current_basis_matrix = basis_matrix(matrix, basis)?;
         let mut basic_solution = solve_f64_system(&current_basis_matrix, rhs)?;
         if basic_solution
             .iter()
@@ -1089,14 +1071,14 @@ fn navigate_simplex_basis_f64_values(
 
         let basic_objective: Vec<_> = basis.iter().map(|&index| objective[index]).collect();
         let dual_solution = solve_f64_system(
-            &transpose_square_matrix_f64(&current_basis_matrix),
+            &transpose_square_matrix(&current_basis_matrix),
             &basic_objective,
         )?;
 
         let mut entering = None;
         for candidate in (0..entering_variable_count).filter(|candidate| !basis.contains(candidate))
         {
-            let column = matrix_column_f64(matrix, candidate);
+            let column = matrix_column(matrix, candidate);
             let dual_contribution = dot_product_f64(&dual_solution, &column)?;
             let scale = 1.0 + objective[candidate].abs() + dual_contribution.abs();
             if objective[candidate] - dual_contribution > REDUCED_COST_TOLERANCE * scale {
@@ -1108,8 +1090,7 @@ fn navigate_simplex_basis_f64_values(
             return Some(dual_solution);
         };
 
-        let direction =
-            solve_f64_system(&current_basis_matrix, &matrix_column_f64(matrix, entering))?;
+        let direction = solve_basis_direction(&current_basis_matrix, matrix, entering)?;
         let leaving = direction
             .iter()
             .enumerate()
@@ -1239,7 +1220,7 @@ fn pivot_artificial_variables_out_f64(
         if basis[basis_position] < original_variable_count {
             continue;
         }
-        let Some(current_basis_matrix) = basis_matrix_f64(matrix, basis) else {
+        let Some(current_basis_matrix) = basis_matrix(matrix, basis) else {
             return false;
         };
         let Some(basic_solution) = solve_f64_system(&current_basis_matrix, rhs) else {
@@ -1252,7 +1233,7 @@ fn pivot_artificial_variables_out_f64(
         let replacement = (0..original_variable_count)
             .filter(|candidate| !basis.contains(candidate))
             .find(|&candidate| {
-                solve_f64_system(&current_basis_matrix, &matrix_column_f64(matrix, candidate))
+                solve_basis_direction(&current_basis_matrix, matrix, candidate)
                     .is_some_and(|direction| direction[basis_position].abs() > PIVOT_TOLERANCE)
             });
         let Some(replacement) = replacement else {
@@ -1703,36 +1684,6 @@ fn rationals_to_f64(values: &[BigRational]) -> Option<Vec<f64>> {
         .collect()
 }
 
-/// Extracts a floating-point basis matrix.
-fn basis_matrix_f64(matrix: &[Vec<f64>], basis: &[usize]) -> Option<Vec<Vec<f64>>> {
-    let column_count = matrix.first()?.len();
-    if matrix.len() != basis.len()
-        || matrix.iter().any(|row| row.len() != column_count)
-        || basis.iter().any(|&column| column >= column_count)
-    {
-        return None;
-    }
-    Some(
-        matrix
-            .iter()
-            .map(|row| basis.iter().map(|&column| row[column]).collect())
-            .collect(),
-    )
-}
-
-/// Copies one floating-point matrix column.
-fn matrix_column_f64(matrix: &[Vec<f64>], column: usize) -> Vec<f64> {
-    matrix.iter().map(|row| row[column]).collect()
-}
-
-/// Transposes a square floating-point matrix.
-fn transpose_square_matrix_f64(matrix: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let dimension = matrix.len();
-    (0..dimension)
-        .map(|row| (0..dimension).map(|column| matrix[column][row]).collect())
-        .collect()
-}
-
 /// Adapts runtime LP vectors to the backend's checked dot product.
 ///
 /// LP constraint vectors fit the exact basis dispatch limit. Zero padding
@@ -1759,23 +1710,45 @@ fn padded_provisional_dot<const N: usize>(left: &[f64], right: &[f64]) -> Option
     left.dot(&right).ok()
 }
 
-/// Admits a runtime LP basis for provisional LU solving in `la-stack`.
-///
-/// D=6..=8 programs need orders 8..=10 beyond binary64 runtime dispatch.
-/// The public const-generic LU supports them; each candidate still needs exact certification.
+/// Check each new basis and its transpose independently. Partial pivoting
+/// can produce different pivots for the two matrices.
 fn solve_f64_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
+    solve_provisional_basis(matrix, rhs, BasisSolve::CheckPivots)
+}
+
+/// Both pivot searches solve for the basic values first. Changing only the
+/// right-hand side leaves every LU pivot unchanged. Prefer a correctly
+/// rounded direction when the backend supports it for this basis order.
+fn solve_basis_direction(
+    basis: &[Vec<f64>],
+    matrix: &[Vec<f64>],
+    entering: usize,
+) -> Option<Vec<f64>> {
+    let column = matrix_column(matrix, entering);
+    solve_provisional_basis(basis, &column, BasisSolve::Direction)
+}
+
+#[derive(Clone, Copy)]
+enum BasisSolve {
+    CheckPivots,
+    Direction,
+}
+
+/// D=6..=8 programs need orders 8..=10 beyond binary64 runtime dispatch.
+/// Each candidate still needs exact certification.
+fn solve_provisional_basis(matrix: &[Vec<f64>], rhs: &[f64], kind: BasisSolve) -> Option<Vec<f64>> {
     let dimension = rhs.len();
     if matrix.len() != dimension || matrix.iter().any(|row| row.len() != dimension) {
         return None;
     }
     match dimension {
-        8 => return solve_provisional_system(Matrix::<8>::zero(), matrix, rhs).ok(),
-        9 => return solve_provisional_system(Matrix::<9>::zero(), matrix, rhs).ok(),
-        10 => return solve_provisional_system(Matrix::<10>::zero(), matrix, rhs).ok(),
+        8 => return solve_provisional_system(Matrix::<8>::zero(), matrix, rhs, kind).ok(),
+        9 => return solve_provisional_system(Matrix::<9>::zero(), matrix, rhs, kind).ok(),
+        10 => return solve_provisional_system(Matrix::<10>::zero(), matrix, rhs, kind).ok(),
         _ => {}
     }
     la_stack::try_with_stack_matrix!(dimension, |stack_matrix| -> Result<_, LaError> {
-        solve_provisional_system(stack_matrix, matrix, rhs)
+        solve_provisional_system(stack_matrix, matrix, rhs, kind)
     })
     .ok()
 }
@@ -1783,33 +1756,38 @@ fn solve_f64_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
 /// LU accepts an absolute threshold. Scale it by the original coefficient
 /// maximum (at least one). Rejecting a small pivot selects exact navigation,
 /// never a geometric singularity classification.
-fn provisional_tolerance(scale: f64) -> Result<Tolerance, LaError> {
+fn provisional_tolerance<const N: usize>(matrix: &Matrix<N>) -> Result<Tolerance, LaError> {
+    let scale = matrix
+        .as_rows()
+        .iter()
+        .flatten()
+        .fold(1.0_f64, |max, x| max.max(x.abs()));
     Tolerance::try_new(1.0e-14 * scale)
 }
 
 /// Converts an admitted basis and supplies the LP's conservative pivot policy.
 fn solve_provisional_system<const N: usize>(
-    mut stack_matrix: Matrix<N>,
+    _shape: Matrix<N>,
     matrix: &[Vec<f64>],
     rhs: &[f64],
+    kind: BasisSolve,
 ) -> Result<Vec<f64>, LaError> {
-    let mut scale = 1.0_f64;
-    for (row, values) in matrix.iter().enumerate() {
-        for (column, &value) in values.iter().enumerate() {
-            stack_matrix.set(row, column, value)?;
-            scale = scale.max(value.abs());
-        }
-    }
+    let stack_matrix = Matrix::<N>::try_from_rows(from_fn(|i| from_fn(|j| matrix[i][j])))?;
     let rhs = LaVector::try_new(from_fn(|index| rhs[index]))?;
-    let tolerance = provisional_tolerance(scale)?;
-    stack_matrix
-        .lu(tolerance)?
-        .solve(rhs)
-        .map(|solution| solution.into_array().to_vec())
+    let solution = match kind {
+        BasisSolve::CheckPivots => stack_matrix
+            .lu(provisional_tolerance(&stack_matrix)?)?
+            .solve(rhs)?,
+        BasisSolve::Direction => match stack_matrix.solve_direct(rhs)? {
+            Some(direction) => direction,
+            None => stack_matrix.solve(rhs)?,
+        },
+    };
+    Ok(solution.into_array().to_vec())
 }
 
 /// Extracts the square matrix formed by the current basis columns.
-fn basis_matrix(matrix: &[Vec<BigRational>], basis: &[usize]) -> Option<Vec<Vec<BigRational>>> {
+fn basis_matrix<T: Clone>(matrix: &[Vec<T>], basis: &[usize]) -> Option<Vec<Vec<T>>> {
     let column_count = matrix.first()?.len();
     if matrix.len() != basis.len()
         || matrix.iter().any(|row| row.len() != column_count)
@@ -1825,13 +1803,13 @@ fn basis_matrix(matrix: &[Vec<BigRational>], basis: &[usize]) -> Option<Vec<Vec<
     )
 }
 
-/// Copies one matrix column for an exact linear solve.
-fn matrix_column(matrix: &[Vec<BigRational>], column: usize) -> Vec<BigRational> {
+/// Copies one matrix column for a basis solve or a reduced cost.
+fn matrix_column<T: Clone>(matrix: &[Vec<T>], column: usize) -> Vec<T> {
     matrix.iter().map(|row| row[column].clone()).collect()
 }
 
-/// Transposes a square exact-rational matrix.
-fn transpose_square_matrix(matrix: &[Vec<BigRational>]) -> Vec<Vec<BigRational>> {
+/// Transposes a square basis for a dual solve or a set of barycentric constraints.
+fn transpose_square_matrix<T: Clone>(matrix: &[Vec<T>]) -> Vec<Vec<T>> {
     let dimension = matrix.len();
     (0..dimension)
         .map(|row| {
@@ -1897,15 +1875,11 @@ fn solve_rational_system(
 
 /// Fills a shape-admitted exact matrix using only exact rational coefficients.
 fn solve_exact_basis<const N: usize>(
-    mut matrix: RationalMatrix<N>,
+    _shape: RationalMatrix<N>,
     rows: &[Vec<BigRational>],
     rhs: &[BigRational],
 ) -> Result<Vec<BigRational>, LaError> {
-    for (row, values) in rows.iter().enumerate() {
-        for (column, value) in values.iter().enumerate() {
-            matrix.set(row, column, value.clone())?;
-        }
-    }
+    let matrix = RationalMatrix::<N>::try_from_fn(|i, j| rows[i][j].clone())?;
     let rhs = RationalVector::try_from_fn(|index| rhs[index].clone())?;
     matrix
         .solve(&rhs)
@@ -2003,7 +1977,7 @@ mod tests {
     /// Collects the complete vertex set for the independent classification oracle.
     fn intersection_polytope_vertices(coordinates: &[Vec<BigRational>]) -> Vec<Vec<BigRational>> {
         let mut vertices = Vec::new();
-        visit_intersection_vertices(coordinates, MAX_ACTIVE_SETS, |beta| {
+        visit_intersection_vertices(coordinates, MAX_ACTIVE_SETS, |_, beta| {
             vertices.push(beta.to_vec());
             ControlFlow::Continue(())
         })
@@ -2026,11 +2000,18 @@ mod tests {
         };
 
         for beta in intersection_polytope_vertices(&second_vertices_in_first) {
-            let alpha = alpha_from_beta(&beta, &second_vertices_in_first);
+            // Independent scalar reconstruction from the original, untransposed rows.
+            let alpha = (0..beta.len()).map(|i| {
+                second_vertices_in_first
+                    .iter()
+                    .zip(&beta)
+                    .map(|(row, weight)| &row[i] * weight)
+                    .sum::<BigRational>()
+            });
             let first_has_nonshared_weight = first
                 .labels()
                 .iter()
-                .zip(&alpha)
+                .zip(alpha)
                 .any(|(label, weight)| !shared_labels.contains(label) && weight.is_positive());
             let second_has_nonshared_weight = second
                 .labels()
@@ -2327,6 +2308,17 @@ mod tests {
             .map(|coordinate| coordinate * coordinate)
             .sum();
         assert_abs_diff_eq!(squared_length, 1.0, epsilon = 4.0 * f64::EPSILON);
+
+        // Symmetry and unit length force every component to 1/sqrt(D).
+        // This holds even when the length itself exceeds f64::MAX.
+        let expected = f64::from(u32::try_from(D).unwrap()).sqrt().recip();
+        for magnitude in [f64::MAX, f64::from_bits(1)] {
+            let mut diagonal = [magnitude; D];
+            assert!(normalize_ray(&mut diagonal));
+            for component in diagonal {
+                assert_abs_diff_eq!(component, expected, epsilon = f64::EPSILON);
+            }
+        }
     }
 
     /// Rejected provisional rays must not contaminate already collected directions.
@@ -2334,7 +2326,7 @@ mod tests {
         let mut unit_ray = [0.0; D];
         unit_ray[0] = 1.0;
         let mut rays = vec![unit_ray];
-        for ray in [[0.0; D], [f64::MAX; D], [f64::INFINITY; D], [f64::NAN; D]] {
+        for ray in [[0.0; D], [f64::INFINITY; D], [f64::NAN; D]] {
             rays.push(ray);
             rays.retain_mut(normalize_ray);
             assert_eq!(rays.len(), 1);
@@ -2467,7 +2459,43 @@ mod tests {
                 for value in solution {
                     assert_abs_diff_eq!(value, 1.0, epsilon = 1.0e-14);
                 }
+
+                // Solving for a column of this same basis must recover the
+                // corresponding unit vector, even after the row rotation.
+                let entering = dimension - 1;
+                let direction = solve_basis_direction(&matrix, &matrix, entering).unwrap();
+                for (index, value) in direction.into_iter().enumerate() {
+                    assert_abs_diff_eq!(value, f64::from(index == entering), epsilon = 1.0e-14);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn direct_basis_direction_survives_overflow_in_lu_substitution() {
+        // The first two equations are x + y = MAX and x - y = -MAX.
+        // LU substitution would form ±2*MAX even though (0, MAX) fits.
+        // Planar and spatial intersection programs have orders four and five.
+        for order in [4, 5] {
+            let mut basis = vec![vec![0.0; order]; order];
+            for (i, row) in basis.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            basis[0][1] = 1.0;
+            basis[1][0] = 1.0;
+            basis[1][1] = -1.0;
+            let mut column = vec![vec![1.0]; order];
+            column[0][0] = f64::MAX;
+            column[1][0] = -f64::MAX;
+            assert!(solve_f64_system(&basis, &vec![0.0; order]).is_some());
+            let direction = solve_basis_direction(&basis, &column, 0).unwrap();
+            assert_eq!(direction[0].to_bits(), 0);
+            assert_eq!(direction[1].to_bits(), f64::MAX.to_bits());
+            assert!(
+                direction[2..]
+                    .iter()
+                    .all(|x| x.to_bits() == 1.0_f64.to_bits())
+            );
         }
     }
 
@@ -2674,14 +2702,21 @@ mod tests {
             vec![BigRational::ZERO, BigRational::ONE],
         ];
         assert_matches!(
-            visit_intersection_vertices(&coordinates, 0, |_| ControlFlow::Continue(())),
+            visit_intersection_vertices(&coordinates, 0, |_, _| ControlFlow::Continue(())),
             Err(ActiveSetFailure::Budget { limit: 0 })
+        );
+        let ragged = vec![vec![BigRational::ONE], vec![BigRational::ZERO; 2]];
+        assert_matches!(
+            visit_intersection_vertices(&ragged, MAX_ACTIVE_SETS, |_, _| ControlFlow::Continue(())),
+            Err(ActiveSetFailure::Solver {
+                source: StackMatrixDispatchError::ActiveBlockDimensionMismatch { k: 1, dim: 2 }
+            })
         );
         let unsupported = vec![vec![BigRational::ZERO; 11]; 11];
         assert_matches!(
-            visit_intersection_vertices(&unsupported, MAX_ACTIVE_SETS, |_| ControlFlow::Continue(
-                ()
-            )),
+            visit_intersection_vertices(&unsupported, MAX_ACTIVE_SETS, |_, _| {
+                ControlFlow::Continue(())
+            }),
             Err(ActiveSetFailure::Solver {
                 source: StackMatrixDispatchError::UnsupportedDim { k: 11, max: 10 }
             })
@@ -2704,14 +2739,37 @@ mod tests {
     }
 
     #[test]
+    fn active_sets_preserve_both_weights_for_a_nonsymmetric_basis() {
+        // For the segment [0, 2] in the basis [0, 1], beta = (0, 1)
+        // lies outside. The right intersection endpoint needs both vertices.
+        let coordinates = vec![
+            vec![BigRational::ONE, BigRational::ZERO],
+            vec![-BigRational::ONE, BigRational::from_integer(2.into())],
+        ];
+        let mut endpoints = Vec::new();
+        visit_intersection_vertices(&coordinates, MAX_ACTIVE_SETS, |alpha, beta| {
+            endpoints.push((alpha.to_vec(), beta.to_vec()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let half = BigRational::new(1.into(), 2.into());
+        let left = vec![BigRational::ONE, BigRational::ZERO];
+        let right = vec![BigRational::ZERO, BigRational::ONE];
+        assert!(endpoints.contains(&(left.clone(), left)));
+        assert!(endpoints.contains(&(right, vec![half.clone(), half])));
+        assert!(endpoints.iter().all(|(_, beta)| beta[0].is_positive()));
+    }
+
+    #[test]
     fn active_set_budget_requires_completion_unless_a_witness_stops_the_search() {
         let coordinates = vec![
             vec![BigRational::ONE, BigRational::ZERO],
             vec![BigRational::ZERO, BigRational::ONE],
         ];
         let mut visited = 0;
-        let result = visit_intersection_vertices(&coordinates, 1, |beta| {
+        let result = visit_intersection_vertices(&coordinates, 1, |alpha, beta| {
             assert_eq!(beta, &[BigRational::ZERO, BigRational::ONE]);
+            assert_eq!(alpha, beta);
             visited += 1;
             ControlFlow::Continue(())
         });
@@ -2719,8 +2777,9 @@ mod tests {
         assert_matches!(result, Err(ActiveSetFailure::Budget { limit: 1 }));
 
         let mut witnesses = 0;
-        visit_intersection_vertices(&coordinates, 1, |beta| {
+        visit_intersection_vertices(&coordinates, 1, |alpha, beta| {
             assert_eq!(beta, &[BigRational::ZERO, BigRational::ONE]);
+            assert_eq!(alpha, beta);
             witnesses += 1;
             ControlFlow::Break(())
         })

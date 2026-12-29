@@ -1,8 +1,8 @@
 # Gitleaks configuration file for delaunay project
 # https://github.com/gitleaks/gitleaks
 #
-# This configuration allowlists benign test constants and encoded Criterion
-# Tukey statistics. Default secret detection remains enabled.
+# RRT checks retained Criterion statistics against their run evidence.
+# Only benign test constants need local exceptions.
 
 title = "Gitleaks Configuration"
 
@@ -17,50 +17,4 @@ regexes = [
     '''(?i)0x1234_5678_9abc_def0''', # Test constant for facet key formatting in boundary tests
     '''(?i)0x1234_5678_90ab_cdef''', # Test constant for facet key formatting in convex hull tests
     '''(?i)0xdead_beef_cafe_babe''', # Additional test constant used for comparison tests
-]
-
-# The generic rule mistakes the "key" suffix in "tukey.json" for an API-key
-# label. These retained values encode four numeric outlier fences, not secrets.
-# Require both the evidence path and the matched Tukey field so other content
-# in the same file remains scanned, including decoded payloads.
-[[rules]]
-id = "generic-api-key"
-
-[[rules.allowlists]]
-description = "Base64-encoded Criterion Tukey statistics in retained performance runs"
-condition = "AND"
-paths = [ '''(^|/)docs/performance-runs/runs/[0-9a-f]{64}/run\.json$''' ]
-regexTarget = "match"
-# Retained payloads decode to four finite numbers using only [0-9.,].
-# Match Base64 for '[' + a digit + numeric bytes + ']', not arbitrary Base64:
-# the prefix consumes three bytes, repeated blocks consume numeric triples,
-# and the suffix handles ']' at each of the three possible byte alignments.
-# A scan chunk can end before the field's closing quote or inside its payload.
-regexes = [
-    '''^tukey\.json":\s*"Wz[AEIMQUYcgk][suw-z0-5](?:(?:(?:L[Ci]|[MN][CSiy]|O[CS])[w4]|(?:L[Dj]|[MN][DTjz]|O[DT])[AEIMQUYcgk])[suw-z0-5])*(?:XQ==|(?:L[Fl]|[MN][FVl1]|O[FV])0=|(?:(?:L[Ci]|[MN][CSiy]|O[CS])[x5]|(?:L[Dj]|[MN][DTjz]|O[DT])[BFJNRVZdhl])d)"?$''',
-    # Exact truncated prefix of the retained [760939.1311688311,...] payload.
-    '''^tukey\.json": "Wzc2MDkzOS4xMzExNjg4MzEx$''',
-    # Exact truncated prefix of the retained [14181.68786609986,...] payload.
-    '''^tukey\.json": "WzE0MTgxLjY4Nzg2NjA5OTg2LDE0MzEyLjk0NjI4NDYxOTUzOCwxNDY2Mi45Njg3MzQwM$''',
-]
-
-[[rules.allowlists]]
-description = "Truncated numeric Tukey payloads in the retained v0.8.5 run"
-condition = "AND"
-paths = [ '''(^|/)docs/performance-runs/runs/e736ac85e7715c81afbcb0d20ea925347408d86095c8e0af19f8fc4cf8aa5c90/run\.json$''' ]
-regexTarget = "match"
-regexes = [
-    # These payloads start with 708.2706870592251 and 4231413.052564101.
-    '''^tukey\.json": "WzcwOC4yNzA2ODcwNTkyMjUxLDcyNy4yNDM4MTYwNjQ0$''',
-    '''^tukey\.json": "WzQyMzE0MTMuMDUyNTY0MTAxLDQ0MTgxMzMuMTQ4NTA0MjczLDQ5MTYwNTMu$''',
-]
-
-[[rules.allowlists]]
-description = "Truncated Criterion Tukey field in the retained 4045fd56 run"
-condition = "AND"
-paths = [ '''(^|/)docs/performance-runs/runs/4045fd56b9eeb632ab730c4e1700eed87c897425fc4c5579c204a97c2ea0024d/run\.json$''' ]
-regexTarget = "match"
-regexes = [
-    # The complete field encodes four numeric fences starting with 1207.207043179675.
-    '''^tukey\.json": "WzEyMDcuMjA3MDQzMTc5Njc1LDEyNT$''',
 ]

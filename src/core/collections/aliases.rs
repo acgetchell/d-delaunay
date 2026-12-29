@@ -3,6 +3,8 @@
 //! These aliases centralize the crate's hasher, slotmap, and small-buffer choices so
 //! public APIs and internal algorithms use consistent collection types.
 
+#![forbid(unsafe_code)]
+
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use slotmap::{DenseSlotMap, Key};
 use smallvec::SmallVec;
@@ -409,7 +411,7 @@ pub type FastHashSet<T> = FxHashSet<T>;
 ///     buffer.push(i); // All stack allocated
 /// }
 /// ```
-pub type SmallBuffer<T, const N: usize> = SmallVec<[T; N]>;
+pub type SmallBuffer<T, const N: usize> = SmallVec<T, N>;
 
 // =============================================================================
 // SEMANTIC SIZE CONSTANTS AND TYPE ALIASES

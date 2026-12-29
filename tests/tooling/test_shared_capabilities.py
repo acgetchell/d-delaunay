@@ -250,6 +250,28 @@ def test_codacy_workflow_preserves_findings_with_missing_and_category_local_indi
     assert run["invocations"] == [{"executionSuccessful": True}]
 
 
+@pytest.mark.parametrize(
+    "indices",
+    [
+        (1, 1, 2),  # A category-local index can only undercount.
+        (0, 0, 0),  # Two different offsets in one driver.
+        (0, 1, 1),  # An offset of one would also have shifted the second result.
+        (0, 1, -1),  # The descriptor exists, so this cannot be a missing rule.
+    ],
+)
+def test_codacy_rejects_inconsistent_category_offsets(tmp_path: Path, indices: tuple[int, ...]) -> None:
+    """An arbitrary in-range identity conflict must reach the shared validator."""
+    ids = ["delaunay.a", "delaunay.b", "delaunay.c"]
+    driver = {"name": "Opengrep (reported by Codacy)", "rules": [{"id": name} for name in ids]}
+    results = [{"ruleId": name, "ruleIndex": index, "message": {"text": name}} for name, index in zip(ids, indices, strict=True)]
+    source = normalize_codacy_fixture(tmp_path, {"version": "2.1.0", "runs": [{"tool": {"driver": driver}, "results": results}]})
+    policy = load(root=ROOT).sarif
+    assert policy is not None
+    with pytest.raises(ValueError, match=r"inconsistent rule identity|not a valid rule index"):
+        split(source, tmp_path / "selected", policy)
+    assert not (tmp_path / "selected").exists()
+
+
 @pytest.mark.parametrize("rule_index", [True, -2, 99])
 def test_codacy_workflow_retains_rejection_of_invalid_indices(tmp_path: Path, rule_index: bool | int) -> None:
     source = normalize_codacy_fixture(

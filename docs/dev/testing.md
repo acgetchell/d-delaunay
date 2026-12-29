@@ -443,7 +443,7 @@ Default test recipes are split by target class:
 - `just test-cli` runs feature-gated binary unit and CLI integration tests.
 - `just test-python` runs Python tests.
 - `just test-features` composes `just test-unit-features` and
-  `just test-doc-features` for `diagnostics,count-allocations,bench`, selecting
+  `just test-doc-features` for `diagnostics,count-allocations,count-calls,bench`, selecting
   feature-only library unit tests in debug/release and doctests in release,
   plus `just test-allocation` for public integration tests with `count-allocations`
   and `just test-diagnostics-prelude` for opt-in diagnostics exports.

@@ -62,6 +62,8 @@ use super::{
     util::{UuidValidationError, make_uuid, validate_uuid},
 };
 
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::collections::{
     FastHashMap, NeighborBuffer, PeriodicOffsetBuffer, SimplexVertexBuffer, SimplexVertexKeyBuffer,
     SimplexVertexUuidBuffer, fast_hash_map_with_capacity,
@@ -778,6 +780,8 @@ impl<V, const D: usize> Simplex<V, D> {
     /// ```
     #[inline]
     pub fn contains_vertex(&self, vkey: VertexKey) -> bool {
+        #[cfg(feature = "count-calls")]
+        Operation::ContainsVertex.record(Some(D));
         self.vertices.contains(&vkey)
     }
 
@@ -1171,7 +1175,7 @@ impl<V, const D: usize> Simplex<V, D> {
     /// # }
     /// ```
     #[inline]
-    pub fn number_of_vertices(&self) -> usize {
+    pub const fn number_of_vertices(&self) -> usize {
         self.vertices.len()
     }
 

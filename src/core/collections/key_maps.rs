@@ -3,6 +3,8 @@
 //! These types describe the canonical hash-map shapes used for topology storage,
 //! validation, and geometric algorithm bookkeeping.
 
+#![forbid(unsafe_code)]
+
 use super::{FastHashMap, FastHashSet, Uuid};
 use crate::core::tds::{SimplexKey, VertexKey};
 

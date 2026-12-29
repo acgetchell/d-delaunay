@@ -3,11 +3,14 @@
 //! Manual diagnostics extracted from `profiling_suite`; excluded from release signals.
 //! Fixtures are initialized inside selected Criterion callbacks, before timing.
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group};
 use delaunay::prelude::geometry::{AdaptiveKernel, ExactPredicates};
 use std::{hint::black_box, sync::OnceLock};
 #[path = "common/bench_utils.rs"]
 pub mod bench_utils;
+#[cfg(feature = "count-calls")]
+#[path = "common/call_profile.rs"]
+mod call_profile;
 #[path = "common/profiling_fixtures.rs"]
 mod profiling_fixtures;
 use profiling_fixtures::{
@@ -60,4 +63,13 @@ fn bench_scaling(c: &mut Criterion) {
 }
 
 criterion_group!(name = benches; config = criterion_config(); targets = bench_scaling);
-criterion_main!(benches);
+
+/// Keep call counts independent of Criterion's adaptive iteration count.
+fn main() {
+    #[cfg(feature = "count-calls")]
+    if call_profile::run_if_requested() {
+        return;
+    }
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}

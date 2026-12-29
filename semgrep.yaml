@@ -420,6 +420,42 @@ rules:
         - "/examples/**/*.rs"
     pattern-regex: '(?m)^[ \t]*#\[cfg\(test\)\][^\n]*\n(?!(?:[ \t]*#\[[^\]]{0,800}\][ \t]*\n)*[ \t]*(?:pub(?:\([^\)\n]+\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\{)' # yamllint disable-line rule:line-length
 
+  - id: delaunay.rust.require-forbid-unsafe-code
+    languages:
+      - generic
+    severity: WARNING
+    message: "Add #![forbid(unsafe_code)] after the module documentation and before the first item."
+    metadata:
+      research-repo-tools:
+        representations: ["source"]
+      category: maintainability
+      rationale: >-
+        The crate forbids unsafe code globally. Repeat the prohibition in each
+        source file to make the policy explicit at the module boundary.
+    paths:
+      include:
+        - "/src/**/*.rs"
+    # Rust block comments nest. A bracket in a quoted attribute value
+    # does not end the attribute. Raw strings close with the opening
+    # delimiter's hash count. Consume each complete header token
+    # without backtracking into its contents, then report the first item.
+    pattern-regex: |-
+      (?x)\A
+      (?(DEFINE)
+        (?<block> /\* (?: [^*/]++ | /(?!\*) | \*(?!/) | (?&block) )*+ \*/ )
+        (?<raw> r (?<hashes> \#{0,255} ) " (?s:.*?) " \k<hashes> )
+        (?<attr> \[ (?:
+          [^\[\]"/r]++ | (?&raw) | r | "(?: [^"\\]++ | \\(?s:.) )*+"
+          | //[^\n]* | (?&block) | /(?![*/]) | (?&attr)
+        )*+ \] )
+      )
+      (?:
+        \s+ | //[^\n]* | (?&block)
+        | \#! (?! \[\s*forbid\s*\(\s*unsafe_code\s*,?\s*\)\s*\] ) (?&attr)
+      )*+
+      (?! \#!\[\s*forbid\s*\(\s*unsafe_code\s*,?\s*\)\s*\] )
+      (?: \K [^\n]+ | \z )
+
   - id: delaunay.rust.no-dead-code-suppressions-in-src
     languages:
       - generic

@@ -6,11 +6,15 @@
 #![forbid(unsafe_code)]
 
 use core::{array::from_fn, fmt, hint::cold_path};
+use la_stack::rational_dot;
 
 use super::conversions::ValueConversionError;
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::geometry::matrix::{
     BigRational, DEFAULT_SINGULAR_TOL, ExactF64Conversion, LaError, LaVector, Matrix, MatrixError,
-    RationalMatrix, RationalVector, SingularityReason, StackMatrixDispatchError, matrix_set,
+    RationalMatrix, RationalVector, SingularityReason, StackMatrixDispatchError, Tolerance,
+    matrix_set,
 };
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::{
@@ -312,10 +316,15 @@ impl From<LaError> for CircumcenterError {
 ///
 /// The fast path solves `A y = b` by LU, with rows `vᵢ` and entries
 /// `bᵢ = ‖vᵢ‖²`, then computes `C = x₀ + y / 2`. If forming a row or its
-/// squared norm overflows, the squared norm is subnormal or zero, or LU flags
-/// a numerically singular pivot, the fallback rebuilds and solves the system
-/// from the original coordinates in exact rational arithmetic before rounding
-/// the center.
+/// squared norm overflows, the squared norm is subnormal or zero, LU flags
+/// a small pivot, the pivot product cannot establish affine rank, or
+/// substitution overflows, the fallback rebuilds and solves
+/// the system from the original coordinates in exact rational arithmetic.
+/// The pivot threshold is the larger of the backend's absolute tolerance
+/// and `sqrt(sqrt(f64::EPSILON) * max(b))`. This guards against partial as
+/// well as complete loss of a squared height in the right-hand side. It is
+/// a heuristic, not an error bound on the center for arbitrary simplices.
+/// Above dimension eight the solve always uses the original rational inputs.
 ///
 /// # Arguments
 ///
@@ -356,7 +365,25 @@ pub fn circumcenter<const D: usize>(points: &[Point<D>]) -> Result<Point<D>, Cir
 /// A representable center can still lie more than `f64::MAX` from a vertex.
 pub(crate) struct CircumsphereSolution<const D: usize> {
     pub(crate) center: Point<D>,
-    pub(crate) offset: Result<LaVector<D>, LaError>,
+    offset: CircumsphereOffset<D>,
+}
+
+enum CircumsphereOffset<const D: usize> {
+    Rounded(LaVector<D>),
+    Subnormal { vector: LaVector<D>, radius: f64 },
+    Unrepresentable(LaError),
+}
+
+impl<const D: usize> CircumsphereSolution<D> {
+    /// Defer the norm so callers that need only the center do not require
+    /// a representable displacement or radius.
+    pub(crate) fn offset_and_radius(self) -> Result<(LaVector<D>, f64), LaError> {
+        match self.offset {
+            CircumsphereOffset::Rounded(vector) => Ok((vector, vector.norm()?)),
+            CircumsphereOffset::Subnormal { vector, radius } => Ok((vector, radius)),
+            CircumsphereOffset::Unrepresentable(error) => Err(error),
+        }
+    }
 }
 
 pub(crate) fn solve_circumsphere<const D: usize>(
@@ -384,6 +411,9 @@ pub(crate) fn solve_circumsphere<const D: usize>(
             dimension: D,
         });
     }
+    if D > 8 {
+        return exact_circumcenter_from_points(points);
+    }
 
     // Build matrix A and vector b for the linear system A * x = b.
     //
@@ -392,6 +422,7 @@ pub(crate) fn solve_circumsphere<const D: usize>(
 
     let mut a = Matrix::<D>::zero();
     let mut b_arr = [0.0f64; D];
+    let mut max_squared_distance = 0.0_f64;
     for i in 0..D {
         let coords_point = points[i + 1].coords();
 
@@ -412,6 +443,7 @@ pub(crate) fn solve_circumsphere<const D: usize>(
         match difference.norm_squared() {
             Ok(squared_distance) if squared_distance >= f64::MIN_POSITIVE => {
                 b_arr[i] = squared_distance;
+                max_squared_distance = max_squared_distance.max(squared_distance);
             }
             Ok(_) | Err(LaError::NonFinite { .. }) => {
                 return exact_circumcenter_from_points(points);
@@ -422,39 +454,57 @@ pub(crate) fn solve_circumsphere<const D: usize>(
 
     // Solve for x, then C = x0 + 1/2 * x.
     //
-    // Fast path: LU factorization with la-stack's default pivot tolerance.
-    // Exact fallback: when LU rejects the matrix as near-singular, use
-    // `RationalMatrix::solve` (fraction-free elimination, then explicit final
-    // coordinate rounding) for a robust result. This replaces the old `lu(0.0)`
-    // zero-tolerance fallback, which could silently accept truly singular matrices.
+    // A height h can survive as a pivot while h² loses most of its bits in
+    // b. For a right triangle the relative error in the recovered h² scales
+    // as ε max(b) / h². Switch to the original points before this exceeds
+    // √ε (roughly half the significand lost). LU compares lengths, not squares.
+    let relative_cutoff = (f64::EPSILON.sqrt() * max_squared_distance).sqrt();
+    let tolerance = Tolerance::try_new(DEFAULT_SINGULAR_TOL.get().max(relative_cutoff))?;
     let b_vec = LaVector::<D>::try_new(b_arr)?;
-    match a.lu(DEFAULT_SINGULAR_TOL) {
-        Ok(lu) => {
-            let solution = lu
-                .solve(b_vec)
-                .map_err(CircumcenterError::from)?
-                .into_array();
+    let solution = a.lu(tolerance).and_then(|lu| {
+        // Individually acceptable pivots can hide dependence in the original
+        // points. Through D=3 the cutoff already implies a sufficient product
+        // (see the rank bound in docs/numerical_robustness_guide.md).
+        if D >= 4 {
+            let pairs = i32::try_from(D / 2).expect("dimension is at most eight");
+            let mut limit = f64::EPSILON.sqrt() * max_squared_distance.powi(pairs);
+            if !D.is_multiple_of(2) {
+                limit *= max_squared_distance.sqrt();
+            }
+            if lu.det()?.abs() <= limit {
+                return Ok(None);
+            }
+        }
+        lu.solve(b_vec).map(Some)
+    });
+    match solution {
+        Ok(Some(solution)) => {
+            let solution = solution.into_array();
             let center = Point::try_new(from_fn(|index| {
                 0.5_f64.mul_add(solution[index], coords_0[index])
             }))?;
+            let offset = LaVector::try_new(solution.map(|value| 0.5 * value))?;
             Ok(CircumsphereSolution {
                 center,
-                offset: LaVector::try_new(solution.map(|value| 0.5 * value)),
+                offset: CircumsphereOffset::Rounded(offset),
             })
         }
-        Err(LaError::Singular {
-            reason: SingularityReason::Numerical { .. },
-            ..
-        }) => {
-            // Exact-arithmetic fallback: LU rejected the system as
-            // near-singular, so we use la-stack's rational-input solve.
-            // This path is cold — well-conditioned simplices return above.
+        Ok(None)
+        | Err(
+            LaError::Singular {
+                reason: SingularityReason::Numerical { .. },
+                ..
+            }
+            | LaError::NonFinite { .. },
+        ) => {
+            // A small pivot product calls for exact replay, not rejection.
+            // The rational solve also recovers terms lost forming b.
             cold_path();
             // LCOV_EXCL_START
             #[cfg(debug_assertions)]
             if std::env::var_os("DELAUNAY_DEBUG_LU_FALLBACK").is_some() {
                 tracing::debug!(
-                    "circumcenter<{D}>: LU near-singular, forming and solving the system rationally"
+                    "circumcenter<{D}>: LU could not resolve the system, retrying rationally"
                 );
             }
             // LCOV_EXCL_STOP
@@ -484,46 +534,76 @@ fn exact_circumcenter_from_points<const D: usize>(
     });
     let (exact, offset) = exact_circumsphere_from_coordinates(&reference, others)?;
     let center = Point::try_new(exact.to_rounded_f64()?.into_array())?;
+    let vector = match offset.to_rounded_f64() {
+        Ok(vector) => vector,
+        Err(error) => {
+            return Ok(CircumsphereSolution {
+                center,
+                offset: CircumsphereOffset::Unrepresentable(error),
+            });
+        }
+    };
+    // A component can round to zero even when the combined length rounds
+    // up. Only a uniformly tiny displacement needs the exact squared norm.
+    if vector
+        .as_array()
+        .iter()
+        .all(|x| x.abs() <= f64::MIN_POSITIVE)
+    {
+        let squared = offset.dot(&offset);
+        let minimum = BigRational::from_float(f64::MIN_POSITIVE).expect("finite constant");
+        if squared <= minimum.pow(2) {
+            return Ok(CircumsphereSolution {
+                center,
+                offset: CircumsphereOffset::Subnormal {
+                    vector,
+                    radius: round_subnormal_sqrt(&squared),
+                },
+            });
+        }
+    }
     Ok(CircumsphereSolution {
         center,
-        offset: offset.to_rounded_f64(),
+        offset: CircumsphereOffset::Rounded(vector),
     })
 }
 
-/// Exact circumcenter shared by binary64 simplices and periodic covering charts.
-/// Callers supply a validated D-simplex; no lattice translation is rounded away.
-pub(crate) fn exact_circumcenter_from_coordinates<const D: usize>(
-    reference: &[BigRational; D],
-    others: impl Iterator<Item = [BigRational; D]>,
-) -> Result<RationalVector<D>, LaError> {
-    Ok(exact_circumsphere_from_coordinates(reference, others)?.0)
+/// Round a nonnegative square root up to the smallest normal value.
+/// With t = 2^-1074, the squared length in units of t is scaled by 2^2148.
+/// Compare to the squared midpoint between adjacent subnormals, ties to even.
+pub(super) fn round_subnormal_sqrt(squared: &BigRational) -> f64 {
+    let numerator = squared.numer() << 2148_usize;
+    let denominator = squared.denom();
+    let lower = (&numerator / denominator).sqrt();
+    let midpoint = (&lower * 2_u32 + 1_u32).pow(2) * denominator;
+    let scaled = numerator << 2_usize;
+    let round_up = scaled > midpoint || (scaled == midpoint && lower.bit(0));
+    let bits = u64::try_from(lower).expect("at most 2^52 subnormal units");
+    f64::from_bits(bits + u64::from(round_up))
 }
 
-/// The system solves for twice the displacement from the reference vertex.
-/// Keep that displacement before translating the center so we avoid a second
-/// rational subtraction and preserve offsets lost when the center rounds.
-fn exact_circumsphere_from_coordinates<const D: usize>(
+/// Returns the exact center and its offset from the reference vertex.
+/// For each edge e the offset satisfies e · offset = (e · e) / 2.
+/// Keeping the offset lets periodic scans measure the radius directly and
+/// preserves information lost when an absolute center rounds to binary64.
+pub(crate) fn exact_circumsphere_from_coordinates<const D: usize>(
     reference: &[BigRational; D],
     others: impl Iterator<Item = [BigRational; D]>,
-) -> Result<(RationalVector<D>, [BigRational; D]), LaError> {
-    let zero = BigRational::from_float(0.0_f64).expect("zero is finite");
-    let half = BigRational::from_float(0.5_f64).expect("one half is finite");
+) -> Result<(RationalVector<D>, RationalVector<D>), LaError> {
+    let half = BigRational::new(1.into(), 2.into());
     let mut matrix = RationalMatrix::<D>::zero();
-    let mut rhs = from_fn(|_| zero.clone());
+    let mut rhs = [const { BigRational::ZERO }; D];
 
     for (row, coordinates) in others.enumerate() {
         for (column, origin) in reference.iter().enumerate() {
-            let relative = &coordinates[column] - origin;
-            rhs[row] += relative.clone() * relative.clone();
-            matrix.set(row, column, relative)?;
+            matrix.set(row, column, &coordinates[column] - origin)?;
         }
+        let edge = &matrix.as_rows()[row];
+        rhs[row] = rational_dot(edge, edge)? * &half;
     }
 
-    let mut offset = matrix.solve(&RationalVector::try_new(rhs)?)?.into_array();
-    for coordinate in &mut offset {
-        *coordinate *= &half;
-    }
-    let center = RationalVector::<D>::try_from_fn(|i| &reference[i] + &offset[i])?;
+    let offset = matrix.solve(&RationalVector::try_new(rhs)?)?;
+    let center = RationalVector::<D>::try_from_fn(|i| &reference[i] + &offset.as_array()[i])?;
     Ok((center, offset))
 }
 
@@ -564,8 +644,16 @@ fn exact_circumsphere_from_coordinates<const D: usize>(
 /// # Ok(())
 /// # }
 /// ```
+#[expect(
+    clippy::inline_always,
+    reason = "measured 2D and 4D circumradius calls benefit from inlining"
+)]
+#[inline(always)]
 pub fn circumradius<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
-    Ok(solve_circumsphere(points)?.offset?.norm()?)
+    #[cfg(feature = "count-calls")]
+    Operation::Circumradius.record(Some(D));
+    let (_, radius) = solve_circumsphere(points)?.offset_and_radius()?;
+    Ok(radius)
 }
 
 /// Calculate the circumradius given a precomputed circumcenter.
@@ -658,6 +746,45 @@ mod tests {
                 insphere_distance(&triangle(66.0), point(64.0, 66.0)).unwrap(),
                 InSphere::INSIDE
             );
+        }
+    }
+
+    #[test]
+    fn circumradius_subnormal_midpoint_preserves_offset_norm() {
+        // All center components round to zero. The true radius in units
+        // of the least subnormal is sqrt(D) / 2, which rounds to one.
+        fn check<const D: usize>() {
+            let points: Vec<_> = (0..=D)
+                .map(|i| {
+                    Point::try_new(from_fn(
+                        |j| if i == j + 1 { f64::from_bits(1) } else { 0.0 },
+                    ))
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                circumcenter(&points).unwrap(),
+                Point::try_new([0.; D]).unwrap()
+            );
+            assert_eq!(circumradius(&points).unwrap().to_bits(), 1);
+        }
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
+    }
+
+    #[test]
+    fn circumradius_subnormal_midpoint_rounds_ties_to_even() {
+        // Scaled 3-4-5 triangles have radii exactly 2.5t and 7.5t.
+        for (scale, expected) in [(1, 2), (3, 8)] {
+            let points = [
+                [0., 0.],
+                [f64::from_bits(3 * scale), 0.],
+                [0., f64::from_bits(4 * scale)],
+            ]
+            .map(|coords| Point::try_new(coords).unwrap());
+            assert_eq!(circumradius(&points).unwrap().to_bits(), expected);
         }
     }
 
@@ -795,6 +922,34 @@ mod tests {
         }
     }
 
+    /// Orthogonal extra edges keep the first two bisector equations unchanged.
+    fn check_circumcenter_recovery<const D: usize>(triangle: [[f64; 2]; 3], expected: [f64; 2]) {
+        let width = triangle[1][0];
+        let mut points = triangle
+            .map(|xy| {
+                let mut coords = [0.0; D];
+                coords[..2].copy_from_slice(&xy);
+                Point::try_new(coords).unwrap()
+            })
+            .to_vec();
+        for axis in 2..D {
+            let mut coords = *points[0].coords();
+            coords[axis] = width;
+            points.push(Point::try_new(coords).unwrap());
+        }
+        // Every choice of anchor and both vertex orders must agree.
+        for _ in 0..3 {
+            for _ in 0..2 {
+                let center = circumcenter(&points).unwrap();
+                let mut oracle = [width / 2.0; D];
+                oracle[..2].copy_from_slice(&expected);
+                assert_eq!(center.coords().map(f64::to_bits), oracle.map(f64::to_bits));
+                points.swap(1, 2);
+            }
+            points[..3].rotate_left(1);
+        }
+    }
+
     macro_rules! rational_circumcenter_test {
         ($dimension:literal) => {
             pastey::paste! {
@@ -805,6 +960,26 @@ mod tests {
                 #[test]
                 fn [<stable_radius_ $dimension d>]() {
                     assert_stable_radius::<$dimension>();
+                }
+                #[test]
+                fn [<circumcenter_recovers_partial_square_ $dimension d>]() {
+                    // Width² + 25 rounds to width² + 32. The hypotenuse
+                    // midpoint still has y = -1/2 for every anchor.
+                    let w = 2.0_f64.powi(28);
+                    check_circumcenter_recovery::<$dimension>(
+                        [[0.0, -3.0], [w, -3.0], [w, 2.0]],
+                        [w / 2.0, -0.5],
+                    );
+                }
+                #[test]
+                fn [<circumcenter_recovers_lu_overflow_ $dimension d>]() {
+                    // Both squared lengths fit, but adding them during
+                    // substitution overflows. The bisectors give y = 9b/4.
+                    let b = 1.5 * 2.0_f64.powi(511);
+                    check_circumcenter_recovery::<$dimension>(
+                        [[0.0, 0.0], [b, 0.0], [-b, b / 2.0]],
+                        [b / 2.0, 2.25 * b],
+                    );
                 }
             }
         };
@@ -1507,6 +1682,65 @@ mod tests {
     }
 
     #[test]
+    fn rank_check_preserves_independent_axes() {
+        fn check<const D: usize>(sides: [f64; D]) {
+            let mut points = vec![Point::try_new([0.0; D]).unwrap()];
+            for (axis, side) in sides.into_iter().enumerate() {
+                let mut coords = [0.0; D];
+                coords[axis] = side;
+                points.push(Point::try_new(coords).unwrap());
+            }
+            let expected = sides.map(|side| side / 2.0);
+            assert_eq!(
+                circumcenter(&points).unwrap(),
+                Point::try_new(expected).unwrap()
+            );
+        }
+        // Small pivot product, overflowing product, and the two sides of
+        // the dimension bound all have the same independent midpoint oracle.
+        let h = 2.0_f64.powi(-12);
+        check([1.0, h, h, h]);
+        check([2.0_f64.powi(300); 5]);
+        check([1.0; 8]);
+        check([1.0; 9]);
+    }
+
+    #[test]
+    fn rounded_edges_cannot_admit_a_singular_circumsphere() {
+        let u = 2.0_f64.powi(-12);
+        let t = 2.0_f64.powi(-53);
+        let mut coords = [[-1.0, -0.75, 0.0, 0.0, 0.0, 0.0]; 7];
+        coords[1] = [0.0; 6];
+        for (i, row) in coords.iter_mut().enumerate().take(6).skip(2) {
+            row[i - 1] += u;
+            row[i] += 1.0;
+        }
+        // Vertices 0, 1 and 6 are exactly collinear. Subtracting vertex
+        // zero rounds the first two coordinates inconsistently in row six.
+        coords[6] = [t, 0.75 * t, 0.0, 0.0, 0.0, 0.0];
+        let points = coords.map(|p| Point::try_new(p).unwrap());
+        for anchor in 0..points.len() {
+            let mut ordered = points;
+            ordered.swap(0, anchor);
+            for result in [
+                circumcenter(&ordered).map(|_| ()),
+                circumradius(&ordered).map(|_| ()),
+            ] {
+                assert_matches!(
+                    result,
+                    Err(CircumcenterError::LinearAlgebraFailure {
+                        source: LaError::Singular {
+                            reason: SingularityReason::Exact,
+                            ..
+                        }
+                    }),
+                    "anchor={anchor}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_circumcenter_exact_fallback_near_singular_3d() {
         // Near-degenerate tetrahedron: the fourth vertex lies barely off the
         // plane of the first three. The resulting linear system is
@@ -1569,6 +1803,41 @@ mod tests {
         let expected_y = eps.mul_add(eps, -0.25) / (2.0 * eps);
         for (&actual, expected) in center.coords().iter().zip([0.5, expected_y]) {
             assert_relative_eq!(actual, expected, epsilon = 0.0, max_relative = 1e-14);
+        }
+    }
+
+    #[test]
+    fn circumcenter_preserves_height_lost_in_rounded_rhs() {
+        // Include a pivot below the absolute tolerance, one above it, and
+        // the same thin triangle scaled until its short edge has unit length.
+        for (width, h) in [
+            (1.0, f64::EPSILON),
+            (1.0, 2.0_f64.powi(-28)),
+            (2.0_f64.powi(28), 1.0),
+        ] {
+            // Even the correctly rounded solve of the stored system loses h
+            // because width² + h² has already rounded to width².
+            let rows = [[width, 0.0], [width, h]];
+            let matrix = Matrix::try_from_rows(rows).unwrap();
+            let rhs = LaVector::try_new([width * width, h.mul_add(h, width * width)]).unwrap();
+            let direct = matrix.solve_direct(rhs).unwrap().expect("order two");
+            let runtime = matrix.solve(rhs).unwrap();
+            for solution in [direct, runtime] {
+                assert_eq!(solution.as_array()[1].abs().to_bits(), 0);
+            }
+
+            let points = [
+                Point::try_new([0.0, 0.0]).unwrap(),
+                Point::try_new(rows[0]).unwrap(),
+                Point::try_new(rows[1]).unwrap(),
+            ];
+            let center = circumcenter(&points).unwrap();
+            // The circumcenter of a right triangle bisects its hypotenuse.
+            assert_eq!(
+                center.coords().map(f64::to_bits),
+                [width / 2.0, h / 2.0].map(f64::to_bits),
+                "width={width}, height={h}"
+            );
         }
     }
 

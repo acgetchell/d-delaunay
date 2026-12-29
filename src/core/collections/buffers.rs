@@ -3,6 +3,8 @@
 //! The aliases in this module document the expected cardinality of common
 //! intermediate collections while keeping hot paths allocation-conscious.
 
+#![forbid(unsafe_code)]
+
 use super::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, Uuid};
 use crate::core::facet::FacetHandle;
 use crate::core::tds::{SimplexKey, VertexKey};

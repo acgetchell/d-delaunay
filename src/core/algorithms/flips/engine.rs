@@ -233,7 +233,7 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
     for &omit in removed_face_vertices {
         let mut vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE> =
             SmallBuffer::with_capacity(D + 1);
-        vertices.extend_from_slice(inserted_face_vertices);
+        vertices.extend(inserted_face_vertices);
         for &v in removed_face_vertices {
             if v != omit {
                 vertices.push(v);

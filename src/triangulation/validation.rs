@@ -107,6 +107,8 @@
 //! construction workflow; explicit or deserialized connectivity without that
 //! provenance is rejected rather than treated as a PL-manifold proof.
 
+#![forbid(unsafe_code)]
+
 use crate::core::algorithms::insertion::{InsertionError, InsertionTopologyValidationContext};
 use crate::core::collections::{
     FacetToSimplicesMap, FastHashMap, FastHashSet, SimplexKeyBuffer, SimplexKeySet,

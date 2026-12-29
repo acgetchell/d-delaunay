@@ -68,13 +68,9 @@ jobs:
 
       - name: Set Codacy paths
         env:
-          CODACY_TOOL: ${{ matrix.tool }}
-        run: |
-          set -euo pipefail
-          {
-            echo "CODACY_WORKDIR=$RUNNER_TEMP/codacy-src"
-            echo "CODACY_SARIF=$RUNNER_TEMP/results-$CODACY_TOOL.sarif"
-          } >> "$GITHUB_ENV"
+          CODACY_WORKDIR: ${{ runner.temp }}/codacy-src
+          CODACY_SARIF: ${{ runner.temp }}/results-${{ matrix.tool }}.sarif
+        run: uv run --locked --no-sync --no-python-downloads research-repo-tools ci export CODACY_WORKDIR CODACY_SARIF
 
       - name: Prepare workspace copy without .git
         run: |

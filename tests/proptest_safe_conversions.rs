@@ -140,7 +140,7 @@ gen_safe_usize_preserves_const!(prop_safe_usize_preserves_one, 1_usize, 1.0_f64,
 
 // Monotonicity test retained for f64
 repo_proptest! {
-    /// Property: safe_usize_to_scalar is monotonic for safe values
+    /// Property: `safe_usize_to_scalar` is monotonic for safe values
     #[test]
     fn prop_safe_usize_monotonic(value1 in safe_usize(), value2 in safe_usize()) {
         let result1: Result<f64, _> = safe_usize_to_scalar(value1);

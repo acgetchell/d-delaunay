@@ -1,7 +1,7 @@
 """Consumer policy over the installed complete-acquisition contract.
 
 Tiny native Python fixtures exercise workflow correctness, never performance.
-Git revision resolution is modeled; these tests do not mutate any Git state.
+Git revisions are modeled. The profile status test uses disposable repositories.
 """
 
 import hashlib
@@ -21,9 +21,9 @@ from research_repo_tools import (
     candidate_reuse,
     common_measurement,
     dependency_provenance,
+    git_inspect,
     measurement,
     performance_release,
-    publication as publication_api,
     release_backup,
     release_evidence,
     release_interfaces,
@@ -499,7 +499,7 @@ def model_source_reads(root: Path, monkeypatch: pytest.MonkeyPatch, *, inaugural
     def git(_directory: Path, *args: str, input: bytes | None = None) -> bytes:  # noqa: A002 - Match the Git fixture interface.
         if args == ("rev-parse", "--show-prefix"):
             return b""
-        if args[0] == "rev-parse":
+        if args[0] in ("show-ref", "rev-parse"):
             ref = args[-1].removeprefix("refs/tags/").removesuffix("^{commit}")
             return ((ref if ref in revisions else "b" * 40 if ref == "v0.8.2" else next(reversed(revisions))) + "\n").encode()
         if args[0] == "ls-tree":
@@ -517,6 +517,140 @@ def model_source_reads(root: Path, monkeypatch: pytest.MonkeyPatch, *, inaugural
     monkeypatch.setattr(source_exports, "_git", git)
     monkeypatch.setattr(source_exports, "select_files", lambda *_args, **_kwargs: tuple(sorted(next(reversed(revisions.values())))))
     return revisions
+
+
+@pytest.mark.parametrize("ref", ["current", "v0.8.2"])
+@pytest.mark.parametrize("status", [0, 23])
+def test_profile_uses_selected_source_and_cleans_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str, status: int) -> None:
+    """Use RRT's real source export. Simulate Git reads and the native benchmark only."""
+    root = tmp_path / "profile project"
+    root.mkdir()
+    (root / "Cargo.toml").write_bytes(b'[package]\nname = "fixture"\n')
+    (root / "README.md").write_bytes(b"fixture")
+    (root / "rust-toolchain.toml").write_bytes(b'[toolchain]\nchannel = "stable"\n')
+    revisions = model_source_reads(root, monkeypatch)
+    revisions["b" * 40]["rust-toolchain.toml"] = b'[toolchain]\nchannel = "1.99.0"\n'
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated.git"))
+    monkeypatch.setattr(benchmark_utils, "resolve_revision", lambda *_args: "a" * 40)
+    monkeypatch.setattr(benchmark_utils, "git_status_bytes", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, stdout=b" M README.md\0"))
+
+    def resolve(args: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        assert cwd == root
+        assert args[-2:] == ["--end-of-options", "v0.8.2^{commit}"]
+        assert "GIT_DIR" not in env
+        return subprocess.CompletedProcess(args, 0, stdout="b" * 40 + "\n")
+
+    selected: list[Path] = []
+
+    def profile(command: str, args: list[str], *, cwd: Path, timeout: float | None, env: dict[str, str] | None = None) -> None:
+        assert command == "just"
+        assert args[0] == "_profile-run"
+        assert cwd == root
+        checkout = Path(args[1])
+        selected.append(checkout)
+        if ref == "current":
+            assert checkout.samefile(root)
+            assert args[2:6] == ["stable", "current", "a" * 40, "yes"]
+        else:
+            assert not checkout.samefile(root)
+            assert (checkout / "src/lib.rs").read_bytes() == b"// baseline scientific source\n"
+            assert args[2:6] == ["1.99.0", ref, "b" * 40, "no"]
+        output = Path(args[6])
+        assert env is not None
+        assert Path(env["CRITERION_HOME"]) == output / "target/criterion"
+        assert output.parent == root / "target/profile-runs"
+        assert output.name.startswith(f"{ref}-{args[2]}-{args[4][:12]}-")
+        assert output.is_dir()
+        if status:
+            raise subprocess.CalledProcessError(status, args)
+
+    monkeypatch.setattr(benchmark_utils, "run_git_command", resolve)
+    monkeypatch.setattr(benchmark_utils, "run_command_live", profile)
+    args = benchmark_utils.create_argument_parser().parse_args(["profile", f"--toolchain={ref if ref != 'current' else ''}"])
+    if status:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            benchmark_utils.execute_command(args, root)
+        assert failure.value.returncode == status
+    else:
+        benchmark_utils.execute_command(args, root)
+    assert len(selected) == 1
+    assert selected[0].exists() == (ref == "current")
+    assert (root / "README.md").read_bytes() == b"fixture"
+
+
+def test_profile_dirty_state_belongs_to_selected_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ambient clean repository must not hide uncommitted profile inputs."""
+    selected, ambient = tmp_path / "selected", tmp_path / "ambient"
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    for root in (selected, ambient):
+        root.mkdir()
+        run_command("git", ["--no-pager", "init", "--quiet"], cwd=root, env=env)
+    (selected / "Cargo.toml").write_text('[package]\nname = "fixture"\n', encoding="utf-8")
+    monkeypatch.setenv("GIT_DIR", str(ambient / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(ambient))
+    monkeypatch.setattr(benchmark_utils, "resolve_revision", lambda *_args: "a" * 40)
+    launches: list[list[str]] = []
+
+    def profile(_command: str, args: list[str], **_kwargs: object) -> None:
+        launches.append(args)
+
+    monkeypatch.setattr(benchmark_utils, "run_command_live", profile)
+    args = benchmark_utils.create_argument_parser().parse_args(["profile", "--toolchain=stable"])
+    benchmark_utils.execute_command(args, selected)
+    assert len(launches) == 1
+    assert launches[0][5] == "yes"
+
+
+@pytest.mark.parametrize("inherited", ["absolute", "relative"])
+def test_profile_retains_colliding_refs_and_failed_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str) -> None:
+    """A failed attempt must leave all earlier evidence intact, even at the same revision."""
+    (tmp_path / "Cargo.toml").write_bytes(b'[package]\nname = "fixture"\n')
+    (tmp_path / "README.md").write_bytes(b"fixture")
+    model_source_reads(tmp_path, monkeypatch)
+    monkeypatch.setattr(benchmark_utils, "run_git_command", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, stdout="b" * 40))
+    shared = tmp_path / "shared samples"
+    monkeypatch.setenv("CRITERION_HOME", str(shared) if inherited == "absolute" else "samples")
+    outputs: list[Path] = []
+
+    def profile(command: str, args: list[str], *, cwd: Path, timeout: float | None, env: dict[str, str] | None = None) -> None:
+        output = Path(args[6])
+        outputs.append(output)
+        home = Path(args[1]) / (os.environ if env is None else env)["CRITERION_HOME"]
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "sample.json").write_text(str(len(outputs)), encoding="utf-8")
+        (output / "profile_metadata.md").write_text(args[3], encoding="utf-8")
+        if len(outputs) > 1:
+            raise subprocess.CalledProcessError(23, args)
+
+    monkeypatch.setattr(benchmark_utils, "run_command_live", profile)
+    parser = benchmark_utils.create_argument_parser()
+    for ref in ("feature/x", "feature_x", "feature/x"):
+        args = parser.parse_args(["profile", "--toolchain=stable", f"--code-ref={ref}"])
+        if not outputs:
+            benchmark_utils.execute_command(args, tmp_path)
+        else:
+            with pytest.raises(subprocess.CalledProcessError):
+                benchmark_utils.execute_command(args, tmp_path)
+    assert len(set(outputs)) == 3
+    assert not shared.exists()
+    assert [(path / "target/criterion/sample.json").read_text(encoding="utf-8") for path in outputs] == ["1", "2", "3"]
+    assert [(path / "profile_metadata.md").read_text(encoding="utf-8") for path in outputs] == ["feature/x", "feature_x", "feature/x"]
+
+
+def test_profile_setup_timeout_reports_captured_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "Cargo.toml").touch()
+    monkeypatch.setattr(sys, "argv", ["benchmark-utils", "profile", "--code-ref=topic", "--project-root", str(tmp_path)])
+
+    def timeout(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(["git", "rev-parse"], 30, output=b"partial revision", stderr=b"lookup stalled")
+
+    monkeypatch.setattr(benchmark_utils, "run_git_command", timeout)
+    with pytest.raises(SystemExit) as error:
+        benchmark_utils.main()
+    assert error.value.code == 1
+    diagnostic = capsys.readouterr().err
+    assert diagnostic.count("lookup stalled") == 1
+    assert diagnostic.count("partial revision") == 1
 
 
 def acquire_owned_fixture(root: Path, monkeypatch: pytest.MonkeyPatch, *, phases: int = 2) -> Path:
@@ -603,7 +737,7 @@ def assert_final_candidate_binding(root: Path, owner: Path, revisions: dict[str,
     monkeypatch.setattr(release_interfaces, "resolve_revision", lambda *_args: commit)
     monkeypatch.setattr(measurement, "resolve_revision", lambda *_args: commit)
     monkeypatch.setattr(release_workflow, "require_release_checkout", lambda *_args: None)
-    monkeypatch.setattr(release_workflow, "run_git_command", lambda *args, **_kwargs: subprocess.CompletedProcess(args, 0, commit, ""))
+    monkeypatch.setattr(release_publishing, "run_git_command", lambda *args, **_kwargs: subprocess.CompletedProcess(args, 0, commit, ""))
     native = model_signed_evidence(root, commit, monkeypatch)
     original_events = (root / "events.log").read_bytes()
     base = ["--root", str(root), "release"]
@@ -704,18 +838,19 @@ def assert_published_candidate_reader(owner: Path, accepted: Path, artifact: Pat
 def publication_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Model existing-baseline and absent-prospective tag reads only."""
 
-    def git_read(arguments: list[str], *, cwd: Path, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    def git_read(arguments: list[str], *, cwd: Path, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
         assert cwd == tmp_path
-        if arguments == ["--no-pager", "show-ref", "--verify", "--quiet", "refs/tags/v0.8.3"]:
+        if arguments[-4:] == ["show-ref", "--verify", "--quiet", "refs/tags/v0.8.3"]:
             return subprocess.CompletedProcess(arguments, 1, b"", b"")
-        if arguments == ["--no-pager", "--no-replace-objects", "rev-parse", "--show-prefix"]:
+        assert "--no-replace-objects" in arguments
+        if arguments[-2:] in (["rev-parse", "--show-prefix"], ["check-ref-format", "refs/tags/v0.8.2"]):
             return subprocess.CompletedProcess(arguments, 0, b"", b"")
-        if arguments == ["--no-pager", "--no-replace-objects", "check-ref-format", "refs/tags/v0.8.2"]:
-            return subprocess.CompletedProcess(arguments, 0, b"", b"")
-        assert arguments == ["--no-pager", "--no-replace-objects", "rev-parse", "--verify", "refs/tags/v0.8.2^{commit}"]
+        if arguments[-4:] == ["show-ref", "--verify", "--hash", "refs/tags/v0.8.2"]:
+            return subprocess.CompletedProcess(arguments, 0, b"c" * 40 + b"\n", b"")
+        assert arguments[-3:] == ["rev-parse", "--verify", "c" * 40 + "^{commit}"]
         return subprocess.CompletedProcess(arguments, 0, b"b" * 40 + b"\n", b"")
 
-    monkeypatch.setattr(publication_api, "run_git_bytes", git_read)
+    monkeypatch.setattr(git_inspect, "run_git_bytes", git_read)
 
 
 def publication_history(
@@ -803,7 +938,11 @@ def test_consumer_preparation_strict_promotion_and_readme_publication(tmp_path: 
     measurements = "100<br>[90, 110]" if inaugural else "100<br>[90, 110] | 100<br>[90, 110] | 1"
     assert f"| 5D construction (12 vertices) | {measurements} |" in readme.splitlines()
     assert ("Baseline / current" in readme) == (not inaugural)
-    assert "Selection coverage:" in readme
+    count = len(identities)
+    assert f"{4 * count} of {173 * count} release-signal measurements shown ({169 * count} omitted)." in readme
+    assert f"working-tree snapshot based on commit {'a' * 40}" in readme
+    measured = next(source for _, phase, _, source in observations if phase == "current")
+    assert f"measured source SHA-256 {measured.source_sha256}" in " ".join(readme.split())
     assert (tmp_path / "docs/assets/bench/release-performance.csv").is_file()
     run_command(
         "uv",

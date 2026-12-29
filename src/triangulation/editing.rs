@@ -4,6 +4,8 @@
 //! For toroidal edits in a selected lifted chart, compose the transactional
 //! [`PachnerMoves`](crate::pachner::PachnerMoves) proposal API instead.
 
+#![forbid(unsafe_code)]
+
 use crate::core::algorithms::insertion::InsertionError;
 use crate::core::tds::VertexKey;
 use crate::core::traits::data_type::DataType;

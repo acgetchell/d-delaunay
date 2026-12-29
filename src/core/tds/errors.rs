@@ -3,6 +3,8 @@
 //! This module keeps the public error vocabulary separate from the storage and
 //! mutation implementation.
 
+#![forbid(unsafe_code)]
+
 use super::{SimplexKey, VertexKey};
 use crate::core::algorithms::flips::{FlipError, FlipNeighborWiringError};
 use crate::core::facet::FacetError;

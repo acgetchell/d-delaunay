@@ -154,12 +154,16 @@ If it does, record its full SHA as `PREPARATION_SHA` and continue to preflight. 
 <a id="119-verify-benchmark-evidence"></a>
 **Verify benchmark evidence.**
 Restore the original owner and clean commit. Use [benchmark corrections](#correct-a-candidate-after-acquisition) for a source,
-harness, workload or receipt mismatch.
+harness, workload or receipt mismatch. For an unpushed candidate, review the corrected diff and amend only with
+maintainer authorization. Record the replacement preparation SHA and rerun `just release-preflight` and all push gates.
+After a push, use a follow-up commit and verify the new head.
 
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="120-run-the-security-checks"></a>
 **Run the security checks.**
-Inspect the failing scanner and report. Fix a confirmed issue, reconcile any measured input change, and refresh all push gates on the final candidate.
+Inspect the failing scanner and report. For a retained Criterion field, [compare the redacted reports](dev/commands.md#dependency-and-secret-scanning)
+and restore the original run and evidence from backup if needed. Keep the scanner policy independent of run IDs.
+Fix a confirmed issue, reconcile any measured input change, and refresh all push gates on the final candidate.
 
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="121-run-local-ci"></a>
@@ -622,7 +626,7 @@ The first release reports absolute timings with intervals. A compatible successo
 For an independent visibility check from outside the checkout, set `CAPTURED_TARGET` to the original `draft/target.json` from the commit handoff.
 
 ```bash
-uvx --no-config --isolated --python 3.15 --from research-repo-tools==0.3.7 \
+uvx --no-config --isolated --python 3.15 --from research-repo-tools==0.3.8 \
   research-repo-tools release visibility "$TAG" \
   --repository acgetchell/delaunay --registry crates-io --package delaunay \
   --required-asset "delaunay-$TAG-criterion-baseline.tar.gz" \
@@ -684,7 +688,7 @@ Validate the source with `just check-config`, `just python-check`,
 providers and never upload crates. Native CI and successful approved publication
 remain separate rollout evidence.
 
-[draft-recovery]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/PREPARING_DRAFTS.md#retry-and-recovery
-[benchmark-recovery]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response
-[benchmark-retries]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#resume-a-terminal-benchmark-fetch-failure
-[series]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases
+[draft-recovery]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/PREPARING_DRAFTS.md#retry-and-recovery
+[benchmark-recovery]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response
+[benchmark-retries]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#resume-a-terminal-benchmark-fetch-failure
+[series]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases

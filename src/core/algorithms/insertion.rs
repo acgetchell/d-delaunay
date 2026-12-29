@@ -67,6 +67,7 @@ use crate::validation_report::InvariantError;
 use std::env::var_os;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::iter::repeat_n;
 use uuid::Uuid;
 
 /// Reason for hull extension failure.
@@ -3381,7 +3382,7 @@ where
             let vertex_count = simplex.number_of_vertices();
             let old_neighbors: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> =
                 simplex.neighbor_keys().map_or_else(
-                    || SmallBuffer::from_elem(None, vertex_count),
+                    || repeat_n(None, vertex_count).collect(),
                     |neighbors| {
                         let mut old_neighbors = SmallBuffer::new();
                         old_neighbors.extend(neighbors);
@@ -3584,7 +3585,7 @@ where
                 .ok_or(NeighborWiringError::MissingSimplex { simplex_key })?;
 
             simplex.neighbor_keys().map_or_else(
-                || SmallBuffer::from_elem(None, rebuilt.len()),
+                || repeat_n(None, rebuilt.len()).collect(),
                 Iterator::collect,
             )
         };
@@ -4834,7 +4835,7 @@ mod tests {
             .expect("test fixture simplex should exist");
         let mut neighbors: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> = simplex
             .neighbor_keys()
-            .map_or_else(|| SmallBuffer::from_elem(None, D + 1), Iterator::collect);
+            .map_or_else(SmallBuffer::new, Iterator::collect);
         neighbors.resize(D + 1, None);
         neighbors[usize::from(facet_idx)] = neighbor;
         simplex

@@ -13,6 +13,8 @@
 //! to find an axis spanning at least a full period. The domain proves period
 //! validity; translations still check newly computed coordinate representability.
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 
 /// Errors that can occur while parsing a toroidal fundamental domain.

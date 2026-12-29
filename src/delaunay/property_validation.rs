@@ -9,23 +9,23 @@
 #![forbid(unsafe_code)]
 
 use crate::core::collections::{
-    KeyBasedVertexMap, NeighborBuffer, SimplexVertexKeyBuffer, ViolationBuffer,
+    GeometricPointBuffer, KeyBasedVertexMap, NeighborBuffer, SimplexVertexBuffer,
+    SimplexVertexKeyBuffer, ViolationBuffer,
 };
 use crate::core::simplex::{NeighborSlot, Simplex, SimplexValidationError};
 use crate::core::tds::{SimplexKey, Tds, TdsError, VertexKey};
-use crate::geometry::matrix::{BigRational, LaError};
+use crate::geometry::matrix::{BigRational, LaError, RationalVector};
 use crate::geometry::point::Point;
 use crate::geometry::predicates::{InSphere, Orientation, circumsphere_coordinate_bounds};
 use crate::geometry::robust_predicates::{
     robust_insphere, robust_orientation, strict_insphere_consistency_enabled,
 };
 use crate::geometry::traits::coordinate::CoordinateConversionError;
-use crate::geometry::util::circumsphere::exact_circumcenter_from_coordinates;
+use crate::geometry::util::circumsphere::exact_circumsphere_from_coordinates;
 use crate::topology::traits::global_topology_model::{
     GlobalTopologyModel, GlobalTopologyModelAdapter, GlobalTopologyModelError,
 };
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
-use smallvec::SmallVec;
 use std::array::from_fn;
 use thiserror::Error;
 
@@ -217,7 +217,7 @@ impl DelaunayViolationReport {
     /// assert!(report.is_valid());
     /// ```
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.violating_simplices.is_empty() && self.violation_details.is_empty()
     }
 
@@ -271,7 +271,7 @@ pub struct DelaunayViolationDetail {
 fn validate_simplex_delaunay<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
-    simplex_vertex_points: &mut SmallVec<[Point<D>; 8]>,
+    simplex_vertex_points: &mut SimplexVertexBuffer<Point<D>>,
     use_bounds: bool,
 ) -> Result<Option<SimplexKey>, DelaunayValidationError> {
     Ok(
@@ -284,7 +284,7 @@ fn validate_simplex_delaunay<U, V, const D: usize>(
 fn first_delaunay_violation_witness<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
-    simplex_vertex_points: &mut SmallVec<[Point<D>; 8]>,
+    simplex_vertex_points: &mut SimplexVertexBuffer<Point<D>>,
     use_bounds: bool,
 ) -> Result<Option<VertexKey>, DelaunayValidationError> {
     let Some(simplex) = tds.simplex(simplex_key) else {
@@ -301,12 +301,11 @@ fn first_delaunay_violation_witness<U, V, const D: usize>(
         })?;
 
     // Get the simplex's vertex set for exclusion
-    let simplex_vertex_keys: SmallVec<[VertexKey; 8]> =
-        simplex.vertices().iter().copied().collect();
+    let simplex_vertex_keys = simplex.vertices();
 
     // Build the simplex's circumsphere
     simplex_vertex_points.clear();
-    for &vkey in &simplex_vertex_keys {
+    for &vkey in simplex_vertex_keys {
         let Some(v) = tds.vertex(vkey) else {
             return Err(DelaunayValidationError::TriangulationState {
                 source: TdsError::MissingSimplexVertex {
@@ -405,7 +404,7 @@ pub fn is_delaunay_property_only<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
 ) -> Result<(), DelaunayValidationError> {
     // Reusable buffer to minimize allocations
-    let mut simplex_vertex_points: SmallVec<[Point<D>; 8]> = SmallVec::with_capacity(D + 1);
+    let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
     let use_bounds = can_bound_circumsphere_scan(tds);
 
     // Check each simplex using the shared validation helper
@@ -493,7 +492,7 @@ pub fn find_delaunay_violations<U, V, const D: usize>(
         );
     }
     let mut violating_simplices = ViolationBuffer::new();
-    let mut simplex_vertex_points: SmallVec<[Point<D>; 8]> = SmallVec::with_capacity(D + 1);
+    let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
     let use_bounds = can_bound_circumsphere_scan(tds);
 
     #[cfg(any(test, debug_assertions))]
@@ -689,51 +688,53 @@ fn periodic_delaunay_violation_report<U, V, const D: usize>(
                 simplex_key,
                 source,
             })?;
-        let points = exact_periodic_simplex_points(
+        let mut points = exact_periodic_simplex_points(
             tds,
             simplex_key,
             simplex,
             model,
             &periods,
             &exact_points,
-        )?;
-        let center =
-            exact_circumcenter_from_coordinates(&points[0], points.iter().skip(1).cloned())
-                .map_err(|source| DelaunayValidationError::Circumsphere {
-                    simplex_key,
-                    source: Box::new(source),
-                })?
-                .into_array();
-        let radius_squared: BigRational = center
-            .iter()
-            .zip(&points[0])
-            .map(|(center, point)| {
-                let delta = center - point;
-                &delta * &delta
-            })
-            .sum();
-        let offending_vertex = tds.vertex_keys().find(|&vertex_key| {
+        )?
+        .into_iter();
+        let reference = points
+            .next()
+            .ok_or(DelaunayValidationError::InvalidSimplex {
+                simplex_key,
+                source: SimplexValidationError::VertexCountMismatch {
+                    actual: 0,
+                    expected: D + 1,
+                    dimension: D,
+                },
+            })?;
+        let sphere_error = |source| DelaunayValidationError::Circumsphere {
+            simplex_key,
+            source: Box::new(source),
+        };
+        let (center, offset) =
+            exact_circumsphere_from_coordinates(&reference, points).map_err(sphere_error)?;
+        let radius_squared = offset.dot(&offset);
+        for vertex_key in tds.vertex_keys() {
             let point = &exact_points[&vertex_key];
-            let distance_squared: BigRational = (0..D)
-                .map(|axis| {
-                    let delta = &center[axis] - &point[axis];
-                    let image = (&delta / &periods[axis]).round();
-                    let residual = delta - &periods[axis] * image;
-                    &residual * &residual
-                })
-                .sum();
-            distance_squared < radius_squared
-        });
-        if let Some(offending_vertex) = offending_vertex {
+            let residual = RationalVector::<D>::try_from_fn(|axis| {
+                let delta = &center.as_array()[axis] - &point[axis];
+                let image = (&delta / &periods[axis]).round();
+                delta - &periods[axis] * image
+            })
+            .map_err(sphere_error)?;
+            if residual.dot(&residual) >= radius_squared {
+                continue;
+            }
             report.violating_simplices.push(simplex_key);
             report.violation_details.push(DelaunayViolationDetail {
                 simplex_key,
                 simplex_vertices: simplex.vertices().iter().copied().collect(),
-                offending_vertex: Some(offending_vertex),
+                offending_vertex: Some(vertex_key),
                 neighbor_simplices: simplex
                     .neighbor_slots()
                     .map_or_else(NeighborBuffer::new, |slots| slots.iter().copied().collect()),
             });
+            break;
         }
         Ok(())
     };
@@ -758,7 +759,7 @@ fn exact_periodic_simplex_points<U, V, const D: usize>(
     model: &GlobalTopologyModelAdapter<D>,
     periods: &[BigRational; D],
     exact_points: &KeyBasedVertexMap<[BigRational; D]>,
-) -> Result<SmallVec<[[BigRational; D]; 8]>, DelaunayValidationError> {
+) -> Result<GeometricPointBuffer<BigRational, D>, DelaunayValidationError> {
     simplex
         .vertices()
         .iter()
@@ -820,7 +821,7 @@ fn first_offending_vertex<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
 ) -> Option<VertexKey> {
-    let mut simplex_vertex_points: SmallVec<[Point<D>; 8]> = SmallVec::with_capacity(D + 1);
+    let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
     first_delaunay_violation_witness(
         tds,
         simplex_key,
@@ -1366,7 +1367,7 @@ mod tests {
             tds.insert_vertex_with_mapping(test_vertex([f64::from(distance); D]))
                 .unwrap();
         }
-        let mut buffer = SmallVec::new();
+        let mut buffer = SimplexVertexBuffer::new();
         assert_eq!(
             first_delaunay_violation_witness(&tds, simplex, &mut buffer, true).unwrap(),
             None
@@ -1439,7 +1440,7 @@ mod tests {
         tds.insert_vertex_with_mapping(test_vertex([1.0e308, 0.0]))
             .unwrap();
         assert!(!can_bound_circumsphere_scan(&tds));
-        let mut buffer = SmallVec::new();
+        let mut buffer = SimplexVertexBuffer::new();
         let exhaustive = first_delaunay_violation_witness(&tds, simplex, &mut buffer, false);
         assert_eq!(
             first_delaunay_violation_witness(

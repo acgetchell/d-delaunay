@@ -41,7 +41,12 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+  RUST_BACKTRACE: "1"
+  BENCH_SAMPLE_SIZE: "10"
+  BENCH_WARMUP_SECS: "2"
+  BENCH_MEASUREMENT_TIME: "3"
+  # The shared exporter only accepts nonempty values. A blank filter runs the full suite.
+  BENCH_FILTER_VALUE: ""
 
 jobs:
   comprehensive-profiling:
@@ -82,19 +87,20 @@ jobs:
             echo "Invalid benchmark filter." >&2
             exit 2
           fi
-          {
-            echo "BENCH_FILTER_VALUE=$selected_filter"
-            echo "PROFILE_METADATA_MODE=$INPUT_MODE"
-            echo "PROFILE_METADATA_SUITE=$INPUT_SUITE"
-            echo "BENCH_SAMPLE_SIZE=10"
-            echo "BENCH_WARMUP_SECS=2"
-            echo "BENCH_MEASUREMENT_TIME=3"
-          } >> "$GITHUB_ENV"
-          if [[ "$INPUT_MODE" == "development" ]]; then
-            echo "PROFILING_DEV_MODE=1" >> "$GITHUB_ENV"
-          else
-            echo "BENCH_LARGE_SCALE=1" >> "$GITHUB_ENV"
+          export PROFILE_METADATA_MODE="$INPUT_MODE" PROFILE_METADATA_SUITE="$INPUT_SUITE"
+          fields=(PROFILE_METADATA_MODE PROFILE_METADATA_SUITE)
+          if [[ -n "$selected_filter" ]]; then
+            export BENCH_FILTER_VALUE="$selected_filter"
+            fields+=(BENCH_FILTER_VALUE)
           fi
+          if [[ "$INPUT_MODE" == "development" ]]; then
+            export PROFILING_DEV_MODE=1
+            fields+=(PROFILING_DEV_MODE)
+          else
+            export BENCH_LARGE_SCALE=1
+            fields+=(BENCH_LARGE_SCALE)
+          fi
+          uv run --locked --no-sync research-repo-tools ci export "${fields[@]}"
 
       - name: Capture profiling environment metadata
         run: uv run --locked --no-sync delaunay-profile-metadata

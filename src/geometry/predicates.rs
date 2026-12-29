@@ -8,7 +8,10 @@
 #![forbid(unsafe_code)]
 
 use core::{array::from_fn, hint::cold_path, iter::once};
+use la_stack::rational_dot;
 
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::simplex::SimplexValidationError;
 use crate::geometry::matrix::{
     BigRational, DeterminantSign, Interval, IntervalDeterminantSign, IntervalMatrix, LaError,
@@ -196,14 +199,12 @@ fn fill_exact_relative_insphere_matrix<const D: usize, const N: usize>(
             coordinate_index: 0,
             coordinate_value: InvalidCoordinateValue::from_debug(&simplex_points[0].coords()[0]),
         })?;
-    let zero = BigRational::from_float(0.0_f64).expect("zero is a finite IEEE-754 value");
     for (row, point) in simplex_points
         .iter()
         .skip(1)
         .chain(once(test_point))
         .enumerate()
     {
-        let mut lifted = zero.clone();
         for (column, (coordinate, reference_coordinate)) in
             point.coords().iter().zip(&reference).enumerate()
         {
@@ -213,10 +214,10 @@ fn fill_exact_relative_insphere_matrix<const D: usize, const N: usize>(
                     coordinate_value: InvalidCoordinateValue::from_debug(coordinate),
                 }
             })?;
-            let relative = exact_coordinate - reference_coordinate.clone();
-            lifted += relative.clone() * relative.clone();
-            matrix.set(row, column, relative)?;
+            matrix.set(row, column, exact_coordinate - reference_coordinate)?;
         }
+        let edge = &matrix.as_rows()[row][..D];
+        let lifted = rational_dot(edge, edge)?;
         matrix.set(row, D, lifted)?;
     }
     Ok(())
@@ -265,6 +266,8 @@ pub(crate) fn relative_insphere_determinant_sign<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: &Point<D>,
 ) -> Result<DeterminantSign, CoordinateConversionError> {
+    #[cfg(feature = "count-calls")]
+    Operation::RelativeDeterminant.record(Some(D));
     if simplex_points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex_points.len(),
@@ -284,6 +287,8 @@ pub(crate) fn relative_insphere_determinant_sign<const D: usize>(
     }
 
     cold_path();
+    #[cfg(feature = "count-calls")]
+    Operation::ExactDeterminant.record(Some(D));
     la_stack::try_with_rational_matrix!(
         D + 1,
         |mut matrix| -> Result<_, CoordinateConversionError> {
@@ -389,9 +394,9 @@ impl fmt::Display for Orientation {
 /// # Exact Arithmetic
 ///
 /// This predicate uses adaptive-precision arithmetic to return a provably correct
-/// sign. For D ≤ 3, a fast f64 filter resolves the sign without allocating in
+/// sign. For D ≤ 4, a fast f64 filter resolves the sign without allocating in
 /// well-conditioned cases. For nearly-degenerate configurations (and always for
-/// D = 4–6), `la-stack` evaluates the sign with exact integer arithmetic.
+/// D = 5–6), `la-stack` evaluates the sign with exact integer arithmetic.
 /// Dimensions above D = 6 are unsupported.
 ///
 /// For the filtered-exact strategy, see [Shewchuk, 1 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#robust-geometric-predicates).
@@ -451,6 +456,8 @@ impl fmt::Display for Orientation {
 pub fn simplex_orientation<const D: usize>(
     simplex_points: &[Point<D>],
 ) -> Result<Orientation, CoordinateConversionError> {
+    #[cfg(feature = "count-calls")]
+    Operation::Orientation.record(Some(D));
     if simplex_points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex_points.len(),
@@ -549,8 +556,8 @@ pub fn insphere_distance<const D: usize>(
     test_point: Point<D>,
 ) -> Result<InSphere, CircumcenterError> {
     let sphere = solve_circumsphere(simplex_points)?;
-    let offset = sphere.offset?;
-    let circumradius = offset.norm()?;
+    let center = sphere.center;
+    let (offset, circumradius) = sphere.offset_and_radius()?;
 
     // The translated chart preserves low bits near a large origin. If a
     // subtraction overflows across opposite extremes, use the absolute chart.
@@ -560,7 +567,7 @@ pub fn insphere_distance<const D: usize>(
         if relative.is_finite() {
             relative - offset.as_array()[i]
         } else {
-            test_point.coords()[i] - sphere.center.coords()[i]
+            test_point.coords()[i] - center.coords()[i]
         }
     });
     let radius = LaVector::<D>::try_new(diff_coords)?.norm()?;
@@ -698,6 +705,8 @@ pub fn insphere<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: Point<D>,
 ) -> Result<InSphere, CoordinateConversionError> {
+    #[cfg(feature = "count-calls")]
+    Operation::Insphere.record(Some(D));
     if simplex_points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex_points.len(),
@@ -741,8 +750,8 @@ pub fn insphere<const D: usize>(
 /// # Robustness
 ///
 /// The orientation sub-predicate uses [`simplex_orientation`]: a direct f64
-/// determinant filter through D=3, followed by exact integer arithmetic when
-/// inconclusive (and always for D=4–6).
+/// determinant filter through D=4, followed by exact integer arithmetic when
+/// inconclusive (and always for D=5–6).
 /// The relative lifted insphere determinant uses:
 /// 1. **Outward-rounded interval filter** — resolves well-conditioned cases
 ///    without allocation and encloses subtraction and lift-construction error.

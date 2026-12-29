@@ -4,16 +4,18 @@ Use the section for the versions you are moving between. For the full release hi
 
 ## v0.8.5 to v0.8.6
 
-Use Rust 1.100.1 or newer. The default feature set remains empty. Four source changes can affect callers
+Use Rust 1.101.0 or newer. The default feature set remains empty. These source changes can affect callers
 even when Cargo accepts the patch update.
 
 | v0.8.5 | v0.8.6 |
 | --- | --- |
 | Jaccard helpers from `delaunay::tds` | Import them from `delaunay::query`. |
 | Jaccard helpers from `delaunay::prelude::tds` | Import them from `delaunay::prelude::query`. |
+| `smallvec` 1 `SmallVec<[T; N]>` | Use `delaunay::prelude::collections::SmallBuffer<T, N>` or migrate to `smallvec` 2 `SmallVec<T, N>`. |
 | `try_fill_simplex_data_from` with `SimplexSecondaryMap<V>` | Store `(simplex.uuid(), value)` for each key. |
 | `region.number_of_missed_simplices()` with `diagnostics` | Use `region.number_of_missed_simplices()?` to propagate `ConflictError`. |
 | `try_vertices_from_points(&points)?` | Use `vertices_from_points(&points)` without `?`. |
+| `SphericalPointError::NonFiniteNorm` | Match `NormComputationFailed` and inspect its `LaError` source. |
 
 ### Converting validated points
 
@@ -98,10 +100,14 @@ would incorrectly report a successful traversal.
   `f64`, such as `9007199254740993`. Check the original values before converting them to floating point.
   A decoder that already rounded a value cannot recover the lost precision.
 - If you pass matrices or match errors across crate boundaries, align your direct `la-stack` dependency
-  with v0.6.0. Delaunay enables `exact` and disables la-stack's default features. Use `Operand` in place
+  with v0.6.1. Delaunay enables `exact` and disables la-stack's default features. Use `Operand` in place
   of `VectorOperand` or `IntervalOperand`. For exact solves, import `ExactF64Conversion` and choose
   `try_to_f64()` for exact conversion or `to_rounded_f64()` when rounding is acceptable.
-  See the [la-stack v0.6.0 migration notes](https://github.com/acgetchell/la-stack/blob/v0.6.0/README.md#migrating-from-v05x-to-v060).
+  Direct determinants now support order five. Check for a typed overflow error at that order.
+  See the [la-stack migration notes](https://github.com/acgetchell/la-stack/blob/v0.6.1/docs/MIGRATING.md#v05x-to-v06x).
+- If matching spherical errors, replace `SphericalPointError::NonFiniteNorm` with
+  `SphericalPointError::NormComputationFailed`. Validation can also report
+  `SphericalDelaunayValidationError::PointNorm`. Both carry the underlying `LaError`.
 
 ### Check your upgrade
 

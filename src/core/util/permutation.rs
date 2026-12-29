@@ -1,5 +1,7 @@
 //! Shared permutation parity for TDS validation and flip orientation.
 
+#![forbid(unsafe_code)]
+
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 
 /// Returns whether the permutation from `source_order` to `target_order` is odd.
@@ -18,7 +20,7 @@ pub(crate) fn permutation_odd<Id: PartialEq>(
     let mut target_positions: SmallBuffer<usize, MAX_PRACTICAL_DIMENSION_SIZE> =
         SmallBuffer::with_capacity(source_order.len());
     let mut used_target_indices: SmallBuffer<bool, MAX_PRACTICAL_DIMENSION_SIZE> =
-        SmallBuffer::from_elem(false, target_order.len());
+        std::iter::repeat_n(false, target_order.len()).collect();
 
     for source_vertex in source_order {
         let mut matched_target_position = None;

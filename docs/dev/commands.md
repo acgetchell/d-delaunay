@@ -194,7 +194,7 @@ commits, verified path, preflight result and terminal review record together.
 An unexpected skipped file blocks the push. Follow the
 [receipt-backed branch review procedure][rrt-payload-review] for a large payload.
 
-[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 
 Reuse a completed review when it covers the exact outgoing changes. Use
 `just review` against the PR base to cover outgoing commits and local changes.
@@ -217,7 +217,7 @@ parameterized implementation helpers live in `just/helpers.just`.
 
 Tool declarations live in their authoritative consumer files: exact uv and Cargo
 tool pins in `pyproject.toml`, Python in `.python-version`, and Rust plus components
-in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.7` from PyPI
+in `rust-toolchain.toml`. `tooling` pins `research-repo-tools==0.3.8` from PyPI
 and is included by `dev`. Before the first Just invocation, run:
 
 ```bash
@@ -253,9 +253,16 @@ Check the shared tool version selected for this checkout with
 `just tools-sync-binaries` repairs only declared release binaries, including
 prebuilt dprint and rumdl. `just tools-clean` previews obsolete managed installs;
 include other consumers with `--keep-root PATH`, and use `--apply` only after
-reviewing the plan. The separate `just clean` retains its build-artifact cleanup.
+reviewing the plan.
 Retention roots must pass the installed shared release's Python-baseline checks.
 `just update-cargo-tools --dry-run` and `just update-uv --dry-run` preview upgrades.
+
+`just clean` runs Cargo cleanup and removes recognized coverage shards and
+failed runs. It preserves current reports outside Cargo's build directory.
+`just clean-shared [--keep-root PATH]` previews RRT's combined cleanup of
+obsolete tools, coverage shards and stale reviews. Applying it also prunes
+the shared uv cache across projects. Stop writers first and repeat the command
+with `--apply` before any `--keep-root` arguments.
 
 `just update` runs `update-tools` before `update-dependencies`, stopping on the
 first failure. Completed package-manager steps remain applied. uv upgrades through
@@ -273,7 +280,12 @@ The Cargo override advances requirements and lockfiles for the root and isolated
 run `deps update-python --all-projects --adopt-supplier tooling` from the isolated
 locked tooling group. The updater discovers compatible published RRT releases,
 advances the source declaration and exact requirements with their existing extras,
-and synchronizes the Rust toolchain and root Cargo MSRV with the supplier's channel.
+and synchronizes the Rust toolchain and both Cargo MSRVs with the supplier's channel.
+For a targeted adoption, preview `toolchain adopt --dry-run` with the selected
+published RRT version. Review the checkpoint fixture selected by `rust-msrv-projects`,
+the profile settings and the pinned reusable workflow. Update `clippy.toml` and
+contributor documentation to match the inherited channel. Repeat the preview
+after applying the reviewed plan and check for drift.
 With no eligible release it keeps
 the current supplier and continues dependency maintenance. The same run updates dev pins,
 preserves included tooling constraints and intentional ranges, refreshes the entire
@@ -290,7 +302,7 @@ for the release launchers, workflow revisions and MSRVs.
 `deps update-tools` is the separate
 legacy interface for user-installed tools; this repository uses managed TOML pins.
 
-[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/UPDATING_DEPENDENCIES.md
+[rrt-dependency-updates]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/UPDATING_DEPENDENCIES.md
 
 Agents should **prefer running `just` commands instead of invoking the
 underlying tools directly**. The justfile ensures the correct flags,
@@ -391,13 +403,13 @@ declared in `tool.research-repo-tools.semgrep.rustdoc-exclude`. Fixtures retain 
 prose and extracted-code assertions. See the
 [archived Rustdoc scan evidence](../archive/tooling_adoption.md#aggregate-rustdoc-adoption-boundary).
 
-A failed scan retains the previous valid report pair and writes
-`<output>.attempt.json` with `published: false`; those retained reports describe
-the previous attempt. The hosted SARIF workflow uploads only a pair newly
-published by its current attempt, then fails on any nonzero scan status. A valid
-scan with findings publishes current reports and remains a failure. The workflow
-uses the shared `require_current_reports` digest/inventory check before upload.
-The pinned package provides representation scopes and failure retention.
+RRT retains the previous valid report pair on scan failure. Once a scan
+starts, its marker records `published: false` until it publishes new reports.
+Input discovery can fail before RRT writes that marker, so `semgrep-scan` and
+the hosted workflow [clear the previous marker](upstream_integration.md#rrt-adapters-to-retire)
+before invoking the scanner. The workflow uses `semgrep check-reports` to verify
+the current attempt's marker, inventory and digests before uploading SARIF.
+A valid scan with findings publishes current reports and still fails the job.
 
 ---
 
@@ -465,9 +477,9 @@ nextest profiles and timeout exceptions.
 
 `test-features` composes `test-unit-features`, `test-doc-features`,
 `test-allocation`, and `test-diagnostics-prelude`. The unit and doctest lanes use
-`diagnostics,count-allocations,bench`. The unit lane uses a focused nextest
-filter in debug and release modes; the doctest lane selects allocation
-measurement and diagnostics examples. These selections exclude default tests
+`diagnostics,count-allocations,count-calls,bench`. The unit lane uses a focused nextest
+filter in debug and release modes. The doctest lane selects allocation
+measurement, call counting and diagnostics examples. These selections exclude default tests
 and leave `slow-tests` in its existing bucket. Adding or moving feature-gated
 tests requires checking nextest discovery with and without these features and
 updating `_feature_unit_filter` to cover the difference. Likewise, update the
@@ -518,6 +530,14 @@ ThinLTO with one codegen unit. Keep scientific checks intact in every run.
 | Compare this checkout with the latest stable release | `just performance-local` or `just performance-local topology` |
 | Render the retained single-run summary | `just bench-perf-summary` |
 | Inspect published archives | `just performance-github-assets [CURRENT BASELINE]` |
+| Profile one source and compiler | `just profile [TOOLCHAIN] [REF]` |
+
+`just profile` runs `ci_performance_suite` in the current checkout. Use
+`just profile v0.8.2` to select a revision and its declared Rust channel,
+or `just profile stable v0.8.2` to choose the compiler explicitly. RRT
+exports committed files without registering a Git worktree. Each attempt
+gets a separate directory in `target/profile-runs/` with a short commit ID
+and a unique suffix. Logs and metadata survive export cleanup and failed retries.
 
 `just bench-compile`, its `just ci` step and `just bench all` enable `bench` and
 `count-allocations` so the allocation harness always links its measurement code.
@@ -920,6 +940,16 @@ exclude environment/build directories; ignored untracked files, unreachable
 objects, binary blobs, archives, and nested repositories are outside the scan.
 The shared command redacts secret values and adjacent match text and disables
 inline and ambient-ignore bypasses.
+
+RRT verifies retained Criterion Tukey fields against the run identity, evidence
+envelope and exact matched span. Leave the measurements and scanner policy intact.
+To inspect native matches before verification, use a separate report directory.
+The audit returns status 1 when it finds matches. Reconcile the redacted JSON
+and SARIF reports for both history and working files with `just security-secrets`.
+
+```bash
+uv run --locked --no-sync research-repo-tools security secrets --include-verified-tukey --output target/security-before
+```
 
 The `osv.yml` and `gitleaks.yml` workflows call these same recipes on pull
 requests, pushes to `main`, weekly schedules, and manual dispatch. Gitleaks

@@ -3,6 +3,8 @@
 //! These aliases provide type-safe auxiliary storage keyed by simplices or vertices
 //! without requiring dense side arrays.
 
+#![forbid(unsafe_code)]
+
 use crate::core::tds::{SimplexKey, VertexKey};
 use slotmap::SparseSecondaryMap;
 

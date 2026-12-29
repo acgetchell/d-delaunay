@@ -1,12 +1,14 @@
 //! Slotmap key types used by the TDS storage layer.
 
+#![forbid(unsafe_code)]
+
 use slotmap::new_key_type;
 
 new_key_type! {
     /// Key type for accessing vertices in the storage map.
     ///
     /// This creates a unique, type-safe identifier for vertices stored in the
-    /// triangulation's vertex storage. Each VertexKey corresponds to exactly
+    /// triangulation's vertex storage. Each `VertexKey` corresponds to exactly
     /// one vertex and provides efficient, stable access even as vertices are
     /// added or removed from the triangulation.
     ///
@@ -48,7 +50,7 @@ new_key_type! {
     /// Key type for accessing simplices in the storage map.
     ///
     /// This creates a unique, type-safe identifier for simplices stored in the
-    /// triangulation's simplex storage. Each SimplexKey corresponds to exactly
+    /// triangulation's simplex storage. Each `SimplexKey` corresponds to exactly
     /// one simplex and provides efficient, stable access even as simplices are
     /// added or removed during triangulation operations.
     ///

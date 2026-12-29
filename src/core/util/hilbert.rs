@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::geometry::coordinate_range::{
     CoordinateRange, CoordinateRangeError, CoordinateRangeOrdering,
 };
@@ -521,6 +523,8 @@ pub fn hilbert_quantize_batch_in_range<Item, const D: usize>(
     bits: HilbertBitDepth,
     mut coords_of: impl FnMut(&Item) -> [f64; D],
 ) -> Result<HilbertQuantizedVec<D>, HilbertError> {
+    #[cfg(feature = "count-calls")]
+    Operation::HilbertBatch.record(Some(D));
     let index_mode = HilbertIndexMode::try_new(bits)?;
 
     if D == 0 {
@@ -616,7 +620,10 @@ fn validate_index_width<const D: usize>(bits: HilbertBitDepth) -> Result<(), Hil
     Ok(())
 }
 
+#[inline]
 fn parse_hilbert_bounds(bounds: (f64, f64)) -> Result<CoordinateRange<f64>, HilbertError> {
+    #[cfg(feature = "count-calls")]
+    Operation::HilbertBounds.record(None);
     let lower_bound_finite = bounds.0.is_finite();
     let upper_bound_finite = bounds.1.is_finite();
 
@@ -658,11 +665,14 @@ fn parse_hilbert_bounds(bounds: (f64, f64)) -> Result<CoordinateRange<f64>, Hilb
 /// assert!(q[0] <= 3 && q[1] <= 3);
 /// # Ok::<(), HilbertError>(())
 /// ```
+#[inline]
 pub fn try_hilbert_quantize<const D: usize>(
     coords: &[f64; D],
     bounds: (f64, f64),
     bits: HilbertBitDepth,
 ) -> Result<[u32; D], HilbertError> {
+    #[cfg(feature = "count-calls")]
+    Operation::HilbertQuantize.record(Some(D));
     let bounds = parse_hilbert_bounds(bounds)?;
 
     if D == 0 {
@@ -864,6 +874,8 @@ pub fn try_hilbert_index<const D: usize>(
     bounds: (f64, f64),
     bits: HilbertBitDepth,
 ) -> Result<u128, HilbertError> {
+    #[cfg(feature = "count-calls")]
+    Operation::HilbertIndex.record(Some(D));
     let bounds = parse_hilbert_bounds(bounds)?;
     hilbert_index_in_range(coords, bounds, bits)
 }

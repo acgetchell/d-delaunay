@@ -74,8 +74,8 @@ are documented in the [checkpoint and adapter contracts](construction_and_valida
 
 The current geometric predicate adapters enforce the following limits:
 
-- Orientation f64 fast filter: D ≤ 3, because `det_direct_with_errbound()`
-  supports matrices up to 4×4 and orientation uses a `(D + 1) × (D + 1)` matrix.
+- Orientation f64 fast filter: D ≤ 4, because `det_sign_exact()` filters
+  matrices up to 5×5 and orientation uses a `(D + 1) × (D + 1)` matrix.
 - Relative in-sphere interval filter: D ≤ 6, using outward-rounded intervals
   in a `(D + 1) × (D + 1)` matrix. Uncertain intervals request exact arithmetic.
 - Exact orientation: D ≤ 6, because orientation uses a `(D + 1) × (D + 1)`
@@ -100,7 +100,7 @@ The [numerical robustness guide](numerical_robustness_guide.md#certified-simplex
 explains the current separation checks. The [archived la-stack 0.5.x record](archive/la_stack_adoption.md#independent-correctness-evidence)
 documents the original correctness tests and local measurements.
 
-For D=4 through D=6, orientation goes directly to exact arithmetic, while the
+For D=5 and D=6, orientation goes directly to exact arithmetic, while the
 relative in-sphere determinant can still be interval-certified. For D ≥ 7,
 these predicate adapters do not provide an exact sign. The `robust_insphere` distance fallback,
 also used by `RobustKernel::in_sphere`, does not carry the `ExactPredicates`

@@ -92,7 +92,7 @@ pub(crate) type LinkSimplexBuffer = SmallBuffer<LiftedVertexBuffer, 8>;
 
 impl LiftedVertexId {
     /// Creates the base periodic image for a quotient-space vertex key.
-    pub(crate) fn base(vertex_key: VertexKey) -> Self {
+    pub(crate) const fn base(vertex_key: VertexKey) -> Self {
         Self {
             vertex_key,
             offset: SmallBuffer::new(),
@@ -119,7 +119,7 @@ impl LiftedVertexId {
     /// Returns whether this is the base image of its quotient vertex.
     #[inline]
     #[must_use]
-    pub fn is_base(&self) -> bool {
+    pub const fn is_base(&self) -> bool {
         self.offset.is_empty()
     }
 }

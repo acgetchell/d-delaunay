@@ -116,7 +116,7 @@ brute-force comparison.
 | Variable | Activation | Module | Description |
 |---|---|---|---|
 | `DELAUNAY_STRICT_INSPHERE_CONSISTENCY` | presence | `geometry/robust_predicates.rs` | `[release]` Cached exact-vs-distance insphere diagnostic |
-| `DELAUNAY_DEBUG_LU_FALLBACK` | presence | `geometry/util/circumsphere.rs` | Logs when a near-singular LU solve falls back to an exact rational solve |
+| `DELAUNAY_DEBUG_LU_FALLBACK` | presence | `geometry/util/circumsphere.rs` | Logs rational solves after a rejected pivot or LU overflow |
 
 ## Point Generation
 

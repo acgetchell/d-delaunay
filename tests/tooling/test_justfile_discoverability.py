@@ -5,12 +5,11 @@ import os
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tomllib
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
@@ -18,6 +17,9 @@ from research_repo_tools.cargo_examples import discover_examples
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 from research_repo_tools.process import run_command as run_safe_command
 from research_repo_tools.selection import select_files
+
+if TYPE_CHECKING:
+    import subprocess
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 JUSTFILE = REPO_ROOT / "justfile"
@@ -119,6 +121,21 @@ def test_local_and_ci_setup_use_the_locked_package() -> None:
             assert push_paths == set()
 
 
+def test_build_pins_cargo_dev_profile() -> None:
+    """An inherited Cargo default must not turn the development build into a release build."""
+    result = dry_run(REPO_ROOT, "build", env=os.environ | {"CARGO_BUILD_PROFILE": "release"})
+    assert shlex.split(result.stderr)[-4:] == ["cargo", "build", "--profile", "dev"]
+
+
+@pytest.mark.parametrize("recipe", ["test-unit", "test-unit-features"])
+def test_unit_recipes_pin_cargo_profiles(recipe: str) -> None:
+    """Nextest's debug profile alone leaves Cargo free to compile out debug-only tests."""
+    result = dry_run(REPO_ROOT, recipe, env=os.environ | {"CARGO_BUILD_PROFILE": "release"})
+    debug, release = (line for line in result.stderr.splitlines() if "cargo nextest run " in line)
+    assert "cargo nextest run --cargo-profile test --profile debug --lib" in debug
+    assert "cargo nextest run --release --profile ci --lib" in release
+
+
 def test_run_recipe_uses_the_repository_lockfile() -> None:
     """The companion CLI should never resolve a different dependency graph."""
     result = dry_run(REPO_ROOT, "run")
@@ -184,13 +201,15 @@ def test_feature_lane_reaches_ci_without_default_or_slow_test_runs() -> None:
     }
     assert "test-features" in {item["recipe"] for item in recipes["test-rust"]["dependencies"]}
     rendered = dry_run(REPO_ROOT, "test-features").stderr
-    assert rendered.count("--features diagnostics,count-allocations,bench") == 5
+    assert rendered.count("--features diagnostics,count-allocations,count-calls,bench") == 6
+    assert rendered.count("test(call_counts::)") == 2
     assert rendered.count("--lib") == 2
     assert rendered.count("-E '") == 3
     assert rendered.count("--test prelude_exports --features diagnostics -E 'test(=diagnostics_prelude_covers_opt_in_helpers)'") == 1
     assert "--profile debug" in rendered
     assert "--release --profile ci" in rendered
-    assert rendered.count("--doc --release") == 3
+    assert rendered.count("--doc --release") == 4
+    assert "bench call_counts" in rendered
     assert "bench measure_with_result" in rendered
     assert "bench debug_print_first_delaunay_violation" in rendered
     assert "bench number_of_missed_simplices" in rendered
@@ -397,7 +416,9 @@ def test_canonical_performance_recipes_share_the_cross_repository_contract() -> 
     command = dry_run(REPO_ROOT, "bench-compare", ("v0.7.8", "query", "all-benches"))
     rendered = command.stdout + command.stderr
     bench_command = next(line for line in rendered.splitlines() if "benchmark-utils bench-compare " in line)
-    assert shlex.split(bench_command)[-6:] == ["bench-compare", "v0.7.8", "--suite", "query", "--scope", "all-benches"]
+    arguments = shlex.split(bench_command)
+    assert arguments[-8:-1] == ["bench-compare", "v0.7.8", "--suite", "query", "--scope", "all-benches", "--project-root"]
+    assert Path(arguments[-1]).samefile(REPO_ROOT)
 
     for name in ("performance-github-assets",):
         parameters = recipes[name]["parameters"]
@@ -462,21 +483,21 @@ uv() {{
     result = run_safe_command("bash", ["-c", script], cwd=tmp_path, check=False, timeout=30)
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
-    assert captured.read_bytes().decode("utf-8").split("\0")[-7:] == ["bench-compare", argument, "--suite", argument, "--scope", argument, ""]
+    arguments = captured.read_bytes().decode("utf-8").split("\0")
+    assert arguments[-9:-2] == ["bench-compare", argument, "--suite", argument, "--scope", argument, "--project-root"]
+    assert Path(arguments[-2]).samefile(REPO_ROOT)
+    assert arguments[-1] == ""
 
 
 def test_canonical_performance_recipes_shell_quote_tag_arguments() -> None:
-    """Tag arguments must remain data in public recipes and their shared helper."""
+    """Both tags must remain literal arguments through Just and the shell."""
     injected = 'v0.8.1"; printf injected; # '
-
-    for recipe in ("performance-github-assets", "_performance-tag-pair-state"):
-        command = dry_run(REPO_ROOT, recipe, (injected, "v0.8.0"))
-        rendered = command.stdout + command.stderr
-        current_assignment = next(line for line in rendered.splitlines() if line.startswith("current_tag="))
-        baseline_assignment = next(line for line in rendered.splitlines() if line.startswith("baseline_tag="))
-
-        assert shlex.split(current_assignment) == [f"current_tag={injected}"]
-        assert shlex.split(baseline_assignment) == ["baseline_tag=v0.8.0"]
+    command = dry_run(REPO_ROOT, "performance-github-assets", (injected, "v0.8.0"))
+    rendered = command.stdout + command.stderr
+    current_assignment = next(line for line in rendered.splitlines() if line.startswith("current_tag="))
+    baseline_assignment = next(line for line in rendered.splitlines() if line.startswith("baseline_tag="))
+    assert shlex.split(current_assignment) == [f"current_tag={injected}"]
+    assert shlex.split(baseline_assignment) == ["baseline_tag=v0.8.0"]
 
 
 def test_release_recipes_forward_shared_policy_arguments() -> None:
@@ -495,7 +516,7 @@ def test_release_recipes_forward_shared_policy_arguments() -> None:
     strict_check = dry_run(REPO_ROOT, "release-version-check")
     assert "research-repo-tools release check --final-release" in strict_check.stdout + strict_check.stderr
     for name, invocation in (
-        ("tag", 'just _release-controller changelog tag "$@"'),
+        ("tag", 'python -I -m research_repo_tools changelog tag --isolated-runtime "$@"'),
         ("tag-force", 'just tag "$@" --force'),
         ("tag-preview", 'just tag "$@" --dry-run'),
     ):
@@ -521,6 +542,8 @@ def test_release_benchmark_summary_recipe_renders_strict_evidence_without_resamp
 
 def test_notebook_launch_and_reset_use_declared_shared_policies() -> None:
     """Launch provisions notebook backends; reset applies only through the explicit recipe."""
+    setup = dry_run(REPO_ROOT, "notebook-setup")
+    assert (setup.stdout + setup.stderr).strip() == "uv run --isolated --locked --managed-python --only-group tooling research-repo-tools notebooks sync"
     launch = dry_run(REPO_ROOT, "notebook", ("--no-browser",))
     assert '--group dev --group notebooks research-repo-tools notebooks launch "$@"' in launch.stdout + launch.stderr
     reset = dry_run(REPO_ROOT, "notebook-reset-from-git", ("HEAD",))
@@ -560,39 +583,22 @@ def test_shared_semgrep_target_pathspecs_cover_both_test_languages_and_exclude_f
 
 def test_canonical_performance_recipes_reject_partial_tag_pairs_before_dispatch() -> None:
     """A lone explicit tag must not reach the Python workflow command."""
-    executable = shutil.which("just")
-    assert executable is not None
-
-    for recipe in ("performance-github-assets",):
-        result = subprocess.run(  # noqa: S603 - executable is resolved and arguments are repository constants.
-            [executable, recipe, "v0.8.0"],
-            cwd=REPO_ROOT,
-            check=False,
-            capture_output=True,
-            encoding="utf-8",
-        )
-
+    for pair in (["v0.8.0"], ["", "v0.8.0"]):
+        result = run_safe_command("just", ["performance-github-assets", *pair], cwd=REPO_ROOT, check=False)
         assert result.returncode == 2
         assert "current_tag and baseline_tag must be provided together" in result.stderr
         assert "benchmark-utils" not in result.stdout + result.stderr
 
 
 def test_cargo_tool_guards_reuse_pinned_helper() -> None:
-    """Named tool guards delegate verification to the shared inventory."""
-    recipes = inspect_justfile(REPO_ROOT).recipes
-    guard_names = (
-        "_ensure-cargo-edit",
-        "_ensure-cargo-llvm-cov",
-        "_ensure-cargo-machete",
-        "_ensure-git-cliff",
-        "_ensure-nextest",
-        "_ensure-samply",
-        "_ensure-zizmor",
-    )
-
-    for name in guard_names:
-        dependencies = {dependency["recipe"] for dependency in recipes[name]["dependencies"]}
-        assert dependencies == {"_ensure-toolchain"}, name
+    """The shared check also verifies inherited Rust, MSRV and profile declarations."""
+    guard = dry_run(REPO_ROOT, "tools-check").stderr.strip()
+    assert guard == "uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check"
+    for recipe in ("coverage", "coverage-ci", "test-unit", "test-integration", "perf-large-scale-smoke", "profile-dev", "profile-mem", "unused-deps"):
+        commands = dry_run(REPO_ROOT, recipe).stderr.splitlines()
+        assert commands[0] == guard, recipe
+        assert commands.count(guard) == 1, recipe
+        assert any("research-repo-tools toolchain run --" in command for command in commands[1:]), recipe
 
 
 def test_public_recipes_have_one_group_and_a_description() -> None:
@@ -630,9 +636,13 @@ def test_uv_backed_recipes_reuse_locked_guard() -> None:
     recipes = inspect_justfile(REPO_ROOT).recipes
     ensure_uv_body = json.dumps(recipes["_ensure-uv"]["body"])
     assert "uv run --locked --no-sync --no-python-downloads research-repo-tools --version" in ensure_uv_body
-    for name in ("_ensure-actionlint", "_ensure-shellcheck", "_ensure-shfmt", "_ensure-yamllint"):
-        dependencies = {dependency["recipe"] for dependency in recipes[name]["dependencies"]}
-        assert "_ensure-uv" in dependencies, name
+    for recipe, tool in (("action-lint", "actionlint"), ("shell-lint", "shellcheck"), ("shell-fmt-check", "shfmt"), ("yaml-lint", "yamllint")):
+        probe, version, scan = dry_run(REPO_ROOT, recipe).stderr.splitlines()
+        assert "research-repo-tools --version" in probe
+        assert shlex.split(version)[:7] == ["uv", "run", "--locked", "--group", "dev", tool, "-version" if tool == "actionlint" else "--version"]
+        assert "research-repo-tools files run" in scan
+        arguments = shlex.split(scan)
+        assert arguments[arguments.index("--") + 1] == tool
     setup = json.dumps(recipes["setup-tools"]["body"])
     assert "tectonic" not in setup
     assert not {"papers", "tectonic"} & recipes.keys()

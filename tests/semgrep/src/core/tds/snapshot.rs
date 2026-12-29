@@ -1,3 +1,4 @@
+// ruleid: delaunay.rust.require-forbid-unsafe-code
 struct RawTdsSnapshotMissingDeserializers {
     // ruleid: delaunay.rust.raw-tds-snapshot-uuid-maps-require-duplicate-key-deserializers
     simplex_vertices: FastHashMap<Uuid, Vec<Uuid>>,

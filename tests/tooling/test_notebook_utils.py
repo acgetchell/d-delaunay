@@ -200,10 +200,19 @@ def test_delaunay_command_prefix_rejects_missing_required_binary(tmp_path: Path,
 
 def test_delaunay_command_prefix_falls_back_to_cargo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
-    monkeypatch.setattr(notebook_utils.shutil, "which", lambda executable: "/tools/cargo" if executable == "cargo" else None)
+    tools = tmp_path / "local tools"
+    tools.mkdir()
+    cargo = tools / ("cargo.exe" if os.name == "nt" else "cargo")
+    cargo.touch(mode=0o755)
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE")
+    monkeypatch.setenv("PATH", tools.name)
+    monkeypatch.chdir(tmp_path.parent)
 
-    assert notebook_utils.delaunay_command_prefix(tmp_path) == [
-        "/tools/cargo",
+    executable, *arguments = notebook_utils.delaunay_command_prefix(tmp_path)
+    assert Path(executable).is_absolute()
+    assert Path(executable).samefile(cargo)
+    assert arguments == [
         "run",
         "--locked",
         "--profile",
@@ -218,7 +227,7 @@ def test_delaunay_command_prefix_falls_back_to_cargo(tmp_path: Path, monkeypatch
 
 def test_delaunay_command_prefix_rejects_missing_cargo_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
-    monkeypatch.setattr(notebook_utils.shutil, "which", lambda _executable: None)
+    monkeypatch.setenv("PATH", str(tmp_path))
 
     with pytest.raises(RuntimeError, match="cargo executable was not found"):
         notebook_utils.delaunay_command_prefix(tmp_path)

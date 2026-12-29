@@ -1,3 +1,15 @@
+//! Collection choices for storage.
+
+// ok: delaunay.rust.require-forbid-unsafe-code
+#![doc = "See the [guide](guide.md) and the escaped quote \" before ] here."]
+// ok: delaunay.rust.require-forbid-unsafe-code
+#![doc = r#"A quote " and a bracket ] inside documentation."#]
+// ok: delaunay.rust.require-forbid-unsafe-code
+#![doc = r##"A shorter delimiter "# and another bracket ] inside documentation."##]
+#![cfg_attr(test, doc = "[test-only]")]
+// ok: delaunay.rust.require-forbid-unsafe-code
+#![forbid(unsafe_code)]
+
 // ruleid: delaunay.rust.no-std-hash-collections-in-hot-src
 use std::collections::HashMap;
 

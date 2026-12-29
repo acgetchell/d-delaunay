@@ -1,3 +1,5 @@
+// #![forbid(unsafe_code)]
+// ruleid: delaunay.rust.require-forbid-unsafe-code
 use crate::geometry::util::safe_usize_to_scalar;
 
 fn silent_default(value: usize) -> f64 {

@@ -173,7 +173,7 @@ pub(super) struct EuclideanPointCache<const D: usize> {
 
 impl<const D: usize> EuclideanPointCache<D> {
     /// Starts an empty cache for one local predicate evaluation.
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             points: SmallBuffer::new(),
         }

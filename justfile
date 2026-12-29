@@ -18,42 +18,10 @@ managed := managed_run + " --"
 release_tool := "uv run --locked --no-sync research-repo-tools"
 release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
 release_cargo := release_tool + " toolchain run --tool cargo --"
-release_entrypoint := '''
-    from research_repo_tools.cli import entrypoint
-    from research_repo_tools.config import load
-    from research_repo_tools.release_runtime import isolated_release_runtime
-
-    settings = load()
-    with isolated_release_runtime(settings):
-        import os, sys
-        from pathlib import Path
-        from research_repo_tools.measurement import resolve_revision
-        from research_repo_tools.process import run_git_bytes
-        from research_repo_tools.release_backup import evidence_directory
-
-        if sys.argv[1:3] != ["changelog", "tag"] or any(flag in sys.argv for flag in ("--help", "-h", "--dry-run")):
-            raise SystemExit(entrypoint())
-
-        # Bind creation and the postcondition to the same clean checkout.
-        for key in list(os.environ):
-            if key.upper().startswith("GIT_"):
-                del os.environ[key]
-        tag = sys.argv[3]
-        commit = resolve_revision(settings.root, "HEAD")
-        if sys.argv[4:5] == ["--acceptance"]:
-            expected = evidence_directory(settings.root, settings.publishing.repository, tag, commit).parent / "acceptance.json"
-            if len(sys.argv) < 6 or not expected.is_file() or Path(sys.argv[5]).resolve() != expected:
-                sys.exit(f"Restore the reviewed candidate acceptance at {expected} before tagging.")
-            del sys.argv[4:6]
-        if not any(arg == "--commit" or arg.startswith("--commit=") for arg in sys.argv[4:]):
-            sys.argv.extend(["--commit", commit])
-        if status := entrypoint():
-            sys.exit(status)
-        kind = run_git_bytes(["--no-pager", "--no-replace-objects", "cat-file", "-t", f"refs/tags/{tag}"], cwd=settings.root)
-        if kind.stdout.strip() != b"tag" or resolve_revision(settings.root, tag) != commit:
-            sys.exit(f"Stop before pushing. Expected annotated tag {tag} at {commit}.")
-        print(f"Verified annotated tag {tag} at {commit}")
-'''
+# RRT owns isolation. Keep the exact controller environment outside the checkout across retries.
+release_run := "just --justfile " + quote(justfile()) + " release-run --exec-uv " + quote(release_environment)
+release_controller := release_run + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+isolated_release := release_controller + " release --isolated-runtime"
 actions_inputs := quote(".github/workflows") + " " + quote(".github/actions/setup-just/action.yml")
 
 # Semgrep misreads Python 3.15's positive RLIM_INFINITY on Linux. Keep its
@@ -61,16 +29,17 @@ actions_inputs := quote(".github/workflows") + " " + quote(".github/actions/setu
 semgrep_stack_limit := if os() == "linux" { 'if [[ "$(ulimit -Hs)" == unlimited ]]; then ulimit -s 1048576; fi;' } else { "" }
 
 # Common cargo-llvm-cov arguments for all coverage runs.
-# Excludes benches/examples from reports while allowing integration tests to
-# exercise library code.
+# Match cargo-llvm-cov's registry and Git exclusions after trim-paths rewrites
+# Cargo home paths. Integration tests still exercise the library.
 [private]
-_coverage_base_args := '''--ignore-filename-regex '(^|/)(benches|examples)/' \
+_coverage_base_args := '''--ignore-filename-regex '(^|/)(benches|examples)/|^/cargo/(registry|git)/' \
   --workspace --lib --tests \
   --verbose'''
 
 # Feature-only library tests; keep this selection aligned with nextest discovery.
 [private]
 _feature_unit_filter := '''test(core::util::measurement::)
+  | test(call_counts::)
   | test(bench_fixtures::)
   | test(test_verify_conflict_region_completeness_)
   | test(number_of_missed_simplices_counts_disconnected_conflict)
@@ -89,12 +58,6 @@ import 'just/helpers.just'
 _default:
     @just --list
 
-# Keep the locked release controller outside the checkout at a stable path across retries.
-[positional-arguments]
-[private]
-_release-controller +args:
-    just --justfile {{ quote(justfile()) }} release-run --exec-uv {{ quote(release_environment) }} run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -c {{ quote(release_entrypoint) }} "$@"
-
 # Check exact external action identities and restricted refs in workflows and composites.
 [group('validation')]
 action-allowlist:
@@ -102,8 +65,9 @@ action-allowlist:
 
 # GitHub Actions workflow validation
 [group('validation')]
-action-lint: _ensure-actionlint
-    {{ rrt }} files run --include '.github/workflows/*.yml' --include '.github/workflows/*.yaml' -- uv run --locked actionlint
+action-lint: _ensure-uv
+    uv run --locked --group dev actionlint -version > /dev/null
+    {{ rrt }} files run --include '.github/workflows/*.yml' --include '.github/workflows/*.yaml' -- actionlint
 
 # Check shared Actions pin consistency and the repository's single CodeQL release.
 [group('validation')]
@@ -124,7 +88,7 @@ bench suite="release-signal": _ensure-uv
     if [[ "$1" == "all" ]]; then
         {{ managed }} cargo bench --workspace --profile perf --features bench,count-allocations
     else
-        {{ managed }} uv run --locked benchmark-utils run-release-signal --suite "$1"
+        {{ managed }} uv run --locked benchmark-utils run-release-signal --suite "$1" --project-root {{ quote(justfile_directory()) }}
     fi
 
 # Allocation-contract microbenchmarks for public hot paths.
@@ -139,7 +103,7 @@ bench-ci: bench-latest
 # Render a Markdown comparison against a saved Criterion baseline.
 [group('benchmarks and performance')]
 bench-compare baseline="last" suite="release-signal" scope="release-signal": _ensure-uv
-    {{ managed }} uv run --locked benchmark-utils bench-compare {{ quote(baseline) }} --suite {{ quote(suite) }} --scope {{ quote(scope) }}
+    {{ managed }} uv run --locked benchmark-utils bench-compare {{ quote(baseline) }} --suite {{ quote(suite) }} --scope {{ quote(scope) }} --project-root {{ quote(justfile_directory()) }}
 
 # Compile benchmark harnesses without running them.
 [group('benchmarks and performance')]
@@ -150,7 +114,7 @@ bench-compile:
 # Run the curated release-signal benchmark set and leave Criterion `new` output.
 [group('benchmarks and performance')]
 bench-latest bench_timeout="1800": _ensure-uv
-    {{ managed }} uv run --locked benchmark-utils run-release-signal --bench-timeout {{ quote(bench_timeout) }}
+    {{ managed }} uv run --locked benchmark-utils run-release-signal --bench-timeout {{ quote(bench_timeout) }} --project-root {{ quote(justfile_directory()) }}
 
 # Run latest measurements and render the latest-vs-last performance report.
 [group('benchmarks and performance')]
@@ -163,17 +127,17 @@ bench-pachner-stress samples="10": (_bench-pachner-stress samples)
 # Render a release performance summary from retained, validated measurements.
 [group('benchmarks and performance')]
 bench-perf-summary: _ensure-uv
-    {{ managed }} uv run --locked benchmark-utils generate-summary --strict
+    {{ managed }} uv run --locked benchmark-utils generate-summary --strict --project-root {{ quote(justfile_directory()) }}
 
 # Execute every curated release fixture once without producing timing evidence.
 [group('benchmarks and performance')]
 bench-preflight bench_timeout="600": _ensure-uv
-    {{ managed }} uv run --locked benchmark-utils run-release-signal --preflight-only --bench-timeout {{ quote(bench_timeout) }}
+    {{ managed }} uv run --locked benchmark-utils run-release-signal --preflight-only --bench-timeout {{ quote(bench_timeout) }} --project-root {{ quote(justfile_directory()) }}
 
 # Save a Criterion baseline for a Delaunay benchmark suite.
 [group('benchmarks and performance')]
 bench-save-baseline tag suite="release-signal": _ensure-uv
-    {{ managed }} uv run --locked benchmark-utils run-release-signal --suite {{ quote(suite) }} --save-baseline {{ quote(tag) }}
+    {{ managed }} uv run --locked benchmark-utils run-release-signal --suite {{ quote(suite) }} --save-baseline {{ quote(tag) }} --project-root {{ quote(justfile_directory()) }}
 
 # Smoke-test public API fixtures once without statistical sampling.
 [group('benchmarks and performance')]
@@ -182,7 +146,7 @@ bench-smoke: bench-preflight
 # Build the crate in the development profile.
 [group('build and setup')]
 build:
-    {{ managed }} cargo build
+    {{ managed }} cargo build --profile dev
 
 # Build the crate in the release profile.
 [group('build and setup')]
@@ -245,7 +209,7 @@ check-docs: markdown-check spell-check docs-version-check
 # Fast compile check (no binary produced)
 [group('build and setup')]
 check-fast:
-    {{ managed }} cargo check
+    {{ managed }} cargo check --profile dev
 
 # CI simulation: comprehensive validation.
 [group('workflows')]
@@ -286,32 +250,40 @@ ci-slow: ci test-slow
 citation-check: _ensure-uv
     uvx --from cffconvert==2.0.0 cffconvert --validate -i CITATION.cff
 
-# Clean build artifacts
+# Clean Cargo builds and retained coverage shards, preserving current coverage reports.
 [group('build and setup')]
 clean:
-    {{ managed }} cargo clean
-    rm -rf target/llvm-cov
-    rm -rf coverage_report
-    rm -rf coverage
+    # An explicit --profile would limit cleanup to that profile's artifacts.
+    CARGO_BUILD_PROFILE=dev {{ managed }} cargo clean
+    uv run --locked --no-sync --no-python-downloads research-repo-tools coverage clean --apply
+
+# Preview obsolete tools, coverage shards, stale reviews and shared uv cache pruning. Pass --apply first to remove them.
+[group('maintenance')]
+[positional-arguments]
+clean-shared *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "${1:-}" != --apply ]]; then set -- --dry-run "$@"; fi
+    uv run --locked --no-cache --no-sync --no-python-downloads research-repo-tools clean "$@"
 
 # Run strict Clippy checks for every target with default and all features.
 [group('validation')]
 clippy:
-    {{ managed }} cargo clippy --workspace --all-targets -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
-    {{ managed }} cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
+    {{ managed }} cargo clippy --profile dev --workspace --all-targets -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
+    {{ managed }} cargo clippy --profile dev --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
 
 # Coverage analysis for local development (HTML output)
 [group('tests and coverage')]
-coverage: _ensure-cargo-llvm-cov
+coverage: _ensure-toolchain
     mkdir -p target/llvm-cov
-    {{ managed }} cargo llvm-cov {{ _coverage_base_args }} --html --output-dir target/llvm-cov
+    {{ managed }} cargo llvm-cov --profile test {{ _coverage_base_args }} --html --output-dir target/llvm-cov
     @echo "📊 Coverage report generated: target/llvm-cov/html/index.html"
 
 # Coverage analysis for CI (XML output for codecov/codacy)
 [group('tests and coverage')]
-coverage-ci: _ensure-cargo-llvm-cov
+coverage-ci: _ensure-toolchain
     mkdir -p coverage
-    {{ managed }} cargo llvm-cov nextest {{ _coverage_base_args }} --cobertura --output-path coverage/cobertura.xml -P coverage
+    {{ managed }} cargo llvm-cov nextest --cargo-profile test {{ _coverage_base_args }} --cobertura --output-path coverage/cobertura.xml -P coverage
 
 # Summarize retained Cobertura coverage by file without running tests.
 [group('tests and coverage')]
@@ -321,22 +293,22 @@ coverage-report *args:
 
 # Run the large-scale 2D diagnostic fixture with progress output.
 [group('diagnostics')]
-debug-large-scale-2d n="36000" repair_every="1": _ensure-nextest
+debug-large-scale-2d n="36000" repair_every="1": _ensure-toolchain
     DELAUNAY_BULK_PROGRESS_EVERY=2000 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_2D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_2d -- --exact --nocapture
 
 # Run the large-scale 3D diagnostic fixture with progress output.
 [group('diagnostics')]
-debug-large-scale-3d n="7500" repair_every="1": _ensure-nextest
+debug-large-scale-3d n="7500" repair_every="1": _ensure-toolchain
     DELAUNAY_BULK_PROGRESS_EVERY=500 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_3D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_3d -- --exact --nocapture
 
 # Run the large-scale 4D diagnostic fixture with progress output.
 [group('diagnostics')]
-debug-large-scale-4d n="800" repair_every="1": _ensure-nextest
+debug-large-scale-4d n="800" repair_every="1": _ensure-toolchain
     DELAUNAY_BULK_PROGRESS_EVERY=100 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_4D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_4d -- --exact --nocapture
 
 # Run the large-scale 5D diagnostic fixture with progress output.
 [group('diagnostics')]
-debug-large-scale-5d n="140" repair_every="1": _ensure-nextest
+debug-large-scale-5d n="140" repair_every="1": _ensure-toolchain
     DELAUNAY_BULK_PROGRESS_EVERY=20 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_5D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_5d -- --exact --nocapture
 
 # Preview a declared source change; pass --apply to reconcile its manifest and lock.
@@ -348,13 +320,14 @@ dependency-source name *args:
 # Build rustdoc for the workspace and reject warnings.
 [group('validation')]
 doc-check:
-    RUSTDOCFLAGS='-D warnings' {{ managed }} cargo doc --workspace --no-deps --document-private-items
+    RUSTDOCFLAGS='-D warnings' {{ managed }} cargo doc --profile dev --workspace --no-deps --document-private-items
 
 # Build public rustdoc from the packaged crate with default and all features.
 [group('validation')]
 doc-package-check:
-    {{ managed }} research-repo-tools validation cargo-docs delaunay
-    {{ managed }} research-repo-tools validation cargo-docs delaunay --all-features
+    # Use the CLI option once https://github.com/acgetchell/research-repo-tools/issues/426 ships.
+    CARGO_BUILD_PROFILE=dev {{ managed }} research-repo-tools validation cargo-docs delaunay
+    CARGO_BUILD_PROFILE=dev {{ managed }} research-repo-tools validation cargo-docs delaunay --all-features
 
 # Check release-version references against Cargo.toml.
 [group('validation')]
@@ -394,7 +367,7 @@ github-actions-check: action-allowlist action-pin-check action-lint zizmor
 
 # Check JSON files parse cleanly.
 [group('validation')]
-json-check: _ensure-jq
+json-check: (_ensure-executable "jq")
     {{ rrt }} files run --include '*.json' --batch-size 1 -- jq --slurp 'if length == 1 then empty else error("expected one JSON document") end'
 
 # Format the root and helper justfiles.
@@ -487,10 +460,10 @@ notebook-reset-from-git source="index":
         {{ rrt }} notebooks reset --revision "$source" --apply
     fi
 
-# Install the optional notebook dependency group.
+# Synchronize notebook dependencies and the project kernel from an isolated launcher.
 [group('notebooks')]
-notebook-setup: _ensure-uv
-    uv run --locked --group dev --group notebooks research-repo-tools notebooks sync
+notebook-setup:
+    uv run --isolated --locked --managed-python --only-group tooling research-repo-tools notebooks sync
 
 # Run one 3D and one 4D direct Pachner stress workload with topology-scope reports enabled.
 [group('benchmarks and performance')]
@@ -506,7 +479,7 @@ pachner-stress-4d attempts="100" vertices="1000" validate_every="10" output_dir=
 
 # Quick pre-push 2D-5D large-scale wall-clock smoke guard.
 [group('benchmarks and performance')]
-perf-large-scale-smoke max_secs="": _ensure-nextest
+perf-large-scale-smoke max_secs="": _ensure-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -611,14 +584,14 @@ performance-github-assets current_tag="" baseline_tag="": _ensure-uv
     set -euo pipefail
     current_tag={{ quote(current_tag) }}
     baseline_tag={{ quote(baseline_tag) }}
-    tag_pair_state="$(just --quiet _performance-tag-pair-state "$current_tag" "$baseline_tag")"
-    if [[ "$tag_pair_state" == "invalid" ]]; then
-        exit 2
-    fi
-    if [[ "$tag_pair_state" == "explicit" ]]; then
-        {{ managed }} uv run --locked benchmark-utils performance-github-assets "$current_tag" "$baseline_tag"
+    if [[ -n "$current_tag" || -n "$baseline_tag" ]]; then
+        if [[ -z "$current_tag" || -z "$baseline_tag" ]]; then
+            echo "current_tag and baseline_tag must be provided together" >&2
+            exit 2
+        fi
+        {{ managed }} uv run --locked benchmark-utils performance-github-assets "$current_tag" "$baseline_tag" --project-root {{ quote(justfile_directory()) }}
     else
-        {{ managed }} uv run --locked benchmark-utils performance-github-assets
+        {{ managed }} uv run --locked benchmark-utils performance-github-assets --project-root {{ quote(justfile_directory()) }}
     fi
 
 # Compare the current tree against the latest stable release and retain a bundle.
@@ -657,101 +630,17 @@ performance-resume *args: _ensure-uv
 
 # Run the selected CI benchmark suite for one compiler/code pair.
 [group('benchmarks and performance')]
-profile toolchain="" code_ref="current": _ensure-jq _ensure-toolchain
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    repo_root="$(pwd)"
-    requested_toolchain={{ quote(toolchain) }}
-    requested_ref={{ quote(code_ref) }}
-    workdir="$repo_root"
-    cleanup_worktree=0
-
-    cleanup() {
-        if [[ "$cleanup_worktree" -eq 1 ]]; then
-            git worktree remove --force "$workdir" >/dev/null 2>&1 || true
-            rm -rf "$(dirname "$workdir")"
-        fi
-    }
-
-    if [[ "$requested_ref" == "current" && -n "$requested_toolchain" ]]; then
-        if [[ ! "$requested_toolchain" =~ ^([0-9]+(\.[0-9]+){0,2}|stable|beta|nightly)([-+].*)?$ ]]; then
-            requested_ref="$requested_toolchain"
-            requested_toolchain=""
-        fi
-    fi
-
-    if [[ "$requested_ref" != "current" && "$requested_ref" != "." ]]; then
-        tmp_parent="$(mktemp -d "${TMPDIR:-/tmp}/delaunay-profile.XXXXXX")"
-        workdir="$tmp_parent/worktree"
-        cleanup_worktree=1
-        trap cleanup EXIT
-        git worktree add --detach "$workdir" "$requested_ref"
-    fi
-
-    if [[ -z "$requested_toolchain" ]]; then
-        requested_toolchain="$(
-            grep -E '^[[:space:]]*channel[[:space:]]*=' "$workdir/rust-toolchain.toml" \
-                | head -n 1 \
-                | cut -d '=' -f 2 \
-                | tr -d ' "' \
-                || true
-        )"
-    fi
-
-    if [[ -z "$requested_toolchain" ]]; then
-        echo "❌ No toolchain argument provided and no rust-toolchain.toml channel found."
-        exit 1
-    fi
-
-    safe_ref="$(
-        if [[ "$requested_ref" == "current" || "$requested_ref" == "." ]]; then
-            printf 'current'
-        else
-            printf '%s' "$requested_ref"
-        fi | tr -c 'A-Za-z0-9._-' '_'
-    )"
-    safe_toolchain="$(printf '%s' "$requested_toolchain" | tr -c 'A-Za-z0-9._-' '_')"
-    run_dir="$repo_root/target/profile-runs/${safe_ref}-${safe_toolchain}"
-    mkdir -p "$run_dir"
-
-    echo "📌 Code ref: $requested_ref"
-    echo "🦀 Rust toolchain: $requested_toolchain"
-    echo "📊 Benchmark: ci_performance_suite"
-    echo "📁 Results: $run_dir"
-
-    {{ managed }} rustup toolchain install "$requested_toolchain" --profile minimal
-
-    rustc_version="$({{ managed }} rustup run "$requested_toolchain" rustc --version)"
-    cargo_version="$({{ managed }} rustup run "$requested_toolchain" cargo --version)"
-
-    {
-        echo "# Profile Run"
-        echo
-        echo "- Code ref: $requested_ref"
-        echo "- Workdir: $workdir"
-        echo "- Commit: $(git -C "$workdir" rev-parse HEAD)"
-        echo "- Dirty tree: $(if [[ "$workdir" == "$repo_root" && -n "$(git status --short)" ]]; then echo yes; else echo no; fi)"
-        echo "- Requested toolchain: $requested_toolchain"
-        echo "- rustc: $rustc_version"
-        echo "- cargo: $cargo_version"
-        echo "- Cargo profile: cargo bench --profile perf"
-        echo "- Benchmark harness: ci_performance_suite"
-    } > "$run_dir/profile_metadata.md"
-
-    # Resolve the launcher here, then run Cargo in the selected revision.
-    CARGO_TARGET_DIR="$run_dir/target" \
-        {{ managed }} bash -c 'cd "$1" && exec rustup run "$2" cargo bench --profile perf --bench ci_performance_suite' \
-            profile "$workdir" "$requested_toolchain" 2>&1 | tee "$run_dir/ci_performance_suite.log"
+profile toolchain="" code_ref="current": _ensure-toolchain
+    {{ managed }} uv run --locked benchmark-utils profile --toolchain={{ quote(toolchain) }} --code-ref={{ quote(code_ref) }} --project-root {{ quote(justfile_directory()) }}
 
 # Profile 3D construction with Samply in the development configuration.
 [group('benchmarks and performance')]
-profile-dev: _ensure-samply
+profile-dev: _ensure-toolchain
     PROFILING_DEV_MODE=1 {{ managed }} samply record cargo bench --profile perf --bench construction_scaling -- "construction/3D/5000v/construct"
 
 # Profile allocation-heavy construction with Samply.
 [group('benchmarks and performance')]
-profile-mem: _ensure-samply
+profile-mem: _ensure-toolchain
     {{ managed }} samply record cargo bench --profile perf --bench memory_footprint --features count-allocations -- memory_profiling
 
 # Pre-publish validation: checks crates.io metadata rules that cargo publish --dry-run does NOT catch
@@ -801,13 +690,13 @@ python-typecheck: _ensure-uv
 [group('release')]
 [positional-arguments]
 release-assets +args:
-    just _release-controller release assets "$@"
+    {{ isolated_release }} assets "$@"
 
 # Verify staged benchmarks, recover a dispatch receipt, or resume a failed draft read.
 [group('release')]
 [positional-arguments]
 release-benchmarks tag *args:
-    just _release-controller release workflow benchmarks "$@"
+    {{ isolated_release }} workflow benchmarks "$@"
 
 # Verify the published dependencies before release work.
 [group('release')]
@@ -827,7 +716,7 @@ release-dependency-builds:
 [group('release')]
 [positional-arguments]
 release-evidence:
-    just _release-controller release evidence accept
+    {{ isolated_release }} evidence accept
 
 # Fetch all Cargo graphs declared by the release provenance policy.
 [group('release')]
@@ -839,13 +728,13 @@ release-fetch-dependencies:
 [group('release')]
 [positional-arguments]
 release-gate tag:
-    just _release-controller release gate "$@"
+    {{ isolated_release }} gate "$@"
 
 # Compare the staged files and generated notes against the original records.
 [group('release')]
 [positional-arguments]
 release-inspect tag:
-    just _release-controller release workflow inspect "$@"
+    {{ isolated_release }} workflow inspect "$@"
 
 # Print retained release notes for a tag.
 [group('release')]
@@ -871,31 +760,31 @@ release-package directory="":
 [positional-arguments]
 release-preflight commit="":
     if [[ -n "$1" && "$1" != "$(git --no-pager rev-parse HEAD)" ]]; then echo "Preflight requires the selected commit at HEAD" >&2; exit 1; fi
-    just _release-controller release workflow preflight
+    {{ isolated_release }} workflow preflight
 
 # Publish the reviewed immutable inventory to GitHub.
 [group('release')]
 [positional-arguments]
 release-publish tag *args:
-    just _release-controller release workflow publish "$@" --approve
+    {{ isolated_release }} workflow publish "$@" --approve
 
 # Recover the original failed published event using the reviewed Cargo candidate.
 [group('release')]
 [positional-arguments]
 release-recover-event tag +args:
-    just _release-controller release workflow recover-event "$@"
+    {{ isolated_release }} workflow recover-event "$@"
 
 # Check the exact crates.io version without uploading.
 [group('release')]
 [positional-arguments]
 release-registry tag +args:
-    just _release-controller release registry "$@"
+    {{ isolated_release }} registry "$@"
 
 # Freeze the reviewed digest of the staged draft and verified benchmark run.
 [group('release')]
 [positional-arguments]
 release-review tag *args:
-    just _release-controller release workflow review "$@"
+    {{ isolated_release }} workflow review "$@"
 
 # Invoke a Just recipe under the reviewed exact uv, including from a mismatched shell.
 [env("RRT_RELEASE_JUST", just_executable())]
@@ -973,25 +862,25 @@ release-run +args:
 [group('release')]
 [positional-arguments]
 release-stage *args:
-    just _release-controller release workflow stage "$@" --approve
+    {{ isolated_release }} workflow stage "$@" --approve
 
 # Show the retained release state for the current commit.
 [group('release')]
 [positional-arguments]
 release-status *args:
-    just _release-controller release workflow status "$@"
+    {{ isolated_release }} workflow status "$@"
 
 # Dispatch the protected crates.io upload or recover its recorded outcome.
 [group('release')]
 [positional-arguments]
 release-upload tag *args:
-    just _release-controller release workflow upload "$@" --approve
+    {{ isolated_release }} workflow upload "$@" --approve
 
 # Verify the published inventory and the crates.io checksum.
 [group('release')]
 [positional-arguments]
 release-verify tag:
-    just _release-controller release workflow verify "$@" --attempts 7 --interval 10
+    {{ isolated_release }} workflow verify "$@" --attempts 7 --interval 10
 
 # Require matching final changelog and citation dates.
 [group('release')]
@@ -1075,17 +964,18 @@ shell-check: shell-lint shell-fmt-check
 # Format tracked and new shell scripts with shfmt.
 [group('validation')]
 shell-fix: _ensure-shfmt
-    {{ rrt }} files run --include '*.sh' -- uv run --locked shfmt -w
+    {{ rrt }} files run --include '*.sh' -- shfmt -w
 
 # Check tracked and new shell-script formatting with shfmt.
 [group('validation')]
 shell-fmt-check: _ensure-shfmt
-    {{ rrt }} files run --include '*.sh' -- uv run --locked shfmt -d
+    {{ rrt }} files run --include '*.sh' -- shfmt -d
 
 # Lint tracked and new shell scripts with ShellCheck.
 [group('validation')]
-shell-lint: _ensure-shellcheck
-    {{ rrt }} files run --include '*.sh' --batch-size 4 -- uv run --locked shellcheck -x
+shell-lint: _ensure-uv
+    uv run --locked --group dev shellcheck --version > /dev/null
+    {{ rrt }} files run --include '*.sh' --batch-size 4 -- shellcheck -x
 
 # Spell check (typos)
 [group('validation')]
@@ -1103,7 +993,7 @@ spherical-readme-hero: _ensure-uv notebook-cli
 [group('release')]
 [positional-arguments]
 tag version *args:
-    just _release-controller changelog tag "$@"
+    {{ release_controller }} changelog tag --isolated-runtime "$@"
 
 # Replace the local release tag after revalidating the saved evidence.
 [group('release')]
@@ -1130,22 +1020,22 @@ test: test-python test-rust
 
 # Run public allocation-contract integration tests.
 [group('tests and coverage')]
-test-allocation: _ensure-nextest
-    {{ managed }} cargo nextest run --profile ci --test allocation_api --features count-allocations -- --nocapture
+test-allocation: _ensure-toolchain
+    {{ managed }} cargo nextest run --cargo-profile test --profile ci --test allocation_api --features count-allocations -- --nocapture
 
 # Run CLI-feature binary unit and integration tests in the release profile.
 [group('tests and coverage')]
-test-cli: _ensure-nextest
+test-cli: _ensure-toolchain
     {{ managed }} cargo nextest run --release --profile ci --features cli --bin delaunay --bin pachner-stress --test cli
 
 # Run diagnostics-feature integration tests with captured output.
 [group('diagnostics')]
-test-diagnostics: _ensure-nextest
-    {{ managed }} cargo nextest run --profile ci --test circumsphere_debug_tools --features diagnostics -- --nocapture
+test-diagnostics: _ensure-toolchain
+    {{ managed }} cargo nextest run --cargo-profile test --profile ci --test circumsphere_debug_tools --features diagnostics -- --nocapture
 
 # Verify the opt-in diagnostics exports without repeating default integrations.
 [group('tests and coverage')]
-test-diagnostics-prelude: _ensure-nextest
+test-diagnostics-prelude: _ensure-toolchain
     {{ managed }} cargo nextest run --release --profile ci --test prelude_exports --features diagnostics -E 'test(=diagnostics_prelude_covers_opt_in_helpers)'
 
 # Run Rust doctests in the release profile.
@@ -1153,12 +1043,13 @@ test-diagnostics-prelude: _ensure-nextest
 test-doc:
     {{ managed }} cargo test --doc --release --verbose
 
-# Run allocation and diagnostics examples excluded from default doctests.
+# Run profiling and diagnostics examples excluded from default doctests.
 [group('tests and coverage')]
 test-doc-features:
-    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench measure_with_result
-    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench debug_print_first_delaunay_violation
-    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,bench number_of_missed_simplices
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench measure_with_result
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench call_counts
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench debug_print_first_delaunay_violation
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench number_of_missed_simplices
 
 # Run feature-only library tests, doctests, and allocation and diagnostics integrations.
 [group('tests and coverage')]
@@ -1167,12 +1058,12 @@ test-features: test-unit-features test-doc-features test-allocation test-diagnos
 # Run default integration tests in release mode under the normal 10-second budget.
 # Narrow test-specific overrides grant headroom to boundary-running cases.
 [group('tests and coverage')]
-test-integration: _ensure-nextest
+test-integration: _ensure-toolchain
     {{ managed }} cargo nextest run --release --profile ci --test '*'
 
 # Compile release integration tests without running them.
 [group('tests and coverage')]
-test-integration-compile: _ensure-nextest
+test-integration-compile: _ensure-toolchain
     {{ managed }} cargo nextest run --release --test '*' --no-run
 
 # test-integration-fast: runs integration tests but skips proptests (tests prefixed with `prop_`)
@@ -1183,7 +1074,7 @@ test-integration-compile: _ensure-nextest
 # Note: `--skip prop_` is a substring filter applied by the Rust test harness.
 [doc('Run release integration tests while skipping property tests.')]
 [group('tests and coverage')]
-test-integration-fast: _ensure-nextest
+test-integration-fast: _ensure-toolchain
     {{ managed }} cargo nextest run --release --profile ci --test '*' -- --skip prop_
 
 # Run Python support-script tests with pytest.
@@ -1201,21 +1092,21 @@ test-rust: test-unit test-integration test-cli test-doc test-features
 # a slow correctness check into a local timeout.
 [doc('Run release correctness tests that exceed the default per-test budget.')]
 [group('tests and coverage')]
-test-slow: _ensure-nextest
+test-slow: _ensure-toolchain
     {{ managed }} cargo nextest run --release --profile slow --features slow-tests
     {{ managed }} cargo test --doc --release --features slow-tests
 
 # Run Rust lib unit tests in debug and release profiles.
 [group('tests and coverage')]
-test-unit: _ensure-nextest
-    {{ managed }} cargo nextest run --profile debug --lib
+test-unit: _ensure-toolchain
+    {{ managed }} cargo nextest run --cargo-profile test --profile debug --lib
     {{ managed }} cargo nextest run --release --profile ci --lib
 
 # Run feature-only lib unit tests in debug and release profiles.
 [group('tests and coverage')]
-test-unit-features: _ensure-nextest
-    {{ managed }} cargo nextest run --profile debug --lib --features diagnostics,count-allocations,bench -E {{ quote(_feature_unit_filter) }}
-    {{ managed }} cargo nextest run --release --profile ci --lib --features diagnostics,count-allocations,bench -E {{ quote(_feature_unit_filter) }}
+test-unit-features: _ensure-toolchain
+    {{ managed }} cargo nextest run --cargo-profile test --profile debug --lib --features diagnostics,count-allocations,count-calls,bench -E {{ quote(_feature_unit_filter) }}
+    {{ managed }} cargo nextest run --release --profile ci --lib --features diagnostics,count-allocations,count-calls,bench -E {{ quote(_feature_unit_filter) }}
 
 # Run TOML parsing, lint, and formatting checks.
 [group('validation')]
@@ -1244,8 +1135,7 @@ toml-parse-check: _ensure-uv
 
 # Inspect declared tools without installing or synchronizing dependencies.
 [group('build and setup')]
-tools-check:
-    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check
+tools-check: _ensure-toolchain
 
 # Preview obsolete managed installations; pass --apply to delete selected installs.
 [group('build and setup')]
@@ -1270,7 +1160,7 @@ tools-sync-binaries:
 
 # Check for unused direct Cargo dependencies.
 [group('validation')]
-unused-deps: _ensure-cargo-machete
+unused-deps: _ensure-toolchain
     {{ managed }} cargo machete
 
 # Update dependency requirements, locks, managed Cargo tools, and the active uv pin.
@@ -1325,7 +1215,7 @@ update-uv *args:
 [doc('Update package, citation, lockfile, and non-artifact documentation release versions.')]
 [group('release')]
 [positional-arguments]
-update-version tag *args: _ensure-gh
+update-version tag *args: (_ensure-executable "gh")
     {{ rrt }} release update "$@"
     {{ managed }} cargo metadata --locked --format-version 1 > /dev/null
 
@@ -1397,8 +1287,9 @@ yaml-fmt-check:
 
 # Lint tracked YAML/CFF files with yamllint.
 [group('validation')]
-yaml-lint: _ensure-yamllint
-    {{ rrt }} files run --include '*.yml' --include '*.yaml' --include CITATION.cff -- uv run --locked yamllint --strict -c .yamllint
+yaml-lint: _ensure-uv
+    uv run --locked --group dev yamllint --version > /dev/null
+    {{ rrt }} files run --include '*.yml' --include '*.yaml' --include CITATION.cff -- yamllint --strict -c .yamllint
 
 # Audit GitHub Actions workflows with zizmor.
 [group('validation')]

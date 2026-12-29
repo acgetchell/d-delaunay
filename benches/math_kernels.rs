@@ -2,7 +2,7 @@
 //!
 //! Analytical fixtures certify answers before sampling. Construction, fixture
 //! validation, matrix-path checks, and reusable indexes stay outside timed work.
-//! Every measured fallible operation aborts on failure rather than timing errors.
+//! Every unexpected outcome aborts. Singular rejection has its own labeled case.
 
 use approx::assert_relative_eq;
 use criterion::{
@@ -11,9 +11,9 @@ use criterion::{
 };
 use delaunay::prelude::construction::DelaunayTriangulationBuilder;
 use delaunay::prelude::geometry::{
-    AdaptiveKernel, ExactPredicates, Matrix, Orientation, Point, circumradius, facet_measure,
-    inradius, normalized_volume, radius_ratio, safe_usize_to_scalar, simplex_orientation,
-    simplex_volume, surface_measure,
+    AdaptiveKernel, CircumcenterError, ExactPredicates, Matrix, Orientation, Point, circumcenter,
+    circumradius, facet_measure, inradius, normalized_volume, radius_ratio, safe_usize_to_scalar,
+    simplex_orientation, simplex_volume, surface_measure,
 };
 use delaunay::prelude::topology::spaces::{SphericalMetric, SphericalPoint};
 use delaunay::prelude::topology::validation::{
@@ -22,7 +22,7 @@ use delaunay::prelude::topology::validation::{
 };
 use delaunay::prelude::try_dedup_vertices_epsilon;
 use delaunay::vertices_from_points;
-use la_stack::VectorAngle;
+use la_stack::{DeterminantSign, DeterminantWithErrorBound, LaError, VectorAngle};
 use std::{array::from_fn, hint::black_box, time::Duration};
 
 /// Shared fatal-error adapters keep failed operations out of timing evidence.
@@ -41,8 +41,7 @@ fn axis_simplex<const D: usize>(height: f64) -> Vec<Point<D>> {
     points
 }
 
-/// Check the backend's filter independently of the timed orientation call.
-/// `det_sign_exact` owns that decision in production. `N` is the homogeneous order.
+/// Check the homogeneous determinant and the public predicate against analytical signs.
 fn bench_orientation<const D: usize, const N: usize>(group: &mut BenchmarkGroup<'_, WallTime>) {
     assert_eq!(N, D + 1);
     let mut cancellation = axis_simplex::<D>(1.0);
@@ -64,9 +63,9 @@ fn bench_orientation<const D: usize, const N: usize>(group: &mut BenchmarkGroup<
     } else {
         Orientation::NEGATIVE
     };
-    for (case, points, expected, expect_fast) in [
-        ("well_conditioned", axis_simplex::<D>(1.0), nonzero, N <= 4),
-        ("exact_nonzero", cancellation, nonzero, false),
+    for (case, points, expected, expect_certificate) in [
+        ("well_conditioned", axis_simplex::<D>(1.0), nonzero, N <= 5),
+        ("exact_nonzero", cancellation, nonzero, N == 5),
         ("exact_zero", degenerate, Orientation::DEGENERATE, false),
     ] {
         let matrix = Matrix::<N>::try_from_rows(from_fn(|row| {
@@ -79,11 +78,25 @@ fn bench_orientation<const D: usize, const N: usize>(group: &mut BenchmarkGroup<
             })
         }))
         .or_abort();
-        let filter = matrix.det_direct_with_errbound().or_abort();
-        let decisive = filter
-            .is_some_and(|estimate| estimate.determinant().abs() > estimate.absolute_error_bound());
-        assert_eq!(decisive, expect_fast, "{case}/{D}d filter path changed");
+        let sign = match expected {
+            Orientation::POSITIVE => DeterminantSign::Positive,
+            Orientation::NEGATIVE => DeterminantSign::Negative,
+            Orientation::DEGENERATE => DeterminantSign::Zero,
+        };
+        assert_eq!(matrix.det_sign_exact(), sign, "{case}/{D}d determinant");
         assert_eq!(simplex_orientation(&points).or_abort(), expected);
+
+        // At order five the direct API can certify cancellation after exact replay.
+        // Its certificate is a separate result, not the path taken by det_sign_exact.
+        let certificate = matrix
+            .det_direct_with_errbound()
+            .or_abort()
+            .and_then(DeterminantWithErrorBound::certified_nonzero_sign);
+        assert_eq!(
+            certificate,
+            expect_certificate.then_some(sign),
+            "{case}/{D}d"
+        );
 
         group.bench_function(BenchmarkId::new(case, format!("{D}d")), |b| {
             b.iter(|| black_box(simplex_orientation(black_box(&points)).or_abort()));
@@ -441,6 +454,104 @@ fn bench_spherical_distance<const D: usize>(group: &mut BenchmarkGroup<'_, WallT
     }
 }
 
+/// Track the eight #727 inputs that previously produced errors or an incorrect
+/// center. Their analytic answers are admission checks, never timed work.
+fn bench_geometry_recovery(c: &mut Criterion) {
+    let mut group = c.benchmark_group("math/geometry/recovery");
+    group.throughput(Throughput::Elements(1));
+    let width = 2.0_f64.powi(28);
+    let base = 1.5 * 2.0_f64.powi(511);
+    for (name, coords, expected) in [
+        (
+            "partial_square",
+            [[0.0, -3.0], [width, -3.0], [width, 2.0]],
+            [width / 2.0, -0.5],
+        ),
+        (
+            "lu_overflow",
+            [[0.0, 0.0], [base, 0.0], [-base, base / 2.0]],
+            [base / 2.0, 2.25 * base],
+        ),
+    ] {
+        let points = coords.map(|p| Point::try_new(p).or_abort());
+        let center = circumcenter(&points).or_abort();
+        assert_eq!(
+            center.coords().map(f64::to_bits),
+            expected.map(f64::to_bits)
+        );
+        group.bench_function(BenchmarkId::new("center_2d", name), |b| {
+            b.iter(|| black_box(circumcenter(black_box(&points)).or_abort()));
+        });
+    }
+    let side = 2.0_f64.powi(512);
+    let tiny = f64::from_bits(1);
+    for (name, x, y, expected) in [
+        ("oversized", side, side, 2.0_f64.powi(1023)),
+        ("subnormal", 1.25, tiny, tiny),
+    ] {
+        let coords = [[0.0, 0.0], [x, 0.0], [0.0, y]];
+        let triangle = coords.map(|p| Point::try_new(p).or_abort());
+        let facet = coords.map(|[u, v]| Point::try_new([u, v, 0.0]).or_abort());
+        assert_eq!(
+            simplex_volume(&triangle).or_abort().to_bits(),
+            expected.to_bits()
+        );
+        assert_eq!(
+            facet_measure(&facet).or_abort().to_bits(),
+            expected.to_bits()
+        );
+        group.bench_function(BenchmarkId::new("volume_2d", name), |b| {
+            b.iter(|| black_box(simplex_volume(black_box(&triangle)).or_abort()));
+        });
+        group.bench_function(BenchmarkId::new("facet_3d", name), |b| {
+            b.iter(|| black_box(facet_measure(black_box(&facet)).or_abort()));
+        });
+    }
+    for (name, exponent) in [("gram_overflow", 130), ("gram_underflow", -140)] {
+        let side = 2.0_f64.powi(exponent);
+        let points: [Point<4>; 5] = from_fn(|i| {
+            Point::try_new(from_fn(|j| if i == j + 1 { side } else { 0.0 })).or_abort()
+        });
+        let expected = 2.0_f64.powi(4 * exponent) / 24.0;
+        assert_eq!(
+            simplex_volume(&points).or_abort().to_bits(),
+            expected.to_bits()
+        );
+        group.bench_function(BenchmarkId::new("volume_4d", name), |b| {
+            b.iter(|| black_box(simplex_volume(black_box(&points)).or_abort()));
+        });
+    }
+    group.finish();
+}
+
+/// Distinguish successful rational recovery from a genuinely singular system.
+fn bench_center_limits(c: &mut Criterion) {
+    let mut group = c.benchmark_group("math/geometry/limits");
+    let edge = 2.0_f64.powi(-535);
+    let tiny = [[0., 0.], [edge, 0.], [0., edge]].map(|p| Point::try_new(p).or_abort());
+    assert_eq!(
+        circumcenter(&tiny).or_abort().coords().map(f64::to_bits),
+        [(edge / 2.).to_bits(); 2]
+    );
+    group.bench_function("tiny_center_2d", |b| {
+        b.iter(|| circumcenter(black_box(&tiny)).or_abort());
+    });
+    let line = [[0., 0.], [1., 0.], [2., 0.]].map(|p| Point::try_new(p).or_abort());
+    let reject = |points: &[Point<2>]| {
+        std::assert_matches!(
+            circumcenter(points),
+            Err(CircumcenterError::LinearAlgebraFailure {
+                source: LaError::Singular { .. }
+            })
+        );
+    };
+    reject(&line);
+    group.bench_function("reject_collinear_2d", |b| {
+        b.iter(|| reject(black_box(&line)));
+    });
+    group.finish();
+}
+
 /// Registers the same kernel families across the supported routine dimensions.
 fn bench_math_kernels(c: &mut Criterion) {
     // Each group must span every dimension: finishing another group with the
@@ -498,6 +609,6 @@ criterion_group! {
         .sample_size(30)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2));
-    targets = bench_math_kernels
+    targets = bench_math_kernels, bench_geometry_recovery, bench_center_limits
 }
 criterion_main!(benches);
