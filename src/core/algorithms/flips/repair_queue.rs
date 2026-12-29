@@ -17,6 +17,8 @@ use super::{
     removed_simplex_frame, resolve_facet_handle_for_key, resolve_ridge_handle_for_key,
     ridge_vertices_from_simplex,
 };
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::util::facet_keys::simplex_face_key;
 use crate::topology::spaces::toroidal::{LiftedVertexId, periodic_simplex_key};
 
@@ -505,6 +507,8 @@ pub(super) fn would_immediately_reverse_last_flip<const D: usize>(
 /// frequently.
 #[inline]
 pub(super) fn repair_trace_enabled() -> bool {
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
     env::var_os("DELAUNAY_REPAIR_TRACE").is_some()
 }
 
@@ -654,7 +658,7 @@ impl<const D: usize> RepairQueues<D> {
 
     /// Reports aggregate queued work for diagnostics that compare scheduling
     /// strategies.
-    fn total_len(&self) -> usize {
+    const fn total_len(&self) -> usize {
         self.facet_queue.len()
             + self.ridge_queue.len()
             + self.edge_queue.len()
@@ -663,7 +667,7 @@ impl<const D: usize> RepairQueues<D> {
 
     /// Gives the repair loop one invariant-preserving exit check across all
     /// dimension-specific queues.
-    pub(super) fn has_work(&self) -> bool {
+    pub(super) const fn has_work(&self) -> bool {
         !self.facet_queue.is_empty()
             || !self.ridge_queue.is_empty()
             || !self.edge_queue.is_empty()

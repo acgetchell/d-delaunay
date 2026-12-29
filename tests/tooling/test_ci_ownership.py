@@ -106,7 +106,12 @@ def test_release_benchmark_dispatch_forwards_one_literal_tag(
         check=False,
     )
     assert result.returncode == (17 if failure else 0), result.stderr
-    assert json.loads(arguments.read_bytes())[1:] == ["_release-controller", "release", "workflow", "benchmarks", tag, *options]
+    forwarded = json.loads(arguments.read_bytes())[1:]
+    assert forwarded[0] == "--justfile"
+    assert Path(forwarded[1]).samefile(tmp_path / "justfile")
+    assert forwarded[2:4] == ["release-run", "--exec-uv"]
+    controller = ["python", "-I", "-m", "research_repo_tools", "release", "--isolated-runtime"]
+    assert forwarded[forwarded.index("python") :] == [*controller, "workflow", "benchmarks", tag, *options]
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()
 
 

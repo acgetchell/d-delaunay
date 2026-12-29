@@ -166,7 +166,7 @@ macro_rules! test_vertex_properties {
                     );
                 }
 
-                /// Property: Vertices can be stored in HashMap with consistent lookup
+                /// Property: Vertices can be stored in `HashMap` with consistent lookup
                 #[test]
                 fn [<prop_vertex_hashmap_usage_ $dim d>](coords_list in prop::collection::vec(prop::array::[<uniform $dim>](finite_coordinate()), 1..=10_usize)) {
                     assert_hashmap_values(&coords_list)?;
@@ -221,7 +221,7 @@ macro_rules! test_vertex_properties {
                     );
                 }
 
-                /// Property: Vertex point() returns correct coordinates
+                /// Property: `Vertex::point()` returns correct coordinates
                 #[test]
                 fn [<prop_vertex_point_access_ $dim d>](coords in prop::array::[<uniform $dim>](finite_coordinate())) {
                     let vertex: Vertex<(), $dim> = Vertex::<(), _>::try_new(coords).unwrap();

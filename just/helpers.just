@@ -39,51 +39,18 @@ _ci-rust-execution: test-rust bench-compile examples
 _ci-setup: _ensure-toolchain
     {{ managed }} uv sync --locked --managed-python --group dev --group notebooks
 
-_ensure-actionlint: _ensure-uv
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run --locked actionlint -version >/dev/null
+_ensure-executable name: _ensure-uv
+    {{ rrt }} validation require {{ quote(name) }}
 
-_ensure-cargo-edit: _ensure-toolchain
-
-_ensure-cargo-llvm-cov: _ensure-toolchain
-
-_ensure-cargo-machete: _ensure-toolchain
-
-_ensure-gh: _ensure-uv
-    {{ rrt }} validation require gh
-
-_ensure-git-cliff: _ensure-toolchain
-
-_ensure-jq: _ensure-uv
-    {{ rrt }} validation require jq
-
-_ensure-nextest: _ensure-toolchain
-
-_ensure-samply: _ensure-toolchain
-
-_ensure-shellcheck: _ensure-uv
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run --locked shellcheck --version >/dev/null
-
+# Verify shfmt even when there are no shell files to format.
 _ensure-shfmt: _ensure-uv
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run --locked shfmt --version >/dev/null
+    uv run --locked --group dev shfmt --version > /dev/null
 
 _ensure-toolchain:
     uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check
 
 _ensure-uv:
     uv run --locked --no-sync --no-python-downloads research-repo-tools --version > /dev/null
-
-_ensure-yamllint: _ensure-uv
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run --locked yamllint --version >/dev/null
-
-_ensure-zizmor: _ensure-toolchain
 
 [private]
 _pachner-stress-dim label vertices attempts validate_every output_dir mode:
@@ -130,21 +97,37 @@ _pachner-stress-dim label vertices attempts validate_every output_dir mode:
         --progress-csv "$output_dir/progress.csv" \
         --summary-json "$output_dir/summary.json"
 
-_performance-tag-pair-state current_tag baseline_tag:
+# Keep the managed launcher in this checkout while running Cargo against the selected source.
+[positional-arguments]
+[private]
+_profile-run workdir requested_toolchain requested_ref revision dirty run_dir:
     #!/usr/bin/env bash
     set -euo pipefail
-    current_tag={{ quote(current_tag) }}
-    baseline_tag={{ quote(baseline_tag) }}
-    if [[ -n "$current_tag" || -n "$baseline_tag" ]]; then
-        if [[ -z "$current_tag" || -z "$baseline_tag" ]]; then
-            echo "current_tag and baseline_tag must be provided together" >&2
-            echo "invalid"
-        else
-            echo "explicit"
-        fi
-    else
-        echo "inferred"
-    fi
+    workdir="$1"
+    requested_toolchain="$2"
+    run_dir="$6"
+    mkdir -p "$run_dir"
+    echo "Profiling ci_performance_suite on $3 with $requested_toolchain in $run_dir"
+    rustup toolchain install "$requested_toolchain" --profile minimal
+    rustc_version="$(rustup run "$requested_toolchain" rustc --version)"
+    cargo_version="$(rustup run "$requested_toolchain" cargo --version)"
+    {
+        echo "# Profile Run"
+        echo
+        echo "- Code ref: $3"
+        echo "- Workdir: $workdir"
+        echo "- Commit: $4"
+        echo "- Dirty tree: $5"
+        echo "- Requested toolchain: $requested_toolchain"
+        echo "- rustc: $rustc_version"
+        echo "- cargo: $cargo_version"
+        echo "- Cargo profile: cargo bench --profile perf"
+        echo "- Benchmark harness: ci_performance_suite"
+    } > "$run_dir/profile_metadata.md"
+
+    CARGO_TARGET_DIR="$run_dir/target" \
+        {{ managed }} bash -c 'cd "$1" && exec rustup run "$2" cargo bench --profile perf --bench ci_performance_suite' \
+            profile "$workdir" "$requested_toolchain" 2>&1 | tee "$run_dir/ci_performance_suite.log"
 
 [private]
 _validation-doc-figures-check-if-canonical:

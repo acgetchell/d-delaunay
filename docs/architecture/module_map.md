@@ -11,6 +11,13 @@ ordering, see [`module_patterns.md`](module_patterns.md).
   consuming transitions between proof-bearing owners. It keeps the accepted
   lower-layer owner attached to the typed rejection reason on failure.
 
+## Optional Call Counters
+
+`src/call_counts.rs` owns the thread-local counters and snapshots in
+`delaunay::call_counts`. The `count-calls` feature gates both the module
+and the production probes. The [benchmark guide](../../benches/README.md#call-frequencies)
+describes the separate profiling pass.
+
 ## Core Layer
 
 `src/core/` contains the Levels 1–2 triangulation data structure and low-level

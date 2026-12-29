@@ -1,5 +1,9 @@
 //! Canonical vertex-to-simplices incidence index for TDS storage.
 
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::collections::{
     MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, VertexToSimplicesMap, fast_hash_map_with_capacity,
 };
@@ -82,6 +86,8 @@ impl VertexIncidenceIndex {
         &self,
         vertex_key: VertexKey,
     ) -> impl Iterator<Item = SimplexKey> + '_ {
+        #[cfg(feature = "count-calls")]
+        Operation::IncidentSimplices.record(None);
         self.map
             .get(&vertex_key)
             .into_iter()

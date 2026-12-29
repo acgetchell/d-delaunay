@@ -61,8 +61,9 @@ jobs:
           digest=$(sha256sum "$bundle/runtime.json" | cut -d' ' -f1)
           uv run --locked --no-sync research-repo-tools release runtime install --policy "$bundle/runtime.json" \
             --sha256 "$digest" --directory "$RUNNER_TEMP/test-runtime"
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          uv --version | awk '{print "uv=" $2}' >> "$GITHUB_OUTPUT"
+          uv_version=$(uv --version | awk '{print $2}')
+          digest="$digest" uv="$uv_version" \
+            uv run --locked --no-sync research-repo-tools ci export --file "$GITHUB_OUTPUT" digest uv
       - name: Retain reviewed wheels and source-build evidence
         id: runtime-artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

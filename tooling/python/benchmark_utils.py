@@ -23,13 +23,14 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import cached_property, partial
 from itertools import product
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 
 from research_repo_tools.archives import extract_archive as _safe_extract_tar
 from research_repo_tools.complete_runs import CompleteCase, CompletePolicy, PerCaseCounts, collect_complete_sample, parse_policy, render_run, serialize_policy
@@ -52,18 +53,22 @@ from research_repo_tools.criterion_inventory import (
     parse_inventory,
     serialize_inventory,
 )
-from research_repo_tools.evidence import Evidence, load_evidence, serialize_evidence, sha256
+from research_repo_tools.evidence import Evidence, deterministic_json, load_evidence, serialize_evidence, sha256
 from research_repo_tools.files import publish_directory, replace_many
+from research_repo_tools.git_inspect import git_status_bytes
 from research_repo_tools.host_metadata import capture_host, parse_host
 from research_repo_tools.measurement import MeasurementConfig, capture_provenance, measure_checkout, resolve_revision
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command as run_safe_command, run_command_live
+from research_repo_tools.path_identity import fingerprint_paths, observe_paths
+from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_command, run_command_live
 from research_repo_tools.release_assets import download_release_asset
 from research_repo_tools.release_metadata import read_package_info
-from research_repo_tools.release_pairs import ExplicitPair, PairMode, parse_pair_selection, resolve_pair
+from research_repo_tools.release_pairs import ExplicitPair, resolve_pair
+from research_repo_tools.release_tags import resolve_semver_tag
 from research_repo_tools.release_validation import parse_release_json
 from research_repo_tools.releases import published_releases
+from research_repo_tools.source_exports import capture_source, export_source
 
-from benchmark_history import read_published_archive
+from benchmark_history import REPOSITORY, read_published_archive
 from benchmark_models import (
     CircumspherePerformanceData,
     CircumsphereTestCase,
@@ -92,9 +97,9 @@ logger = logging.getLogger(__name__)
 
 type ExceptionFamily = tuple[type[BaseException], ...]
 
-run_cargo_command = partial(run_safe_command, "cargo")
+run_cargo_command = partial(run_command, "cargo")
 run_cargo_live = partial(run_command_live, "cargo")
-run_git_command = partial(run_safe_command, "git")
+run_git_command = partial(run_command, "git")
 
 
 def _print_benchmark_message(message: str, *, error: bool = False, end: str = "\n", flush: bool = False) -> None:
@@ -251,7 +256,6 @@ CRITERION_COMPARISON_REPORT = Path("target") / "bench-reports" / "criterion-comp
 GITHUB_ASSETS_PERFORMANCE_REPORT = Path("target") / "bench-reports" / "github-assets-performance.md"
 RELEASE_BENCH_TIMEOUT_SECONDS = 7200
 RELEASE_PREFLIGHT_TIMEOUT_SECONDS = 600
-RELEASE_COMMAND_TIMEOUT_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -275,19 +279,6 @@ class CriterionReportRequest:
     suite: str = "release-signal"
     scope: str = "release-signal"
     criterion_dir: Path | None = None
-
-
-@dataclass(frozen=True)
-class PerformanceReportId:
-    """Release-pair identity parsed from a benchmark report."""
-
-    current_tag: str
-    baseline_tag: str
-
-    @property
-    def archive_name(self) -> str:
-        """Return the canonical archive filename for this release pair."""
-        return f"{self.current_tag}-vs-{self.baseline_tag}.md"
 
 
 @dataclass(frozen=True)
@@ -356,27 +347,6 @@ class ReleaseAssetLoadRequest:
     extracted_root: Path
     archive: Path
     acquisition_command: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class ResolvedPerformanceRequest:
-    """Release pair resolved from CLI arguments."""
-
-    current_tag: str
-    baseline_tag: str
-    tags_to_fetch: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class PerformanceRequestOptions:
-    """CLI options used to resolve performance comparison tags."""
-
-    current_tag: str | None
-    baseline_tag: str | None
-    published_latest: bool
-    infer_release: bool
-    current_vs_latest: bool
-    repo_root: Path
 
 
 @dataclass(frozen=True)
@@ -542,38 +512,22 @@ def _write_ci_performance_manifest_ids(project_root: Path, stdout: str, *, crite
     if not manifest_ids:
         msg = f"ci_performance_suite completed but emitted no api_benchmark manifest in stdout: {stdout!r}"
         raise RuntimeError(msg)
-    criterion_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(
-        "\n".join(sorted(manifest_ids)) + "\n",
-        encoding="utf-8",
-    )
+    replace_many({manifest_path: ("\n".join(sorted(manifest_ids)) + "\n").encode("utf-8")})
 
 
 def _write_ci_performance_metrics(project_root: Path, stdout: object, *, require_metrics: bool = False, criterion_dir: Path | None = None) -> None:
     """Persist ci_performance_suite construction metrics beside Criterion results."""
     criterion_dir = criterion_dir or project_root / "target" / "criterion"
     metrics_path = _ci_performance_metrics_path(criterion_dir)
-    criterion_dir.mkdir(parents=True, exist_ok=True)
-
+    metrics = _parse_ci_performance_metrics(stdout) if isinstance(stdout, str) else {}
+    replace_many({metrics_path: deterministic_json(metrics)})
+    if metrics or not require_metrics:
+        return
     if not isinstance(stdout, str):
-        metrics_path.write_text("{}\n", encoding="utf-8")
-        if require_metrics:
-            msg = "ci_performance_suite completed but stdout was not text; cleared stale construction metrics"
-            raise TypeError(msg)
-        return
-
-    metrics = _parse_ci_performance_metrics(stdout)
-    if not metrics:
-        metrics_path.write_text("{}\n", encoding="utf-8")
-        if require_metrics:
-            msg = f"ci_performance_suite emitted no construction metrics; cleared stale metrics sidecar: {metrics_path}"
-            raise RuntimeError(msg)
-        return
-
-    metrics_path.write_text(
-        json.dumps(metrics, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+        msg = "ci_performance_suite completed but stdout was not text; cleared stale construction metrics"
+        raise TypeError(msg)
+    msg = f"ci_performance_suite emitted no construction metrics; cleared stale metrics sidecar: {metrics_path}"
+    raise RuntimeError(msg)
 
 
 def _write_ci_performance_run_metadata(
@@ -587,16 +541,12 @@ def _write_ci_performance_run_metadata(
     """Persist metadata for the latest successful ci_performance_suite run."""
     criterion_dir = criterion_dir or project_root / "target" / "criterion"
     metadata_path = _ci_performance_run_metadata_path(criterion_dir)
-    criterion_dir.mkdir(parents=True, exist_ok=True)
     metadata = {
         "cargo_profile": cargo_profile,
         "completed_at": completed_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "sampling_mode": "dev" if use_dev_mode else "full",
     }
-    metadata_path.write_text(
-        json.dumps(metadata, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    replace_many({metadata_path: deterministic_json(metadata)})
 
 
 def _load_ci_performance_manifest_ids(criterion_dir: Path) -> set[str] | None:
@@ -1238,7 +1188,7 @@ def _sample_delaunay_targets(project_root: Path, criterion: Path, targets: tuple
                 criterion_dir=criterion,
             )
 
-    _write_text_atomic(criterion / MEASUREMENT_OUTPUT_FILE, json.dumps(outputs))
+    replace_many({criterion / MEASUREMENT_OUTPUT_FILE: deterministic_json(outputs)})
 
 
 # =============================================================================
@@ -2735,40 +2685,8 @@ def _progress(message: str) -> None:
     _print_benchmark_message(f"[performance] {message}", error=True, flush=True)
 
 
-def resolve_performance_request(options: PerformanceRequestOptions) -> ResolvedPerformanceRequest:
-    """Apply shared pair selection, retaining the shared publication restriction."""
-    requested_modes = sum((options.published_latest, options.infer_release, options.current_vs_latest))
-    if requested_modes > 1:
-        msg = "choose only one of --published-latest, --infer-release, or --current-vs-latest"
-        raise ValueError(msg)
-    mode: PairMode = (
-        "published-latest"
-        if options.published_latest
-        else "infer-release"
-        if options.infer_release
-        else "current-vs-latest"
-        if options.current_vs_latest
-        else "explicit"
-    )
-    selection = parse_pair_selection(mode, current=options.current_tag, baseline=options.baseline_tag)
-    if isinstance(selection, ExplicitPair):
-        pair = resolve_pair(selection)
-    else:
-        pair = resolve_pair(
-            selection,
-            package_tag=_current_package_tag(options.repo_root),
-            releases=published_releases(options.repo_root),
-            order="version" if options.infer_release else "published",
-        )
-    return ResolvedPerformanceRequest(
-        current_tag=pair.current,
-        baseline_tag=pair.baseline,
-        tags_to_fetch=(pair.current, pair.baseline) if options.published_latest else (pair.baseline,),
-    )
-
-
 def _current_rust_toolchain(checkout: Path) -> str | None:
-    """Return the rust-toolchain channel for benchmark temp worktrees."""
+    """Read the channel declared by the selected source."""
     rust_toolchain = checkout / "rust-toolchain.toml"
     if not rust_toolchain.exists():
         return None
@@ -2790,26 +2708,6 @@ def _benchmark_env(checkout: Path) -> dict[str, str] | None:
     env = os.environ.copy()
     env["RUSTUP_TOOLCHAIN"] = toolchain
     return env
-
-
-def _run_tool_output(
-    command: str,
-    args: list[str],
-    *,
-    cwd: Path,
-    timeout: int = RELEASE_COMMAND_TIMEOUT_SECONDS,
-    env: dict[str, str] | None = None,
-) -> str:
-    """Run a support command and return non-empty stripped stdout."""
-    try:
-        result = run_safe_command(command, args, cwd=cwd, timeout=timeout, env=env)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(format_exception_diagnostics(exc)) from exc
-    output = result.stdout.strip()
-    if not output:
-        msg = f"command produced empty stdout: {command} {' '.join(args)}"
-        raise RuntimeError(msg)
-    return output
 
 
 def _sha256_file(path: Path) -> str:
@@ -2859,66 +2757,10 @@ def _path_content_digest(checkout: Path, paths: tuple[Path, ...]) -> bytes:
     return digest.digest()
 
 
-def _benchmark_identity_environment() -> list[tuple[str, str]]:
-    """Retain benchmark controls and the declared measurement build-policy settings."""
-    rust_settings = {
-        "CARGO_BUILD_RUSTFLAGS",
-        "CARGO_BUILD_TARGET",
-        "CARGO_ENCODED_RUSTDOCFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
-        "CARGO_INCREMENTAL",
-        "RUSTC",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "RUSTC_WRAPPER",
-        "RUSTDOCFLAGS",
-        "RUSTFLAGS",
-        "RUSTUP_TOOLCHAIN",
-    }
-    return sorted(
-        (key, value)
-        for key, value in os.environ.items()
-        if key in rust_settings
-        or key.startswith(("BENCH_", "CRIT_", "DELAUNAY_BENCH_", "CARGO_PROFILE_"))
-        or (key.startswith("CARGO_TARGET_") and key.endswith(("_RUSTFLAGS", "_LINKER", "_RUNNER")))
-    )
-
-
 def _benchmark_configuration_digest(checkout: Path) -> str:
-    """Hash orchestration files and benchmark-affecting environment settings."""
-    relative_paths = (
-        Path(".cargo") / "config.toml",
-        Path("justfile"),
-        Path("rust-toolchain.toml"),
-        Path("tooling") / "python" / "benchmark_utils.py",
-    )
-    paths = tuple(checkout / relative for relative in relative_paths if (checkout / relative).is_file())
-    digest = hashlib.sha256(_path_content_digest(checkout, paths))
-    cargo_manifest = tomllib.loads(_read_text(checkout / "Cargo.toml"))
-    package = cargo_manifest.get("package")
-    if isinstance(package, dict):
-        package = dict(package)
-        package.pop("version", None)
-        cargo_manifest = {**cargo_manifest, "package": package}
-    digest.update(json.dumps(cargo_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    digest.update(b"\0")
-    cargo_lock = tomllib.loads(_read_text(checkout / "Cargo.lock"))
-    packages = cargo_lock.get("package")
-    if isinstance(packages, list):
-        normalized_packages = []
-        for package_entry in packages:
-            if isinstance(package_entry, dict) and package_entry.get("name") == "delaunay":
-                package_entry = dict(package_entry)
-                package_entry.pop("version", None)
-            normalized_packages.append(package_entry)
-        cargo_lock = {**cargo_lock, "package": normalized_packages}
-    digest.update(json.dumps(cargo_lock, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    digest.update(b"\0")
-    for key, value in _benchmark_identity_environment():
-        digest.update(f"env:{key}".encode())
-        digest.update(b"\0")
-        digest.update(value.encode("utf-8"))
-        digest.update(b"\0")
-    return digest.hexdigest()
+    """Bind the optional orchestration files outside RRT's source and harness inventories."""
+    files = ("justfile", "just/helpers.just", "tooling/python/benchmark_utils.py", "tooling/python/performance_artifacts.py")
+    return fingerprint_paths(observe_paths(checkout, files))
 
 
 def _sampling_plan_digest(
@@ -2949,11 +2791,11 @@ def _sampling_plan_digest(
             for measurement in measurements
         ],
     }
-    payload["environment"] = _benchmark_identity_environment()
+    # RRT's build-policy probe covers Cargo, rustup, compiler and target overrides.
+    payload["environment"] = {key: value for key, value in os.environ.items() if key.startswith(("BENCH_", "CRIT_", "DELAUNAY_BENCH_"))}
     if policy is not None:
         payload["sampling_policy"] = json.loads(serialize_policy(policy))
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return sha256(encoded)
+    return sha256(deterministic_json(payload))
 
 
 def _recorded_host_identity(repo_root: Path) -> HostIdentity:
@@ -3038,20 +2880,7 @@ def _release_metadata_commands(value: object, *, source: Path) -> tuple[tuple[st
 
 def _expected_tag_commit(repo_root: Path, tag: str) -> str:
     """Resolve a release tag without accepting an identically named branch."""
-    normalized = normalize_release_tag(tag)
-    if "-" not in normalized and "+" not in normalized:
-        return resolve_revision(repo_root, normalized)
-    # RRT 0.3.7 restricts measurement references to HEAD and stable tags.
-    # Historical archives also admit SemVer prereleases and build metadata.
-    commit = run_git_command(
-        ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"refs/tags/{normalized}^{{commit}}"],
-        cwd=repo_root,
-        timeout=RELEASE_COMMAND_TIMEOUT_SECONDS,
-    ).stdout.strip()
-    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit) is None:
-        msg = f"could not resolve tag {normalized!r} to a full commit ID"
-        raise ValueError(msg)
-    return commit
+    return resolve_semver_tag(repo_root, normalize_release_tag(tag))
 
 
 def _legacy_release_asset_evidence(
@@ -3347,12 +3176,11 @@ def _load_release_asset_evidence(
 def _download_release_baseline(*, tag: str, download_dir: Path, repo_root: Path) -> DownloadedReleaseAsset:
     """Acquire bounded exact Delaunay asset bytes through the shared API."""
     artifact = download_dir / f"delaunay-{tag}-criterion-baseline.tar.gz"
-    repository = _run_tool_output("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=repo_root)
-    download_release_asset(repo_root, repository, tag, artifact.name, artifact)
+    download_release_asset(repo_root, REPOSITORY, tag, artifact.name, artifact)
     command = (
         "python-api",
         "research_repo_tools.release_assets.download_release_asset",
-        repository,
+        REPOSITORY,
         tag,
         artifact.name,
         str(artifact),
@@ -3519,21 +3347,14 @@ def _render_legacy_artifacts(*, bundle: PerformanceBundle, output: Path) -> dict
     return {output: rendered.encode("utf-8"), artifacts.payload: payload, artifacts.provenance: provenance_payload}
 
 
-def generate_historical_asset_report(*, output: Path, config: ReleaseReportConfig) -> PerformanceReportId:
+def generate_historical_asset_report(*, output: Path, config: ReleaseReportConfig) -> ReleasePair:
     """Generate and retain a validated non-promoting comparison bundle."""
     current_tag = normalize_release_tag(config.current_tag)
     baseline_tag = normalize_release_tag(config.baseline_tag)
     if current_tag == baseline_tag:
         msg = "current and baseline releases must differ"
         raise ValueError(msg)
-    normalized = ReleaseReportConfig(
-        repo_root=config.repo_root,
-        current_tag=current_tag,
-        baseline_tag=baseline_tag,
-        suite=config.suite,
-        scope=config.scope,
-        stat=config.stat,
-    )
+    normalized = replace(config, current_tag=current_tag, baseline_tag=baseline_tag)
     _preflight_performance_destinations(output)
     # New release assets already contain both original phases. Reuse their
     # complete comparison and provenance; never relabel a measured PR as final main.
@@ -3557,7 +3378,7 @@ def generate_historical_asset_report(*, output: Path, config: ReleaseReportConfi
             candidate = _render_legacy_artifacts(bundle=bundle, output=output)
     # Scratch cleanup can still fail, so commit only after leaving its context.
     replace_many(candidate)
-    return PerformanceReportId(current_tag=current_tag, baseline_tag=baseline_tag)
+    return ReleasePair(current_tag, baseline_tag)
 
 
 def get_default_bench_timeout() -> int:
@@ -3679,6 +3500,7 @@ def _add_performance_summary_subcommands(subparsers: argparse._SubParsersAction[
         help="Reject fallback or incomplete benchmark evidence before publishing the summary",
     )
     _add_bench_timeout_arg(perf_summary_parser)
+    _add_project_root_arg(perf_summary_parser)
 
 
 def _add_historical_asset_subcommand(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -3709,6 +3531,10 @@ def create_argument_parser() -> argparse.ArgumentParser:
     _add_release_signal_subcommand(subparsers)
     _add_performance_summary_subcommands(subparsers)
     _add_historical_asset_subcommand(subparsers)
+    profile = subparsers.add_parser("profile", help="Run the CI performance suite on this checkout or a read-only revision export")
+    profile.add_argument("--toolchain", default="")
+    profile.add_argument("--code-ref", default="current")
+    _add_project_root_arg(profile)
 
     return parser
 
@@ -3745,7 +3571,7 @@ def _cmd_generate_summary(args: argparse.Namespace, project_root: Path) -> None:
     """Publish the requested summary and exit 1 if collection or rendering fails."""
     generator = PerformanceSummaryGenerator(project_root)
     success = generator.generate_summary(
-        output_path=args.output,
+        output_path=_path_from_root(project_root, args.output) if args.output is not None else None,
         run_benchmarks=args.run_benchmarks,
         cargo_profile=args.profile,
         bench_timeout=args.bench_timeout,
@@ -3787,29 +3613,60 @@ def _path_from_root(project_root: Path, path: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
 
+def _cmd_profile(args: argparse.Namespace, project_root: Path) -> None:
+    """Let RRT own the lifetime of historical source without modifying Git worktrees."""
+    toolchain, ref = args.toolchain, args.code_ref
+    if ref == "current" and toolchain and not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+){0,2}|stable|beta|nightly)(?:[-+].*)?", toolchain):
+        ref, toolchain = toolchain, ""
+    runs = project_root / "target/profile-runs"
+    # Resolve the revision and dirty bit against the same selected checkout.
+    profile_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    with ExitStack() as stack:
+        if ref in {"current", "."}:
+            checkout = project_root
+            revision = resolve_revision(project_root, "HEAD")
+            dirty = bool(git_status_bytes(project_root, env=profile_env).stdout)
+            label = "current"
+        else:
+            # Resolve branch names and abbreviated revisions before passing RRT a full object ID.
+            revision = run_git_command(
+                ["--no-pager", "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+                cwd=project_root,
+                env=profile_env,
+            ).stdout.strip()
+            source = capture_source(project_root, revision)
+            # Avoid inheriting this checkout's Cargo configuration in the historical export.
+            destination = Path(tempfile.gettempdir()).resolve() / f"delaunay-profile-{uuid4().hex}"
+            checkout = stack.enter_context(export_source(source, destination))
+            dirty = source.dirty
+            label = ref
+        toolchain = toolchain or _current_rust_toolchain(checkout)
+        if toolchain is None or not toolchain.strip() or toolchain.startswith("-"):
+            msg = "Provide a Rust toolchain or declare a channel in rust-toolchain.toml"
+            raise ValueError(msg)
+        # Keep failed attempts and retries separate even when ref labels sanitize identically.
+        label = re.sub(r"[^A-Za-z0-9._-]", "_", f"{label}-{toolchain}")[:80]
+        runs.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix=f"{label}-{revision[:12]}-", dir=runs))
+        run_command_live(
+            "just",
+            ["_profile-run", str(checkout), toolchain, ref, revision, "yes" if dirty else "no", str(output)],
+            cwd=project_root,
+            # Criterion prefers CRITERION_HOME to the recipe's CARGO_TARGET_DIR.
+            env={**profile_env, "CRITERION_HOME": str(output / "target/criterion")},
+            timeout=None,
+        )
+
+
 def _cmd_performance_github_assets(args: argparse.Namespace, project_root: Path) -> None:
     """Report the explicit release pair or latest published pair under the project root."""
-    explicit_pair = args.current_tag is not None or args.baseline_tag is not None
     try:
-        options = PerformanceRequestOptions(
-            current_tag=args.current_tag,
-            baseline_tag=args.baseline_tag,
-            published_latest=not explicit_pair,
-            infer_release=False,
-            current_vs_latest=False,
-            repo_root=project_root,
-        )
-        request = resolve_performance_request(options)
+        if args.current_tag is None and args.baseline_tag is None:
+            pair = resolve_pair("published-latest", releases=published_releases(project_root, repository=REPOSITORY))
+        else:
+            pair = ExplicitPair(args.current_tag, args.baseline_tag)
         output = _path_from_root(project_root, args.output)
-        _preflight_performance_destinations(output)
-        config = ReleaseReportConfig(
-            repo_root=project_root,
-            current_tag=request.current_tag,
-            baseline_tag=request.baseline_tag,
-            suite=getattr(args, "suite", ReleaseReportConfig.suite),
-            scope=getattr(args, "scope", ReleaseReportConfig.scope),
-            stat=getattr(args, "stat", ReleaseReportConfig.stat),
-        )
+        config = ReleaseReportConfig(project_root, pair.current, pair.baseline)
         report_id = generate_historical_asset_report(output=output, config=config)
     except _RECOVERABLE_CLI_ERRORS as exc:
         _print_benchmark_message(f"performance-github-assets: {format_exception_diagnostics(exc)}", error=True)
@@ -3817,7 +3674,7 @@ def _cmd_performance_github_assets(args: argparse.Namespace, project_root: Path)
 
     _print_benchmark_message(f"Generated benchmark report from GitHub Release assets and wrote it to {output}")
     _print_benchmark_message(f"Retained artifact bundle: {_artifact_paths_for_output(output).payload} and {_artifact_paths_for_output(output).provenance}")
-    _print_benchmark_message(f"Current performance report: {report_id.current_tag} vs {report_id.baseline_tag}")
+    _print_benchmark_message(f"Current performance report: {report_id.current} vs {report_id.baseline}")
     sys.exit(0)
 
 
@@ -3836,6 +3693,7 @@ def execute_command(args: argparse.Namespace, project_root: Path) -> None:
         "generate-summary": _cmd_generate_summary,
         "run-release-signal": _cmd_run_release_signal,
         "performance-github-assets": _cmd_performance_github_assets,
+        "profile": _cmd_profile,
     }
     handler = handlers.get(args.command)
     if handler is None:
@@ -3883,8 +3741,9 @@ def _run_cli() -> None:
     try:
         execute_command(args, project_root)
     except subprocess.TimeoutExpired as error:
-        # The child has already emitted the captured streams.
-        _print_benchmark_message(f"benchmark-utils: {error}", error=True)
+        # Only sample-suite has already reported the captured child streams.
+        diagnostic = str(error) if args.command == "sample-suite" else format_exception_diagnostics(error)
+        _print_benchmark_message(f"benchmark-utils: {diagnostic}", error=True)
         sys.exit(1)
     except (*_RECOVERABLE_CLI_ERRORS, ExceptionGroup) as error:
         _print_benchmark_message(f"benchmark-utils: {format_exception_diagnostics(error)}", error=True)

@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use la_stack::{LaError, VectorAngle};
+use la_stack::{LaError, NonFiniteLocation, NonFiniteOrigin, VectorAngle, norm_factors};
 use thiserror::Error;
 
 /// Typed point on `S^D` realized in `R^(D+1)`.
@@ -533,11 +533,14 @@ pub enum SphericalPointError {
     #[error("cannot normalize zero-length vector onto a sphere")]
     ZeroNorm,
 
-    /// Scaling the coordinate vector produced a non-finite norm.
-    #[error("cannot normalize vector with non-finite scaled norm {norm:?}")]
-    NonFiniteNorm {
-        /// Non-finite norm.
-        norm: f64,
+    /// The numerical backend could not factor the ambient norm.
+    #[error("spherical norm calculation failed: {source}")]
+    NormComputationFailed {
+        /// Underlying numerical failure.
+        /// As for angle errors, keep the 16-byte alignment of `LaError` out
+        /// of every point and construction error on 64-bit Arm.
+        #[source]
+        source: Box<LaError>,
     },
 
     /// Radius scaling lost more than `4 * f64::EPSILON` in a unit coordinate.
@@ -620,36 +623,31 @@ fn validate_radius(radius: f64) -> Result<(), SphericalPointError> {
 /// scaling by the largest coordinate magnitude so finite vectors can be
 /// projected without avoidable overflow or underflow.
 /// Projection must accept a direction whose unscaled norm is unrepresentable.
-/// Keep this radius-scaled, runtime-slice
-/// reduction here: spherical storage has `D + 1` entries, which stable const
-/// generics cannot pass directly to `la_stack::Vector<D>`.
+/// Use the two norm factors separately so the full length is never formed.
 fn normalize_coordinates(coords: &mut [f64], radius: f64) -> Result<(), SphericalPointError> {
-    let mut max_abs = 0.0_f64;
-    for (axis, coord) in coords.iter().copied().enumerate() {
-        if !coord.is_finite() {
-            return Err(SphericalPointError::NonFiniteCoordinate { axis, value: coord });
-        }
-        max_abs = max_abs.max(coord.abs());
-    }
-    if max_abs == 0.0 {
-        return Err(SphericalPointError::ZeroNorm);
-    }
-
-    let sum_scaled_squares = coords.iter().fold(0.0, |acc, &coord| {
-        let scaled = coord / max_abs;
-        scaled.mul_add(scaled, acc)
-    });
-    let scale = sum_scaled_squares.sqrt();
-    if !scale.is_finite() {
-        return Err(SphericalPointError::NonFiniteNorm { norm: scale });
-    }
+    let factors = norm_factors(coords)
+        .map_err(|source| match source {
+            LaError::NonFinite {
+                location: NonFiniteLocation::VectorEntry { index: axis, .. },
+                origin: NonFiniteOrigin::Input,
+                ..
+            } if axis < coords.len() => SphericalPointError::NonFiniteCoordinate {
+                axis,
+                value: coords[axis],
+            },
+            _ => SphericalPointError::NormComputationFailed {
+                source: Box::new(source),
+            },
+        })?
+        .ok_or(SphericalPointError::ZeroNorm)?;
+    let unit = |coord: f64| (coord / factors.scale()) / factors.scaled_norm();
 
     // Establish the output representation before mutating the slice: callers
     // of the in-place unit-sphere helper retain their input on failure. The
     // absolute unit-coordinate tolerance admits negligible component loss but
     // rejects severe subnormal distortion, including an all-zero projection.
     for (axis, &coord) in coords.iter().enumerate() {
-        let unit_coordinate = (coord / max_abs) / scale;
+        let unit_coordinate = unit(coord);
         let roundtrip_coordinate = (unit_coordinate * radius) / radius;
         if (roundtrip_coordinate - unit_coordinate).abs() > 4.0 * f64::EPSILON {
             return Err(SphericalPointError::UnrepresentableNormalization {
@@ -661,7 +659,7 @@ fn normalize_coordinates(coords: &mut [f64], radius: f64) -> Result<(), Spherica
         }
     }
     for coord in coords {
-        *coord = ((*coord / max_abs) / scale) * radius;
+        *coord = unit(*coord) * radius;
     }
     Ok(())
 }
@@ -703,7 +701,7 @@ mod tests {
     };
 
     use approx::assert_relative_eq;
-    use la_stack::{NonFiniteLocation, NonFiniteOrigin, Operand};
+    use la_stack::Operand;
 
     use super::*;
 
@@ -789,6 +787,31 @@ mod tests {
         assert_relative_eq!(coords[1], FRAC_1_SQRT_2);
         assert_relative_eq!(coords[2], 0.0);
         assert_unit_norm(coords);
+    }
+
+    #[test]
+    fn normalization_preserves_subnormal_directions_and_signed_zero() {
+        let tiny = f64::from_bits(1);
+        let mut coords = [tiny, -tiny, -0.0];
+        normalize_coordinates(&mut coords, 1.0).expect("the direction is representable");
+        assert_relative_eq!(coords[0], FRAC_1_SQRT_2);
+        assert_relative_eq!(coords[1], -FRAC_1_SQRT_2);
+        assert_eq!(coords[2].to_bits(), (-0.0_f64).to_bits());
+        assert_unit_norm(&coords);
+    }
+
+    #[test]
+    fn normalization_reports_the_first_invalid_axis_without_mutation() {
+        let mut coords = [-0.0, f64::NEG_INFINITY, f64::NAN];
+        let original = coords.map(f64::to_bits);
+        assert_eq!(
+            normalize_coordinates(&mut coords, 1.0),
+            Err(SphericalPointError::NonFiniteCoordinate {
+                axis: 1,
+                value: f64::NEG_INFINITY,
+            })
+        );
+        assert_eq!(coords.map(f64::to_bits), original);
     }
 
     #[test]

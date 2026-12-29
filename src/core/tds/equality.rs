@@ -1,5 +1,7 @@
 //! Equality implementation for [`Tds`].
 
+#![forbid(unsafe_code)]
+
 use super::model::Tds;
 use crate::core::collections::FastHashMap;
 use crate::core::simplex::SimplexCoordinateSignature;

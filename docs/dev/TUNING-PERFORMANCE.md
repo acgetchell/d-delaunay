@@ -15,6 +15,7 @@ preserve invariants, and report exactly what changed.
 - [Performance Scope](#performance-scope)
 - [Invariant-Preserving Changes](#invariant-preserving-changes)
 - [Benchmark After Editing](#benchmark-after-editing)
+- [Comparing Performance Tradeoffs](#comparing-performance-tradeoffs)
 - [Validation](#validation)
 - [Reporting](#reporting)
 
@@ -49,9 +50,18 @@ Record:
 
 - exact command
 - benchmark case names
+- primary workloads, comparison groups and their weights, with the reason
+  for any unequal weighting
 - before timings or throughput
 - whether the benchmark covers the dimensions and input families affected by
   the change
+
+For compiler hints such as `#[optimize(...)]`, `#[inline]`, and `cold_path()`,
+vary one hint at a time. Compare the common path and the fallback it can
+affect. To evaluate an existing hint, include a build with that hint removed.
+Check emitted code size for size claims and compare the instructions when
+timings are close. Repeat in reverse order to check for drift. Identical
+machine code can still produce different timings across runs.
 
 ## Add a Benchmark When None Exists
 
@@ -149,10 +159,9 @@ Do not optimize by:
 
 After the change, rerun the same benchmark command used for the baseline.
 
-Compare the same named cases. Treat a clear representative regression as a
-failed optimization: revert, narrow, or redesign before handoff. Small mixed
-changes can be normal for noisy microbenchmarks, but the summary must say so
-honestly.
+Compare the same named cases. Investigate regressions and repeat mixed or
+close results with the run order reversed. Narrow or redesign the change
+if the [tradeoff](#comparing-performance-tradeoffs) is unacceptable.
 
 When Criterion reports a statistically significant improvement, include the
 before and after medians or the reported percentage change. For example:
@@ -160,6 +169,70 @@ before and after medians or the reported percentage change. For example:
 ```text
 4D near-boundary 100 vertices: 291.26 ms -> 52.61 ms, -81.83%
 ```
+
+## Comparing Performance Tradeoffs
+
+First exclude builds that fail correctness or validation. Among the remaining
+builds, prefer the highest repeatable **weighted geometric mean speedup**
+that passes the per-case review below. Include the unchanged build at 1×.
+
+1. Choose representative cases and weights **before** comparing results.
+   Give each distinct case equal weight by default. If measured workload
+   shares justify group weights, distribute each group's weight equally
+   among its cases unless more precise weights are available. Compare
+   alternatives on the same cases, weights, baseline and build settings.
+   Report missing coverage separately.
+2. Pair each candidate run with a control run. For case `i`, divide the
+   candidate's median time by the control's median time in each pair.
+   Take the median of those ratios to get `r_i`. For throughput, reverse
+   the division. Use positive measurements and round only for display.
+   Extra repeats refine a case's median without increasing its weight.
+3. Compute the case speedup `s_i = 1 / r_i` and the suite score
+   `exp(sum(w_i × ln(s_i)) / sum(w_i))` for positive weights `w_i`.
+   Above 1× favors the candidate. Check whether both run orders support
+   the gain. Repeat promising results with adjacent controls, especially
+   after screening many edits. Treat timing differences with identical
+   instructions as noise unless independent evidence explains them.
+4. Inspect individual time changes `100 × (r_i − 1)%`. **Review every
+   slowdown above 5%** even when the score improves. Confirm it in repeated
+   pairs and record the affected caller, cost, compensating gains and why
+   the tradeoff is acceptable for that workload. Hold the change if the
+   evidence is inconclusive or the cost is unjustified. Smaller regressions
+   on important paths also deserve scrutiny.
+5. Accept a larger binary for a justified speedup. Use smaller size to break
+   a tie only when measurements support equivalent performance. A size
+   saving cannot justify a runtime loss. Remeasure the actual combined
+   build before adoption because individual changes can interact.
+
+### Using production profiles
+
+Use the [call-frequency workflow](../../benches/README.md#call-frequencies)
+for ongoing per-thread counts. For an occasional survey of more sites,
+use a separate LLVM coverage build and check function entries against
+explicit counters. Record cold branch hits separately from entries to
+the enclosing function.
+
+When representative workloads are available, collect call counts by
+operation, dimension, input family and path (including fallbacks) in a
+separate profiling pass. Record the revision, workload size and input mix
+alongside the counts. Keep instrumentation out of timed builds. Refresh
+the profile when that mix or the algorithm changes.
+
+Use baseline time shares to weight relative speedups when optimizing for
+time spent. Estimate each share from call count times baseline time per
+call, or measure exclusive time directly. Avoid double-counting a caller
+and its callees. Freeze the same weights for every candidate.
+
+The score summarizes relative performance. To estimate absolute time saved
+when call counts stay fixed, also sum `calls_i × median(before_i − after_i)`
+using paired times per call. Account for batch sizes and report any
+unmapped work. If counts change, compare total time for the same workload.
+Confirm the estimate with an end-to-end benchmark.
+
+The [Rust 1.101.0 study](../archive/performance/rust_1_101_hints/README.md#isolated-trials-and-call-frequencies)
+shows why weighting by observed calls changed the decision on forcing
+`simplex_volume` inline. The [decision table](../archive/performance/rust_1_101_hints/profile_decisions.csv)
+lists the original and weighted scores where available.
 
 ## Validation
 
@@ -187,5 +260,7 @@ Performance-change summaries should include:
 - invariant-preserving mechanism
 - benchmark command
 - before/after results for representative 2D-5D cases when applicable
+- score, weights, worst case and rationale for any accepted regressions
+  when comparing tradeoffs
 - invariant validation command and result
 - any benchmark gaps or dimensions intentionally not covered

@@ -4,6 +4,8 @@
 //! the generic triangulation layer. Mutation APIs stay with the construction and
 //! editing modules; validation orchestration stays in [`crate::prelude::validation`].
 
+#![forbid(unsafe_code)]
+
 use crate::core::adjacency::{
     EdgeIndex, IncidenceView, SimplexNeighborIndex, TopologyIndexBuildError, TriangulationAdjacency,
 };

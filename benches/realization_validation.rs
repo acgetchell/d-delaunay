@@ -1,4 +1,4 @@
-//! Criterion benchmarks for Level 4 realization and periodic Level 5 validation.
+//! Criterion benchmarks for exact geometry, Level 4 realization and periodic Level 5 validation.
 //!
 //! The narrow-phase cases isolate exact shared-face intersection decisions,
 //! while the whole-triangulation cases measure the public Level 4 validator on
@@ -11,12 +11,15 @@ use criterion::measurement::WallTime;
 use criterion::{
     BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
-use delaunay::prelude::construction::{DelaunayTriangulation, DelaunayTriangulationBuilder};
+use delaunay::prelude::construction::{
+    DelaunayIncrementalBuilder, DelaunayTriangulation, DelaunayTriangulationBuilder, Vertex,
+};
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{
-    AdaptiveKernel, CoordinateRange, ExactPredicates, LabeledSimplexRealization,
-    SimplexIntersectionFailure, validate_simplex_intersection,
+    AdaptiveKernel, CoordinateRange, ExactPredicates, InSphere, LabeledSimplexRealization, Point,
+    SimplexIntersectionFailure, circumcenter, validate_simplex_intersection,
 };
+use delaunay::prelude::query::insphere;
 use delaunay::{vertex, vertices_from_points};
 
 /// Shared benchmark setup error helpers.
@@ -36,6 +39,113 @@ fn standard_simplex_coordinates<const D: usize>() -> Vec<[f64; D]> {
         coordinates.push(vertex);
     }
     coordinates
+}
+
+/// Measures insertion through vertex D, before publishing the first simplex.
+/// Rank checks run from vertex three through D, so 2D provides a control.
+fn register_bootstrap_prefixes<const D: usize>(c: &mut Criterion)
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let build = |vertices: &[Vertex<(), D>]| {
+        let mut builder: DelaunayIncrementalBuilder<_, (), (), D> =
+            DelaunayIncrementalBuilder::new();
+        for vertex in vertices.iter().copied() {
+            builder.insert_vertex(vertex).or_abort();
+        }
+        builder
+    };
+    for (kind, shift) in [("axis", 0.0), ("dense", 0.1)] {
+        let mut vertices = vec![vertex!([0.0; D]).or_abort()];
+        for axis in 0..D - 1 {
+            let mut coords = [shift; D];
+            coords[axis] += 1.0;
+            vertices.push(vertex!(coords).or_abort());
+        }
+        let builder = build(&vertices);
+        assert_eq!(builder.number_of_vertices(), D);
+        assert_eq!(builder.number_of_simplices(), 0);
+        c.bench_function(&format!("exact727/prefix_{kind}/{D}d"), |b| {
+            b.iter(|| black_box(build(black_box(&vertices))));
+        });
+    }
+}
+
+/// Collapsing the second simplex to an interior point forces active-set
+/// enumeration. Its first-simplex weights are 1 − D/8 at the origin and 1/8
+/// at each unit vertex, so every first-simplex label must be in the witness.
+#[expect(
+    clippy::result_large_err,
+    reason = "Criterion consumes the full intersection witness, as in the original comparison"
+)]
+fn register_active_set<const D: usize>(c: &mut Criterion, coords: &[[f64; D]]) {
+    let first = LabeledSimplexRealization::try_new(0..=D, coords.iter().copied()).or_abort();
+    let second =
+        LabeledSimplexRealization::try_new(D + 1..2 * D + 2, vec![[0.125; D]; D + 1]).or_abort();
+    let Err(SimplexIntersectionFailure::IntersectionOutsideSharedFace { witness, .. }) =
+        validate_simplex_intersection(&first, &second)
+    else {
+        abort_benchmark(format_args!(
+            "{D}D collapsed simplex must yield an overlap witness"
+        ));
+    };
+    assert!(witness.shared.is_empty());
+    assert!(witness.first_only_witness.iter().copied().eq(0..=D));
+    assert!(!witness.second_only_witness.is_empty());
+    c.bench_function(&format!("exact727/active_set/{D}d"), |b| {
+        b.iter(|| {
+            black_box(validate_simplex_intersection(
+                black_box(&first),
+                black_box(&second),
+            ))
+        });
+    });
+}
+
+/// Keep the original Criterion IDs from #727 so saved baselines remain usable.
+fn register_exact_geometry<const D: usize>(c: &mut Criterion)
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    register_bootstrap_prefixes::<D>(c);
+    let coords = standard_simplex_coordinates::<D>();
+    register_active_set(c, &coords);
+
+    // The opposite cube corner is cospherical and distinct from every vertex.
+    let mut simplex: Vec<_> = coords
+        .into_iter()
+        .map(|p| Point::try_new(p).or_abort())
+        .collect();
+    let query = Point::try_new([1.0; D]).or_abort();
+    assert_eq!(insphere(&simplex, query).or_abort(), InSphere::BOUNDARY);
+    c.bench_function(&format!("exact727/insphere/{D}d"), |b| {
+        b.iter(|| black_box(insphere(black_box(&simplex), black_box(query)).or_abort()));
+    });
+
+    // The last edge has squared length 1+h², which rounds to 1 in binary64.
+    // The exact fallback must recover the missing height from the input points.
+    let h = 2.0_f64.powi(-28);
+    let mut last = [0.0; D];
+    last[0] = 1.0;
+    last[D - 1] = h;
+    simplex[D] = Point::try_new(last).or_abort();
+    let mut expected = [0.5_f64; D];
+    expected[D - 1] = h / 2.0;
+    assert_eq!(
+        circumcenter(&simplex).or_abort().coords().map(f64::to_bits),
+        expected.map(f64::to_bits)
+    );
+    c.bench_function(&format!("exact727/center/{D}d"), |b| {
+        b.iter(|| black_box(circumcenter(black_box(&simplex)).or_abort()));
+    });
+}
+
+/// Tracks public callers of la-stack's exact rational operations in 2D–5D.
+fn bench_exact_geometry(c: &mut Criterion) {
+    register_exact_geometry::<2>(c);
+    register_exact_geometry::<3>(c);
+    register_exact_geometry::<4>(c);
+    register_exact_geometry::<5>(c);
 }
 
 /// Builds simplices whose exact intersection is a non-facet shared face.
@@ -271,6 +381,7 @@ fn bench_periodic_realization_validation(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    bench_exact_geometry,
     bench_realization_narrow_phase,
     bench_realization_lp,
     bench_realization_high_dimension,

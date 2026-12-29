@@ -286,7 +286,7 @@ pub struct VertexRemovalOutcome {
 }
 
 impl VertexRemovalOutcome {
-    fn without_repair_seeds(simplices_removed: usize) -> Self {
+    const fn without_repair_seeds(simplices_removed: usize) -> Self {
         Self {
             simplices_removed,
             repair_seed_simplices: SimplexKeyBuffer::new(),

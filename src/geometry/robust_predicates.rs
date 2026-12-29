@@ -149,7 +149,7 @@ pub enum InsphereConsistencyError {
 ///
 /// The relative determinant's interval filter uses O((D+1) × 2^D) interval
 /// operations through D=6. Its orientation sub-predicate already requires exact
-/// arithmetic in D=4–6. Bareiss elimination takes O(D³) arithmetic operations,
+/// arithmetic in D=5–6. Bareiss elimination takes O(D³) arithmetic operations,
 /// whose arbitrary-precision cost depends on the input values.
 ///
 /// For the filtered-exact strategy, see [Shewchuk, 1 in REFERENCES.md](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#robust-geometric-predicates).
@@ -351,8 +351,8 @@ fn relative_exact_insphere<const D: usize>(
 /// Compute the exact orientation with the same contract as [`simplex_orientation`].
 ///
 /// [`la_stack::Matrix::det_sign_exact`] filters homogeneous matrices of order
-/// at most four, then uses exact integers for inconclusive signs. Dimensions
-/// 4–6 always use exact integers. Larger dimensions return an error.
+/// at most five, then uses exact integers for inconclusive signs. Dimensions
+/// 5–6 always use exact integers. Larger dimensions return an error.
 ///
 /// # Errors
 ///

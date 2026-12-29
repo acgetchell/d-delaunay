@@ -3,6 +3,8 @@
 //! This module contains trait definitions for data types that can be
 //! stored in vertices and simplices of the triangulation data structure.
 
+#![forbid(unsafe_code)]
+
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt::Debug, hash::Hash};
 

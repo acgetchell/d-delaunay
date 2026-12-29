@@ -3,6 +3,8 @@
 //! These helpers keep allocation and hasher choices explicit at call sites without
 //! repeating the concrete collection aliases throughout the codebase.
 
+#![forbid(unsafe_code)]
+
 use super::{FastBuildHasher, FastHashMap, FastHashSet};
 
 // =============================================================================
@@ -14,10 +16,7 @@ use super::{FastBuildHasher, FastHashMap, FastHashSet};
 pub(crate) fn collect_bounded<T, const N: usize>(
     items: impl IntoIterator<Item = T>,
     expected: usize,
-) -> (super::SmallBuffer<T, N>, usize)
-where
-    [T; N]: smallvec::Array<Item = T>,
-{
+) -> (super::SmallBuffer<T, N>, usize) {
     let mut iter = items.into_iter();
     let mut values = super::SmallBuffer::new();
     for item in iter.by_ref().take(expected) {

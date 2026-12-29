@@ -23,6 +23,8 @@
 //!   (opposite or query) always last.
 //! - **Orientation for degeneracy check**: sort all D+1 vertices by key.
 
+#![forbid(unsafe_code)]
+
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
 use crate::core::simplex::Simplex;
 use crate::core::tds::{Tds, VertexKey};

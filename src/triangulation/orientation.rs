@@ -5,6 +5,8 @@
 //! slot order, and normalizing coherent orientation after construction or edits.
 //! Predicate implementations remain in the geometry layer.
 
+#![forbid(unsafe_code)]
+
 use crate::core::algorithms::insertion::{InsertionError, InsertionTopologyValidationContext};
 use crate::core::collections::{
     MAX_PRACTICAL_DIMENSION_SIZE, SimplexKeyBuffer, SimplexKeySet, SmallBuffer,

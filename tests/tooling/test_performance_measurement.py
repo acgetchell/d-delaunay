@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from itertools import product
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -13,8 +14,12 @@ from research_repo_tools import criterion_inventory, measurement
 from research_repo_tools.complete_runs import PerCaseCounts, collect_complete_sample, parse_policy
 from research_repo_tools.evidence import load_evidence
 from research_repo_tools.host_metadata import HostMetadata
+from research_repo_tools.process import run_command
 
 import benchmark_utils
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 CASES = {
     "validation/validate_3d/750": 15,
@@ -52,8 +57,14 @@ def native_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.0"\n', encoding="utf-8")
     events: list[str] = []
     monkeypatch.setattr(measurement, "resolve_revision", lambda *_args: "a" * 40)
-    host = HostMetadata("Test OS", "test", "Test CPU", 4, 8, 4096, (("rustc", "rustc 1.99.0"),))
-    monkeypatch.setattr(measurement, "capture_host", lambda *_args, **_kwargs: host)
+
+    def test_host(root: Path, *, probes: tuple[tuple[str, tuple[str, ...]], ...], env: Mapping[str, str] | None) -> HostMetadata:
+        """Keep the installed Cargo fingerprint probe live while modeling the native compiler."""
+        command = dict(probes)["build-policy"]
+        fingerprint = run_command(command[0], command[1:], cwd=root, env=env).stdout.strip()
+        return HostMetadata("Test OS", "test", "Test CPU", 4, 8, 4096, (("rustc", "rustc 1.99.0"), ("build-policy", fingerprint)))
+
+    monkeypatch.setattr(measurement, "capture_host", test_host)
 
     def discover(_command: str, args: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
         target = args[args.index("--bench") + 1]
@@ -88,6 +99,20 @@ def native_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str
     monkeypatch.setattr(benchmark_utils, "run_cargo_live", preflight)
     monkeypatch.setattr(measurement, "run_command_live", sample)
     return events
+
+
+def test_build_policy_probe_uses_measurement_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A compiler override in the measured process must change the captured fingerprint."""
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "fixture"\n', encoding="utf-8")
+    monkeypatch.delenv("RUSTFLAGS", raising=False)
+    probes = (("build-policy", ("research-repo-tools", "performance", "cargo-fingerprint")),)
+    parent = measurement.capture_host(tmp_path, probes=probes, env=dict(os.environ))
+    child = measurement.capture_host(tmp_path, probes=probes, env={**os.environ, "RUSTFLAGS": "-Copt-level=1"})
+    baseline = dict(parent.tools)["build-policy"]
+    overridden = dict(child.tools)["build-policy"]
+    assert baseline is not None
+    assert overridden is not None
+    assert baseline != overridden
 
 
 def test_mixed_sampling_retains_canonical_ids_policy_and_provenance(tmp_path: Path, native_boundary: list[str]) -> None:
@@ -479,7 +504,19 @@ def test_controller_changes_reject_measurement(tmp_path: Path, native_boundary: 
 
 
 @pytest.mark.parametrize("stage", ["discovery", "preflight", "sampling"])
-@pytest.mark.parametrize("mutation", ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_PROFILE_PERF_OPT_LEVEL", ".cargo/config.toml"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_PROFILE_PERF_OPT_LEVEL",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTDOCFLAGS",
+        "DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT",
+        ".cargo/config.toml",
+        "justfile",
+    ],
+)
 def test_configuration_changes_reject_measurement(
     tmp_path: Path,
     native_boundary: list[str],
@@ -488,7 +525,7 @@ def test_configuration_changes_reject_measurement(
     mutation: str,
 ) -> None:
     """All acquisition phases must use the same effective benchmark configuration."""
-    if mutation != ".cargo/config.toml":
+    if mutation not in {".cargo/config.toml", "justfile"}:
         monkeypatch.delenv(mutation, raising=False)
     owner, name = {
         "discovery": (criterion_inventory, "run_command"),
@@ -503,8 +540,10 @@ def test_configuration_changes_reject_measurement(
             config = tmp_path / mutation
             config.parent.mkdir(exist_ok=True)
             config.write_text('[build]\nrustflags = ["-C", "opt-level=1"]\n', encoding="utf-8")
+        elif mutation == "justfile":
+            (tmp_path / mutation).write_bytes(b"bench:\n    echo changed\n")
         else:
-            monkeypatch.setenv(mutation, "1" if mutation == "CARGO_PROFILE_PERF_OPT_LEVEL" else "-Copt-level=1")
+            monkeypatch.setenv(mutation, "1" if mutation in {"CARGO_PROFILE_PERF_OPT_LEVEL", "DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT"} else "-Copt-level=1")
         return result
 
     monkeypatch.setattr(owner, name, change_configuration)
@@ -512,7 +551,14 @@ def test_configuration_changes_reject_measurement(
     prior.parent.mkdir(parents=True)
     prior.write_bytes(b"previous successful generation\r\n")
 
-    with pytest.raises(ValueError, match="changed during"):
+    # RRT detects Cargo drift within measure_checkout, before the local controls are rechecked.
+    if stage != "sampling":
+        diagnostic = "measurement inputs or host/tool identity changed during discovery or scientific preflight"
+    elif mutation in {"DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT", "justfile"}:
+        diagnostic = "measurement inputs, controller or host/tool identity changed during measurement"
+    else:
+        diagnostic = "measurement inputs or host/tool identity changed while the benchmark ran"
+    with pytest.raises(ValueError, match=diagnostic):
         benchmark_utils._measure_suite(tmp_path, TARGETS)
 
     assert prior.read_bytes() == b"previous successful generation\r\n"

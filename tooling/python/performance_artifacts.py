@@ -21,6 +21,7 @@ from research_repo_tools.criterion import (
 from research_repo_tools.criterion_inventory import parse_inventory
 from research_repo_tools.evidence import Evidence, Provenance, parse_evidence, publish_evidence, serialize_evidence, sha256
 from research_repo_tools.host_metadata import parse_host
+from research_repo_tools.release_tags import validate_semver
 from research_repo_tools.release_validation import parse_release_json
 
 if TYPE_CHECKING:
@@ -94,17 +95,9 @@ type CoverageState = Literal["comparable", "not-comparable", "current-only", "ba
 type MeasurementMode = Literal["local-worktrees", "github-assets"]
 type HostStatus = Literal["recorded", "unavailable"]
 
-_SEMVER_PRERELEASE_IDENTIFIER_RE = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-_SEMVER_PATTERN = (
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    rf"(?:-{_SEMVER_PRERELEASE_IDENTIFIER_RE}(?:\.{_SEMVER_PRERELEASE_IDENTIFIER_RE})*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-)
-_SEMVER_TAG_RE = re.compile(rf"v{_SEMVER_PATTERN}")
 _GIT_OBJECT_ID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _GIT_REF_RE = re.compile(r"^(?:HEAD|[A-Za-z0-9][A-Za-z0-9._/+-]*)$")
 _RUSTC_RE = re.compile(r"^rustc\s+[0-9]+\.[0-9]+\.[0-9]+(?:[-+][^\s]+)?(?:\s+.*)?$")
-_VERSION_RE = re.compile(_SEMVER_PATTERN)
 
 
 def _require_non_empty(field: str, value: str) -> None:
@@ -124,9 +117,11 @@ def _require_markdown_text(field: str, value: str) -> None:
 
 def require_release_tag(field: str, value: str) -> None:
     """Require one normalized semver release tag."""
-    if _SEMVER_TAG_RE.fullmatch(value) is None:
+    try:
+        validate_semver(value)
+    except ValueError as error:
         msg = f"{field} must be a normalized semver tag beginning with 'v': {value!r}"
-        raise ValueError(msg)
+        raise ValueError(msg) from error
 
 
 def _require_timestamp(field: str, value: str) -> None:
@@ -330,9 +325,11 @@ class ToolchainState:
             msg = f"toolchain rustc is not a supported rustc version string: {self.rustc!r}"
             raise ValueError(msg)
         _require_markdown_text("toolchain rustc", self.rustc)
-        if self.criterion_version is None or _VERSION_RE.fullmatch(self.criterion_version) is None:
+        try:
+            validate_semver(f"v{self.criterion_version}")
+        except ValueError as error:
             msg = f"toolchain criterion_version is not a semantic version: {self.criterion_version!r}"
-            raise ValueError(msg)
+            raise ValueError(msg) from error
         for field, value in (
             ("cargo_lock_sha256", self.cargo_lock_sha256),
             ("harness_sha256", self.harness_sha256),

@@ -12,18 +12,23 @@
 
 use std::array::from_fn;
 
+use la_stack::{BigInt, Ldlt, UnrepresentableReason, rational_dot};
 use num_traits::{Float, Signed, Zero};
 
 use super::circumsphere::{
     CircumcenterError, CircumcenterFailureReason, DegenerateGeometry, DegenerateMeasure,
+    round_subnormal_sqrt,
 };
 use super::conversions::{ValueConversionError, safe_usize_to_scalar};
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::facet::FacetView;
 use crate::geometry::matrix::{
-    BigRational, ExactF64Conversion, LaError, LaVector, Matrix, Tolerance, gram_matrix,
+    BigRational, ExactF64Conversion, LaError, LaVector, Matrix, RationalMatrix, RationalVector,
+    Tolerance, gram_matrix,
 };
 use crate::geometry::point::Point;
-use crate::geometry::traits::coordinate::CoordinateConversionValue;
+use crate::geometry::traits::coordinate::{CoordinateConversionValue, InvalidCoordinateValue};
 use crate::tds::FacetError;
 
 /// Error type for surface measure computation operations.
@@ -76,11 +81,6 @@ fn degeneracy_tolerance(scale: f64) -> f64 {
 
     // Fold the exact power-of-two factor first, avoiding overflow of scale * 64.
     scale * (DEGENERACY_EPSILON_FACTOR * f64::EPSILON)
-}
-
-fn is_zero_or_roundoff(value: f64, scale: f64) -> bool {
-    let magnitude = Float::abs(value);
-    magnitude == 0.0 || magnitude <= degeneracy_tolerance(scale)
 }
 
 /// Preserves the finite-measure contract before callers consume derived values.
@@ -139,13 +139,141 @@ fn ensure_finite_measure_values<const N: usize>(
     Ok(())
 }
 
-/// The homogeneous determinant is six times the signed volume (up to row
-/// order). Using the original coordinates avoids rounding translated edges
-/// before either the error bound or the exact determinant is evaluated.
-fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
-    let matrix = Matrix::<4>::try_from_rows(from_fn(|i| {
-        let p = points[i].coords();
-        [1.0, p[0], p[1], p[2]]
+/// The planar determinant and the three projected determinants of a spatial
+/// triangle give twice its area after taking the Euclidean norm.
+#[expect(
+    clippy::inline_always,
+    reason = "keep the measured facet kernel specialized to its three fixed projection planes"
+)]
+#[inline(always)]
+fn triangle_area<const D: usize, const N: usize>(
+    points: &[Point<D>],
+    planes: [[usize; 2]; N],
+) -> Result<f64, CircumcenterError> {
+    let edge =
+        |i: usize| -> [f64; D] { from_fn(|j| points[i].coords()[j] - points[0].coords()[j]) };
+    let a = edge(1);
+    let b = edge(2);
+    ensure_finite_measure_values(&a, DegenerateMeasure::Area)?;
+    ensure_finite_measure_values(&b, DegenerateMeasure::Area)?;
+
+    let mut projections = [0.0; N];
+    let mut scale = 0.0;
+    for (component, [i, j]) in projections.iter_mut().zip(planes) {
+        let minor = Matrix::try_from_rows([[a[i], a[j]], [b[i], b[j]]])?;
+        *component = match minor.det() {
+            Ok(value) => value,
+            Err(LaError::NonFinite { .. }) => return recover_triangle_area(points, planes),
+            Err(source) => return Err(source.into()),
+        };
+        scale += (a[i] * b[j]).abs() + (a[j] * b[i]).abs();
+    }
+    let magnitude = if let [det] = projections.as_slice() {
+        Ok(det.abs())
+    } else {
+        LaVector::try_new(projections)?.norm()
+    };
+    match magnitude {
+        Ok(magnitude)
+            if magnitude >= 2.0 * f64::MIN_POSITIVE && magnitude > degeneracy_tolerance(scale) =>
+        {
+            Ok(magnitude / 2.0)
+        }
+        Ok(_) | Err(LaError::NonFinite { .. }) => recover_triangle_area(points, planes),
+        Err(source) => Err(source.into()),
+    }
+}
+
+/// Reconstruct the projected areas from the original coordinates before
+/// rounding. Compare squared magnitudes so the relative collinearity test
+/// survives even when the expansion scale exceeds binary64 range.
+#[cold]
+fn recover_triangle_area<const D: usize, const N: usize>(
+    points: &[Point<D>],
+    planes: [[usize; 2]; N],
+) -> Result<f64, CircumcenterError> {
+    let exact = |value| BigRational::from_float(value).expect("finite triangle input");
+    let mut scale = BigRational::ZERO;
+    let mut projections = [const { BigRational::ZERO }; N];
+    for (component, [i, j]) in projections.iter_mut().zip(planes) {
+        let edge = |k: usize| {
+            [i, j].map(|axis| exact(points[k].coords()[axis]) - exact(points[0].coords()[axis]))
+        };
+        let minor = RationalMatrix::try_from_rows([edge(1), edge(2)])?;
+        let [a, b] = minor.as_rows();
+        scale += (&a[0] * &b[1]).abs() + (&a[1] * &b[0]).abs();
+        *component = minor.det();
+    }
+    let tolerance = scale * exact(degeneracy_tolerance(1.0));
+    let squared = rational_dot(&projections, &projections)?;
+    if squared <= &tolerance * &tolerance {
+        let degeneracy = DegenerateGeometry::CollinearPoints;
+        let reason = if D == 2 {
+            CircumcenterFailureReason::DegenerateSimplex {
+                measure: DegenerateMeasure::Volume,
+                degeneracy,
+            }
+        } else {
+            CircumcenterFailureReason::DegenerateFacet {
+                measure: DegenerateMeasure::Area,
+                degeneracy,
+            }
+        };
+        return Err(CircumcenterError::InvalidMeasure { reason });
+    }
+
+    // A rounded norm can land on the wrong side of a subnormal midpoint.
+    // A single projection already rounds just once through la-stack.
+    if projections.iter().filter(|x| !x.is_zero()).count() > 1
+        && squared < exact(2.0 * f64::MIN_POSITIVE).pow(2)
+    {
+        let area = round_subnormal_sqrt(&(squared / exact(4.0)));
+        ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
+        return Ok(area);
+    }
+    let divisor = exact(2.0);
+    let areas = projections.map(|det| det / &divisor);
+    let area = match areas.to_rounded_f64() {
+        Ok(vector) => vector.norm()?,
+        // Preserve the public diagnostics for an unrepresentable area.
+        Err(LaError::Unrepresentable {
+            index: Some(index),
+            reason: UnrepresentableReason::NotFinite,
+            ..
+        }) => {
+            if D == 2 {
+                return Err(CircumcenterError::InvalidMeasure {
+                    reason: CircumcenterFailureReason::NonFiniteMeasure {
+                        measure: DegenerateMeasure::Area,
+                        value: CoordinateConversionValue::NonFinite(
+                            InvalidCoordinateValue::PositiveInfinity,
+                        ),
+                    },
+                });
+            }
+            return Err(LaError::non_finite_input_vector(index).into());
+        }
+        Err(source) => return Err(source.into()),
+    };
+    ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
+    Ok(area)
+}
+
+/// Compute `|det([1, p])| / D!` from original points. Both the error bound and
+/// exact fallback must precede rounding any coordinate differences.
+fn homogeneous_volume<const N: usize, const D: usize>(
+    points: &[Point<D>],
+    factorial: u32,
+    degeneracy: DegenerateGeometry,
+) -> Result<f64, CircumcenterError> {
+    let matrix = Matrix::<N>::try_from_rows(from_fn(|i| {
+        from_fn(|j| {
+            if j == 0 {
+                1.0
+            } else {
+                points[i].coords()[j - 1]
+            }
+        })
     }))?;
 
     // A certified sign alone is insufficient for a useful magnitude. Require
@@ -156,7 +284,7 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
                 && estimate.absolute_error_bound()
                     <= degeneracy_tolerance(estimate.determinant().abs()) =>
         {
-            let volume = estimate.determinant().abs() / 6.0;
+            let volume = estimate.determinant().abs() / f64::from(factorial);
             if volume.is_normal() {
                 return Ok(volume);
             }
@@ -172,11 +300,11 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
         return Err(CircumcenterError::InvalidMeasure {
             reason: CircumcenterFailureReason::DegenerateSimplex {
                 measure: DegenerateMeasure::Volume,
-                degeneracy: DegenerateGeometry::CoplanarPoints,
+                degeneracy,
             },
         });
     }
-    let volume = (det.abs() / BigRational::from_integer(6.into())).to_rounded_f64()?;
+    let volume = (det.abs() / BigRational::from_integer(factorial.into())).to_rounded_f64()?;
     ensure_positive_measure_value(volume, DegenerateMeasure::Volume)?;
     Ok(volume)
 }
@@ -184,15 +312,17 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 /// Calculate the volume of a D-dimensional simplex.
 ///
 /// This function computes the D-dimensional volume of a simplex formed by D+1 points.
-/// Dimensions 1–2 use direct formulas. Dimension 3 uses the homogeneous determinant
-/// with an exact fallback. Higher dimensions use a rounded Gram matrix
-/// and LDLT determinant. Forming a Gram matrix squares the edge matrix's spectral
+/// Dimension 1 uses length. Dimension 2 uses a planar determinant and dimension
+/// 3 uses a homogeneous determinant, both with exact fallback. Higher dimensions
+/// use a rounded Gram matrix and LDLT. Forming a Gram matrix squares the edge matrix's spectral
 /// condition number, so nearly dependent edges can lose numerical rank.
 /// For `D >= 4`, LDLT rejects pivots at or below `1e-12` times the largest Gram
 /// diagonal entry (the largest squared edge length from the chosen origin).
 /// This relative cutoff scales with coordinate units; it is a conservative
-/// numerical policy, not a certified rank test. Extreme scales can still fail
-/// because Gram entries, the determinant, or the final measure are unrepresentable.
+/// numerical policy, not a certified rank test. After that test succeeds in
+/// 4D, a zero, subnormal or overflowing pivot product triggers a homogeneous
+/// 5×5 determinant. Gram entries and the final measure must still fit, as
+/// must the Gram determinant above dimension four.
 ///
 /// # Mathematical Background
 ///
@@ -217,10 +347,14 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 /// - [`CircumcenterError::InvalidSimplex`] if `points.len() != D + 1`.
 /// - [`CircumcenterError::InvalidMeasure`] for degeneracy detected by a
 ///   direct formula, non-finite edge differences or measure intermediates, a
-///   non-positive/non-finite Gram determinant, or normalization underflow to zero.
+///   non-positive Gram determinant after any recovery, or normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] identifies the geometric failure.
-/// - [`CircumcenterError::LinearAlgebraFailure`] if the exact 3D volume cannot be
-///   rounded to a finite value or if checked Gram construction or LDLT fails. The preserved [`LaError`] distinguishes rejected pivots
+/// - [`CircumcenterError::LinearAlgebraFailure`] if the exact 3D or 4D volume
+///   cannot be rounded to a finite value or if checked Gram construction or
+///   LDLT fails. After successful factorization, 4D recovers an overflowing,
+///   zero or subnormal determinant with the homogeneous formula. In higher
+///   dimensions determinant overflow propagates as a backend failure.
+///   The preserved [`LaError`] distinguishes rejected pivots
 ///   ([`LaError::Singular`]), a rounded Gram matrix that is not positive
 ///   semidefinite ([`LaError::NotPositiveSemidefinite`]), and non-finite arithmetic
 ///   ([`LaError::NonFinite`]). Dot-product overflow retains the backend operation
@@ -229,9 +363,9 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 ///   factorial normalization cannot be represented as `f64`.
 ///
 /// Stored [`Point`] coordinates are already finite. Failures can still arise
-/// when subtracting coordinates or computing dot products. In 3D, cancellation,
-/// range loss, or a subnormal result triggers exact evaluation of the original
-/// coordinates. Division by six precedes rounding to the nearest `f64` on that path.
+/// when subtracting coordinates or computing dot products. Exact determinant
+/// fallbacks start from the original coordinates and divide by the dimension
+/// factorial before rounding to the nearest `f64`.
 ///
 /// # Examples
 ///
@@ -291,6 +425,8 @@ fn tetrahedron_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 /// # }
 /// ```
 pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
+    #[cfg(feature = "count-calls")]
+    Operation::SimplexVolume.record(Some(D));
     #[cfg(debug_assertions)]
     if std::env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
         tracing::debug!(
@@ -330,40 +466,17 @@ pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
 
             Ok(length)
         }
-        2 => {
-            // 2D: Triangle area using cross product magnitude / 2
-            let p0 = points[0].coords();
-            let p1 = points[1].coords();
-            let p2 = points[2].coords();
-
-            // Vectors from p0 to p1 and p0 to p2
-            let v1 = [p1[0] - p0[0], p1[1] - p0[1]];
-            let v2 = [p2[0] - p0[0], p2[1] - p0[1]];
-            ensure_finite_measure_values(&v1, DegenerateMeasure::Area)?;
-            ensure_finite_measure_values(&v2, DegenerateMeasure::Area)?;
-
-            // 2D cross product magnitude: |v1.x * v2.y - v1.y * v2.x|
-            let cross_z = v1[1].mul_add(-v2[0], v1[0] * v2[1]);
-            ensure_finite_measure_value(cross_z, DegenerateMeasure::Area)?;
-            let area = Float::abs(cross_z) / 2.0;
-
-            // Check for degeneracy (collinear points) using a scale-aware
-            // determinant threshold instead of an absolute area cutoff.
-            let cross_scale = Float::abs(v1[0] * v2[1]) + Float::abs(v1[1] * v2[0]);
-            ensure_finite_measure_value(cross_scale, DegenerateMeasure::Area)?;
-            if is_zero_or_roundoff(cross_z, cross_scale) {
-                return Err(CircumcenterError::InvalidMeasure {
-                    reason: CircumcenterFailureReason::DegenerateSimplex {
-                        measure: DegenerateMeasure::Volume,
-                        degeneracy: DegenerateGeometry::CollinearPoints,
-                    },
-                });
+        2 => triangle_area(points, [[0, 1]]),
+        3 => homogeneous_volume::<4, D>(points, 6, DegenerateGeometry::CoplanarPoints),
+        4 => {
+            // The rank test must succeed before the range fallback is eligible.
+            let factors = factor_gram(simplex_gram_matrix::<4, D>(points)?)?;
+            match factors.det() {
+                Ok(det) if det >= f64::MIN_POSITIVE => Ok(det.sqrt() / 24.0),
+                Ok(_) | Err(LaError::NonFinite { .. }) => recover_four_volume(points),
+                Err(source) => Err(source.into()),
             }
-
-            ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
-            Ok(area)
         }
-        3 => tetrahedron_volume(points),
         _ => {
             // Higher dimensions: Use Gram matrix method
             simplex_volume_gram_matrix::<D>(points)
@@ -427,6 +540,13 @@ fn factorial_f64(n: usize) -> Result<f64, CircumcenterError> {
 /// by [`validate_gram_determinant`].
 #[inline]
 fn gram_determinant_ldlt<const D: usize>(gram_matrix: Matrix<D>) -> Result<f64, CircumcenterError> {
+    Ok(factor_gram(gram_matrix)?.det()?)
+}
+
+/// Keep rank failures distinct from range loss in the product of accepted pivots.
+fn factor_gram<const D: usize>(gram_matrix: Matrix<D>) -> Result<Ldlt<D>, LaError> {
+    #[cfg(feature = "count-calls")]
+    Operation::FactorGram.record(Some(D));
     // Gram diagonals are finite squared edge lengths. Uniform coordinate scaling
     // multiplies both the pivots and this scale by the same squared factor.
     let scale = gram_matrix
@@ -435,8 +555,7 @@ fn gram_determinant_ldlt<const D: usize>(gram_matrix: Matrix<D>) -> Result<f64, 
         .enumerate()
         .fold(0.0_f64, |scale, (index, row)| scale.max(row[index]));
     let tolerance = Tolerance::try_new(RELATIVE_GRAM_PIVOT_TOLERANCE * scale)?;
-    let ldlt = gram_matrix.ldlt(tolerance)?;
-    ldlt.det().map_err(CircumcenterError::from)
+    gram_matrix.ldlt(tolerance)
 }
 
 /// Reconstructs a rejected edge only on failure, keeping diagnostic storage off
@@ -525,6 +644,13 @@ fn simplex_volume_gram_matrix<const D: usize>(
     Ok(volume_f64)
 }
 
+/// Keep the 5×5 determinant and exact replay off the ordinary 4D stack frame.
+#[cold]
+#[inline(never)]
+fn recover_four_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
+    homogeneous_volume::<5, D>(points, 24, DegenerateGeometry::CollinearOrCoplanarPoints)
+}
+
 /// Calculate the inradius of a D-dimensional simplex.
 ///
 /// The inradius is the radius of the largest sphere that can be inscribed
@@ -533,6 +659,8 @@ fn simplex_volume_gram_matrix<const D: usize>(
 /// **inradius = D × volume / `surface_area`**
 ///
 /// where `surface_area` is the sum of all (D-1)-dimensional facet volumes.
+/// For a subnormal volume or a radius near underflow, bound the reciprocal
+/// sum of inverse heights using exact edges before rounding the radius.
 /// The ambient dimension `D` must be at least `1`.
 ///
 /// # Arguments
@@ -549,7 +677,9 @@ fn simplex_volume_gram_matrix<const D: usize>(
 /// then [`CircumcenterError::DimensionTooSmall`] if `D == 0`.
 ///
 /// Propagates errors from [`simplex_volume`] and [`facet_measure`], including
-/// their typed geometric and linear-algebra failures. Additionally returns
+/// their typed geometric and linear-algebra failures. An exact solve during
+/// underflow recovery can also return [`CircumcenterError::LinearAlgebraFailure`].
+/// Additionally returns
 /// [`CircumcenterError::InvalidMeasure`] if the sum of facet measures or
 /// the resulting radius is non-finite or non-positive, including radius underflow
 /// to zero, and [`CircumcenterError::ValueConversion`]
@@ -575,6 +705,8 @@ fn simplex_volume_gram_matrix<const D: usize>(
 /// # }
 /// ```
 pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
+    #[cfg(feature = "count-calls")]
+    Operation::Inradius.record(Some(D));
     if points.len() != D + 1 {
         return Err(CircumcenterError::InvalidSimplex {
             actual: points.len(),
@@ -601,17 +733,11 @@ pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumcenter
     // simplex_volume establishes a positive finite measure.
     let volume = simplex_volume(points)?;
 
-    // Compute surface area by summing all (D-1)-dimensional facet volumes
+    // Summing finite facets can overflow; establish the divisor's invariant.
     let mut surface_area = 0.0;
     for i in 0..=D {
-        // Keep contiguous numerical workspace on the stack, omitting vertex i.
-        let facet_points: [Point<D>; D] = from_fn(|j| points[j + usize::from(j >= i)]);
-
-        let facet_area = facet_measure(&facet_points)?;
-        surface_area += facet_area;
+        surface_area += facet_measure(&opposite_facet(points, i))?;
     }
-
-    // Summing finite facets can overflow; establish the divisor's invariant.
     ensure_positive_measure_value(surface_area, DegenerateMeasure::SurfaceArea)?;
 
     // inradius = D * volume / surface_area
@@ -624,16 +750,75 @@ pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumcenter
         }),
     })?;
 
-    // Multiply first for subnormal volumes. An overflowing numerator instead
-    // guarantees that dividing the volume first cannot underflow.
+    // An overflowing numerator guarantees that dividing first cannot underflow.
     let numerator = d_scalar * volume;
     let inradius = if numerator.is_finite() {
         numerator / surface_area
     } else {
         (volume / surface_area) * d_scalar
     };
+    if volume < f64::MIN_POSITIVE || inradius <= f64::MIN_POSITIVE {
+        return recover_inradius(points);
+    }
     ensure_positive_measure_value(inradius, DegenerateMeasure::Length)?;
     Ok(inradius)
+}
+
+/// Keep the facet opposite vertex `i` contiguous on the stack.
+fn opposite_facet<const D: usize>(points: &[Point<D>], i: usize) -> [Point<D>; D] {
+    from_fn(|j| points[j + usize::from(j >= i)])
+}
+
+/// The gradient of a barycentric coordinate has length 1 / height above
+/// its opposite facet. Summing the facet pyramids gives 1 / r = Σ 1 / hᵢ.
+/// The edge matrix maps each gradient to the changes of its coordinate
+/// along the edges, i.e. a unit column or (for the origin) all minus ones.
+#[cold]
+fn recover_inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, CircumcenterError> {
+    let exact = |value| BigRational::from_float(value).expect("validated finite measure input");
+    let origin = points[0].coords().map(exact);
+    let edges =
+        RationalMatrix::<D>::try_from_fn(|i, j| exact(points[i + 1].coords()[j]) - &origin[j])?;
+    let mut squared = Vec::with_capacity(D + 1);
+    for vertex in 0..=D {
+        // Negating the first gradient leaves its squared norm unchanged.
+        let rhs = RationalVector::try_from_fn(|i| {
+            BigRational::from_integer(BigInt::from(vertex == 0 || vertex == i + 1))
+        })?;
+        let gradient = edges.solve(&rhs)?;
+        squared.push(gradient.dot(&gradient));
+    }
+    let radius = round_reciprocal_root_sum(&squared)?;
+    ensure_positive_measure_value(radius, DegenerateMeasure::Length)?;
+    Ok(radius)
+}
+
+/// Enclose each sqrt(n/d) as sqrt(n*d)/d. Perfect squares stay exact,
+/// including rational ties. A positive sum containing an irrational square
+/// root of a rational is irrational, so refinement eventually separates it
+/// from every binary64 rounding boundary.
+fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
+    let mut precision = 64_usize;
+    loop {
+        let mut lower = BigRational::ZERO;
+        let mut width = BigRational::ZERO;
+        for term in squared {
+            let radicand = (term.numer() * term.denom()) << (2 * precision);
+            let root = radicand.sqrt();
+            let denominator = term.denom() << precision;
+            if &root * &root != radicand {
+                width += BigRational::new(1.into(), denominator.clone());
+            }
+            lower += BigRational::new(root, denominator);
+        }
+        // Every gradient is nonzero for a nonsingular edge matrix.
+        let high = lower.recip().to_rounded_f64()?;
+        let low = (lower + width).recip().to_rounded_f64()?;
+        if low.to_bits() == high.to_bits() {
+            return Ok(low);
+        }
+        precision *= 2;
+    }
 }
 
 /// Calculate the area/volume of a facet defined by a set of points.
@@ -641,14 +826,14 @@ pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumcenter
 /// This function calculates the (D-1)-dimensional "area" of a facet in D-dimensional space:
 /// - 1D: Point measure (0-dimensional, returns 1)
 /// - 2D: Length of line segment (1-dimensional)
-/// - 3D: Area of triangle using cross product (2-dimensional)
+/// - 3D: Area from three projected determinants with rational fallback (2-dimensional)
 /// - 4D+: Generalized volume using Gram matrix method
 ///
 /// For dimensions 4 and higher, this function uses a rounded Gram matrix and LDLT
 /// determinant. Forming a Gram matrix squares the edge matrix's spectral condition
 /// number, so nearly dependent edges can lose numerical rank.
-/// The relative LDLT pivot cutoff and representability limits are the same as
-/// those described by [`simplex_volume`].
+/// The relative LDLT pivot cutoff matches [`simplex_volume`]. Facets require a
+/// representable Gram determinant because their edge matrices are rectangular.
 ///
 /// # Arguments
 ///
@@ -670,20 +855,21 @@ pub fn inradius<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumcenter
 /// - [`CircumcenterError::UnsupportedMatrixDimension`] if the Gram dimension
 ///   `D - 1` exceeds [`crate::geometry::matrix::MAX_STACK_MATRIX_DIM`].
 /// - [`CircumcenterError::InvalidMeasure`] for geometric degeneracy,
-///   non-finite 3D edge or cross-product expansion-scale intermediates, non-finite
+///   non-finite 3D edge differences, non-finite
 ///   Gram edge differences, a non-positive/non-finite Gram determinant, or
 ///   normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] is preserved.
 /// - [`CircumcenterError::LinearAlgebraFailure`] for checked vector construction
-///   (including a non-finite 3D cross product), norms, Gram construction, or
+///   (including an unrepresentable projected area), norms, Gram construction, or
 ///   LDLT failures, preserving [`LaError::Singular`],
 ///   [`LaError::NotPositiveSemidefinite`], or [`LaError::NonFinite`] as applicable.
 ///   Vector and dot-product failures retain the backend operation and failing
 ///   coordinate index.
 ///
 /// As with [`simplex_volume`], finite [`Point`] coordinates do not guarantee
-/// representable edge differences or dot products. No exact fallback or
-/// certified error bound is provided for the measure.
+/// representable edge differences or dot products. The 3D fallback recovers
+/// the projected determinants exactly. The Gram path for `D >= 4` has no
+/// exact fallback or certified error bound for the measure.
 ///
 /// # Examples
 ///
@@ -774,49 +960,7 @@ pub fn facet_measure<const D: usize>(points: &[Point<D>]) -> Result<f64, Circumc
 
             Ok(length)
         }
-        3 => {
-            // 3D: Area of triangle (2D facet in 3D space) using cross product
-            let p0 = points[0].coords();
-            let p1 = points[1].coords();
-            let p2 = points[2].coords();
-
-            // Vectors from p0 to p1 and p0 to p2
-            let v1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let v2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            ensure_finite_measure_values(&v1, DegenerateMeasure::Area)?;
-            ensure_finite_measure_values(&v2, DegenerateMeasure::Area)?;
-
-            // Cross product v1 × v2
-            let cross = [
-                v1[2].mul_add(-v2[1], v1[1] * v2[2]),
-                v1[0].mul_add(-v2[2], v1[2] * v2[0]),
-                v1[1].mul_add(-v2[0], v1[0] * v2[1]),
-            ];
-            // Area is |cross product| / 2
-            let cross_magnitude = LaVector::try_new(cross)?.norm()?;
-            let area = cross_magnitude / (2.0); // Divide by 2
-
-            // Check for degeneracy (collinear points) using the expansion scale
-            // of the cross-product components.
-            let cross_scale = Float::abs(v1[1] * v2[2])
-                + Float::abs(v1[2] * v2[1])
-                + Float::abs(v1[2] * v2[0])
-                + Float::abs(v1[0] * v2[2])
-                + Float::abs(v1[0] * v2[1])
-                + Float::abs(v1[1] * v2[0]);
-            ensure_finite_measure_value(cross_scale, DegenerateMeasure::Area)?;
-            if is_zero_or_roundoff(cross_magnitude, cross_scale) {
-                return Err(CircumcenterError::InvalidMeasure {
-                    reason: CircumcenterFailureReason::DegenerateFacet {
-                        measure: DegenerateMeasure::Area,
-                        degeneracy: DegenerateGeometry::CollinearPoints,
-                    },
-                });
-            }
-
-            ensure_positive_measure_value(area, DegenerateMeasure::Area)?;
-            Ok(area)
-        }
+        3 => triangle_area(points, [[1, 2], [2, 0], [0, 1]]),
         4 => {
             // 4D: Volume of tetrahedron (3D facet in 4D space)
             // Use Gram matrix method for correct calculation
@@ -972,8 +1116,7 @@ pub fn surface_measure<U, V, const D: usize>(
 mod tests {
     use super::*;
     use crate::{
-        core::vertex::Vertex, delaunay_model::DelaunayTriangulation,
-        geometry::traits::coordinate::InvalidCoordinateValue, tds::TdsDraft, vertex,
+        core::vertex::Vertex, delaunay_model::DelaunayTriangulation, tds::TdsDraft, vertex,
     };
     use approx::assert_relative_eq;
     use la_stack::ArithmeticOperation;
@@ -1530,6 +1673,210 @@ mod tests {
             volume,
             small_val * small_val * small_val / 6.0,
             max_relative = 1e-12
+        );
+    }
+
+    #[test]
+    fn triangle_recovers_oversized_determinant() {
+        let side = 2.0_f64.powi(512);
+        let area = simplex_volume(&scaled_axis_simplex([side; 2])).unwrap();
+        assert_eq!(area.to_bits(), 2.0_f64.powi(1023).to_bits());
+    }
+
+    #[test]
+    fn facet_recovers_oversized_determinant() {
+        let side = 2.0_f64.powi(512);
+        let points = scaled_axis_simplex([side, side, 1.0]);
+        let area = facet_measure(&points[..3]).unwrap();
+        assert_eq!(area.to_bits(), 2.0_f64.powi(1023).to_bits());
+    }
+
+    #[test]
+    fn triangle_recovers_subnormal_area() {
+        // 5/8 of the least subnormal rounds up. Rounding twice gives zero.
+        let points = scaled_axis_simplex([1.25, f64::from_bits(1)]);
+        assert_eq!(simplex_volume(&points).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn inradius_uses_unrounded_subnormal_volume() {
+        // The area is 5/8 of one subnormal unit. The radius is normal.
+        let a = 2.0_f64.powi(-537);
+        let triangle = scaled_axis_simplex([a, 1.25 * a]);
+        let expected = a * (1.25 / (2.25 + 1.25_f64.hypot(1.0)));
+        assert_relative_eq!(
+            inradius(&triangle).unwrap(),
+            expected,
+            epsilon = 0.0,
+            max_relative = 8.0 * f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn inradius_rejects_underflow_after_recovering_positive_area() {
+        let triangle = scaled_axis_simplex([1.25, f64::from_bits(1)]);
+        assert_eq!(simplex_volume(&triangle).unwrap().to_bits(), 1);
+        assert_eq!(
+            inradius(&triangle),
+            Err(CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::NonPositiveSimplexMeasure {
+                    measure: DegenerateMeasure::Length,
+                    value: CoordinateConversionValue::from_numeric_debug(&0.0),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn inradius_keeps_the_short_edge_below_a_rounding_midpoint() {
+        // The perimeter strictly exceeds twice the base. The radius is
+        // just below 1.5 subnormal units, not an exact tie rounding to two.
+        let triangle = scaled_axis_simplex([1.25, f64::from_bits(3)]);
+        assert_eq!(inradius(&triangle).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn inradius_subnormal_midpoint_with_sloping_sides() {
+        // Both oblique sides round to 0.75 or 0.625. In either case
+        // the true perimeter exceeds twice the base, so r < 1.5t.
+        for base in [1.5, 1.25] {
+            let triangle = [[0., 0.], [base, 0.], [base / 2., f64::from_bits(3)]]
+                .map(|p| Point::try_new(p).unwrap());
+            assert_eq!(simplex_volume(&triangle).unwrap().to_bits(), 2);
+            assert_eq!(inradius(&triangle).unwrap().to_bits(), 1);
+        }
+    }
+
+    #[test]
+    fn inradius_subnormal_midpoint_with_normal_area() {
+        let triangle = scaled_axis_simplex([2.0_f64.powi(54), f64::from_bits(3)]);
+        assert!(simplex_volume(&triangle).unwrap().is_normal());
+        // The short edge still puts the ratio strictly below 1.5t.
+        assert_eq!(inradius(&triangle).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn inradius_subnormal_midpoint_rejects_rounded_zero() {
+        // Rounding one horizontal span down makes the computed perimeter
+        // less than twice the base. The exact perimeter is strictly larger.
+        for (base, x) in [(2.5, 0.5_f64.next_down()), (1.5, 3.0 * 2.0_f64.powi(-54))] {
+            let triangle =
+                [[0., 0.], [base, 0.], [x, f64::from_bits(1)]].map(|p| Point::try_new(p).unwrap());
+            assert_eq!(simplex_volume(&triangle).unwrap().to_bits(), 1);
+            assert_eq!(
+                inradius(&triangle),
+                Err(CircumcenterError::InvalidMeasure {
+                    reason: CircumcenterFailureReason::NonPositiveSimplexMeasure {
+                        measure: DegenerateMeasure::Length,
+                        value: CoordinateConversionValue::from_numeric_debug(&0.0),
+                    },
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn inradius_recovers_subnormal_tetrahedron_volume() {
+        let side = 2.0_f64.powi(-357);
+        let points = scaled_axis_simplex([side; 3]);
+        assert_eq!(simplex_volume(&points).unwrap().to_bits(), 1);
+        assert_relative_eq!(
+            inradius(&points).unwrap(),
+            side / (3.0 + 3.0_f64.sqrt()),
+            epsilon = 0.0,
+            max_relative = 8.0 * f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn facet_recovers_subnormal_area() {
+        let points = scaled_axis_simplex([1.25, f64::from_bits(1), 1.0]);
+        assert_eq!(facet_measure(&points[..3]).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn facet_combines_tiny_projections_before_rounding() {
+        // Each projected area is half a subnormal unit. Both round to zero
+        // individually, while their norm rounds to one unit.
+        let tiny = f64::from_bits(1);
+        let facet = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, tiny, tiny]]
+            .map(|coords| Point::try_new(coords).unwrap());
+        assert_eq!(facet_measure(&facet).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn facet_rounds_subnormal_midpoints_only_after_combining_projections() {
+        // Area in subnormal units is n/2 * sqrt(1 + 2*tilt²). Any nonzero
+        // tilt puts it above the midpoint, even if the sqrt rounds to one.
+        for (n, even, above) in [(1, 0, 1), (3, 2, 2), (5, 2, 3)] {
+            let t = f64::from_bits(n);
+            for (tilt, expected) in [(0.0, even), (2.0_f64.powi(-30), above)] {
+                let points =
+                    [[0.0; 3], [1.5, 0.5, tilt], [t, t, 0.0]].map(|p| Point::try_new(p).unwrap());
+                let area = facet_measure(&points);
+                if expected == 0 {
+                    assert_matches!(
+                        area,
+                        Err(CircumcenterError::InvalidMeasure {
+                            reason: CircumcenterFailureReason::NonPositiveSimplexMeasure {
+                                measure: DegenerateMeasure::Area,
+                                ..
+                            },
+                        })
+                    );
+                } else {
+                    assert_eq!(area.unwrap().to_bits(), expected, "n={n}, tilt={tilt}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn facet_recovers_overflowing_norm_of_finite_minors() {
+        let height = 0.75 * f64::MAX;
+        let facet = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, height, height]]
+            .map(|coords| Point::try_new(coords).unwrap());
+        assert_relative_eq!(
+            facet_measure(&facet).unwrap(),
+            height / 2.0_f64.sqrt(),
+            max_relative = 1e-14
+        );
+    }
+
+    #[test]
+    fn triangle_preserves_collinearity_cutoff_when_products_overflow() {
+        let side = 2.0_f64.powi(512);
+        let triangle = [[0.0; 2], [side, side], [side, side.next_up()]]
+            .map(|coords| Point::try_new(coords).unwrap());
+        assert_matches!(
+            simplex_volume(&triangle),
+            Err(CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::DegenerateSimplex {
+                    degeneracy: DegenerateGeometry::CollinearPoints,
+                    ..
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn volume_recovers_4d_gram_overflow() {
+        // det(G) = 2^1040, but the volume is 2^520 / 4!.
+        let points = scaled_axis_simplex([2.0_f64.powi(130); 4]);
+        let expected = 2.0_f64.powi(520) / 24.0;
+        assert_eq!(
+            simplex_volume(&points).unwrap().to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn volume_recovers_4d_gram_underflow() {
+        let points = scaled_axis_simplex([2.0_f64.powi(-140); 4]);
+        let expected = 2.0_f64.powi(-560) / 24.0;
+        assert_eq!(
+            simplex_volume(&points).unwrap().to_bits(),
+            expected.to_bits()
         );
     }
 

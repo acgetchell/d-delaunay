@@ -33,9 +33,12 @@ from research_repo_tools.criterion import SAMPLE_SCHEMA, ConfidenceInterval, Est
 from research_repo_tools.criterion_inventory import CriterionInventory, serialize_inventory
 from research_repo_tools.evidence import Evidence, Provenance, parse_evidence, serialize_evidence
 from research_repo_tools.host_metadata import HostMetadata, serialize_host
+from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.measurement import MeasurementConfig
+from research_repo_tools.performance_release import load_performance_release
 from research_repo_tools.process import run_command as run_safe_command
-from research_repo_tools.release_discovery import PublishedRelease
+from research_repo_tools.release_pairs import resolve_pair
+from research_repo_tools.releases import PublishedRelease
 
 import benchmark_utils
 import performance_artifacts
@@ -50,7 +53,6 @@ from benchmark_utils import (
     CiPerformanceMetric,
     CiPerformanceResult,
     CriterionReportSettings,
-    PerformanceRequestOptions,
     PerformanceSummaryGenerator,
     ProjectRootNotFoundError,
     ReleaseReportConfig,
@@ -66,7 +68,6 @@ from benchmark_utils import (
     find_project_root,
     normalize_release_tag,
     render_criterion_comparison_report,
-    resolve_performance_request,
 )
 
 if TYPE_CHECKING:
@@ -1128,89 +1129,54 @@ def test_historical_report_rejects_same_normalized_tag_before_download(tmp_path:
 
 
 def test_explicit_performance_request_normalizes_tags_without_discovery(tmp_path: Path) -> None:
-    options = PerformanceRequestOptions(
-        current_tag="0.8.0", baseline_tag="0.7.8", published_latest=False, infer_release=False, current_vs_latest=False, repo_root=tmp_path
-    )
-    with patch("benchmark_utils.published_releases", side_effect=AssertionError("unexpected release lookup")):
-        request = resolve_performance_request(options)
-        with pytest.raises(ValueError, match="must differ"):
-            resolve_performance_request(replace(options, baseline_tag="v0.8.0"))
-    assert (request.current_tag, request.baseline_tag, request.tags_to_fetch) == ("v0.8.0", "v0.7.8", ("v0.7.8",))
+    parser = create_argument_parser()
+    with (
+        patch("benchmark_utils.published_releases", side_effect=AssertionError("unexpected release lookup")),
+        patch("benchmark_utils.generate_historical_asset_report", return_value=performance_artifacts.ReleasePair("v0.8.0", "v0.7.8")) as report,
+    ):
+        with pytest.raises(SystemExit) as result:
+            execute_command(parser.parse_args(["performance-github-assets", "0.8.0", "0.7.8"]), tmp_path)
+        assert result.value.code == 0
+        assert report.call_args.kwargs["config"] == ReleaseReportConfig(tmp_path, "v0.8.0", "v0.7.8")
+        for tags in (["0.8.0", "v0.8.0"], ["0.8.0"]):
+            with pytest.raises(SystemExit) as rejected:
+                execute_command(parser.parse_args(["performance-github-assets", *tags]), tmp_path)
+            assert rejected.value.code == 1
+        report.assert_called_once()
 
 
-@pytest.mark.parametrize("infer_release", [False, True])
-def test_performance_request_distinguishes_version_and_publication_order(tmp_path: Path, *, infer_release: bool) -> None:
+def test_performance_request_uses_publication_order_for_archive_and_preparation(tmp_path: Path) -> None:
+    """A later backport is the configured baseline even with a lower version."""
     (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     releases = (
         PublishedRelease("v0.7.9", datetime(2026, 2, 1, tzinfo=UTC)),
         PublishedRelease("v0.7.8", datetime(2026, 3, 1, tzinfo=UTC)),
     )
-    options = PerformanceRequestOptions(
-        current_tag=None, baseline_tag=None, published_latest=not infer_release, infer_release=infer_release, current_vs_latest=False, repo_root=tmp_path
-    )
-    with patch("benchmark_utils.published_releases", return_value=releases):
-        request = resolve_performance_request(options)
-    assert request.current_tag == ("v0.8.0" if infer_release else "v0.7.8")
-    assert request.baseline_tag == "v0.7.9"
-    assert request.tags_to_fetch == (("v0.7.9",) if infer_release else ("v0.7.8", "v0.7.9"))
+    with (
+        patch("benchmark_utils.published_releases", return_value=releases) as discover,
+        patch("benchmark_utils.generate_historical_asset_report", return_value=performance_artifacts.ReleasePair("v0.7.8", "v0.7.9")) as report,
+        pytest.raises(SystemExit) as result,
+    ):
+        execute_command(create_argument_parser().parse_args(["performance-github-assets"]), tmp_path)
+    assert result.value.code == 0
+    discover.assert_called_once_with(tmp_path, repository="acgetchell/delaunay")
+    assert report.call_args.kwargs["config"] == ReleaseReportConfig(tmp_path, "v0.7.8", "v0.7.9")
+    settings = load_performance_release(Path(__file__).resolve().parents[2], "tooling/performance-release.toml")
+    assert settings.selection == "infer-release"
+    pair = resolve_pair(settings.selection, package_tag=benchmark_utils._current_package_tag(tmp_path), releases=releases, order=settings.order)
+    assert (pair.current, pair.baseline) == ("v0.8.0", "v0.7.8")
 
 
-def test_resolve_performance_request_current_vs_latest_uses_package_version_and_latest_release(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """performance-local should compare the package version against latest published stable release."""
-    (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
-
-    monkeypatch.setattr(
-        benchmark_utils,
-        "published_releases",
-        lambda _root: (PublishedRelease("v0.7.8", datetime(2026, 2, 1, tzinfo=UTC)),),
-    )
-
-    request = resolve_performance_request(
-        PerformanceRequestOptions(
-            current_tag=None,
-            baseline_tag=None,
-            published_latest=False,
-            infer_release=False,
-            current_vs_latest=True,
-            repo_root=tmp_path,
-        )
-    )
-
-    assert request.current_tag == "v0.8.0"
-    assert request.baseline_tag == "v0.7.8"
-    assert request.tags_to_fetch == ("v0.7.8",)
-
-
-def test_performance_local_accepts_same_version_scratch_comparison(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("published", ["v0.7.8", "v0.8.0"])
+def test_performance_local_uses_package_and_latest_release_even_for_same_version(tmp_path: Path, published: str) -> None:
     """Commits identify scratch measurements even when both retain the same package version."""
     (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
-    monkeypatch.setattr(
-        benchmark_utils,
-        "published_releases",
-        lambda _root: (
-            PublishedRelease(
-                tag="v0.8.0",
-                published_at=datetime(2026, 8, 1, tzinfo=UTC),
-            ),
-        ),
-    )
-    request = resolve_performance_request(
-        PerformanceRequestOptions(
-            current_tag=None,
-            baseline_tag=None,
-            published_latest=False,
-            infer_release=False,
-            current_vs_latest=True,
-            repo_root=tmp_path,
-        )
-    )
-    assert request.current_tag == request.baseline_tag == "v0.8.0"
+    releases = (PublishedRelease(published, datetime(2026, 2, 1, tzinfo=UTC)),)
+    command = dry_run(Path(__file__).resolve().parents[2], "performance-local")
+    modes = re.findall(r"--mode\s+(\S+)", command.stdout + command.stderr)
+    assert modes == ["current-vs-latest"]
+    pair = resolve_pair(modes[0], package_tag=benchmark_utils._current_package_tag(tmp_path), releases=releases)
+    assert (pair.current, pair.baseline) == ("v0.8.0", published)
 
 
 def test_historical_asset_parser_rejects_retired_worktree_ref() -> None:
@@ -1236,19 +1202,16 @@ def test_historical_asset_cli_publishes_once_under_legacy_encoding(
     downloaded = benchmark_utils.DownloadedReleaseAsset(archive=archive, command=("fixture",))
     output = tmp_path / "report-Ω.md"
     args = create_argument_parser().parse_args(["performance-github-assets", *(["v0.8.0", "v0.7.8"] if explicit_pair else []), "--output", str(output)])
-    monkeypatch.setattr(
-        benchmark_utils,
-        "published_releases",
-        lambda _root: (
-            PublishedRelease("v0.8.0", datetime(2026, 8, 1, tzinfo=UTC)),
-            PublishedRelease("v0.7.8", datetime(2026, 2, 1, tzinfo=UTC)),
-        ),
+    releases = (
+        PublishedRelease("v0.8.0", datetime(2026, 8, 1, tzinfo=UTC)),
+        PublishedRelease("v0.7.8", datetime(2026, 2, 1, tzinfo=UTC)),
     )
     stdout, stderr = io.BytesIO(), io.BytesIO()
     out = io.TextIOWrapper(stdout, encoding=encoding, errors="strict")
     err = io.TextIOWrapper(stderr, encoding=encoding, errors="strict")
     with (
         monkeypatch.context() as streams,
+        patch("benchmark_utils.published_releases", return_value=releases),
         patch("benchmark_utils._download_release_baseline", return_value=downloaded),
         patch("benchmark_utils._build_historical_asset_bundle", return_value=bundle) as build,
         patch("benchmark_utils.replace_many", wraps=benchmark_utils.replace_many) as publish,
@@ -1628,22 +1591,28 @@ def test_untracked_workload_bytes_and_modes_affect_measurement(tmp_path: Path) -
         workload.chmod(0o644)
 
 
-def test_tag_resolution_delegates_stable_tags_and_qualifies_historical_refs(tmp_path: Path) -> None:
-    with patch("benchmark_utils.resolve_revision", return_value="a" * 40) as resolve, patch("benchmark_utils.run_git_command") as git:
-        git.return_value = completed_process("b" * 40)
-        assert benchmark_utils._expected_tag_commit(tmp_path, "1.2.3") == "a" * 40
-        for tag in ("v1.2.3-rc.1", "v1.2.3+build.1"):
-            assert benchmark_utils._expected_tag_commit(tmp_path, tag) == "b" * 40
-            assert git.call_args.args[0][-1] == f"refs/tags/{tag}^{{commit}}"
-            assert "--no-replace-objects" in git.call_args.args[0]
-        resolve.assert_called_once_with(tmp_path, "v1.2.3")
+@pytest.mark.parametrize("tag", ["1.2.3", "v1.2.3-rc.1", "v1.2.3+build.1", "v1.2.3-rc.1+build.007"])
+def test_tag_resolution_qualifies_and_peels_historical_refs(tmp_path: Path, tag: str) -> None:
+    responses = [subprocess.CompletedProcess([], 0, stdout=digit * 40, stderr=b"") for digit in (b"a", b"b")]
+    with patch("research_repo_tools.git_inspect.run_git_bytes", side_effect=responses) as git:
+        assert benchmark_utils._expected_tag_commit(tmp_path, tag) == "b" * 40
+    lookup, peel = git.call_args_list
+    assert lookup.args[0][-1] == f"refs/tags/{benchmark_utils.normalize_release_tag(tag)}"
+    assert peel.args[0][-1] == "a" * 40 + "^{commit}"
+    for call in (lookup, peel):
+        assert "--no-replace-objects" in call.args[0]
+        assert call.kwargs["cwd"] == tmp_path
 
 
 @pytest.mark.parametrize("output", ["", "HEAD", "a" * 39, "a" * 40 + "\n" + "b" * 40])
-def test_worktree_revision_rejects_empty_or_malformed_git_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str) -> None:
-    monkeypatch.setattr(benchmark_utils, "run_git_command", lambda *_args, **_kwargs: completed_process(output))
-    with pytest.raises(ValueError, match="full commit ID"):
+@pytest.mark.parametrize("stage", ["lookup", "peel"])
+def test_worktree_revision_rejects_empty_or_malformed_git_output(tmp_path: Path, output: str, stage: str) -> None:
+    replies = [subprocess.CompletedProcess([], 0, stdout=output.encode(), stderr=b"")]
+    if stage == "peel":
+        replies.insert(0, subprocess.CompletedProcess([], 0, stdout=b"a" * 40, stderr=b""))
+    with patch("research_repo_tools.git_inspect.run_git_bytes", side_effect=replies) as git, pytest.raises(ValueError, match="invalid resolved revision"):
         benchmark_utils._expected_tag_commit(tmp_path, "v1.2.3-rc.1")
+    assert git.call_count == len(replies)
 
 
 class TestDelaunayBenchmarkPolicy:
@@ -1790,6 +1759,20 @@ malformed api_benchmark_metric benchmark_id=ignored vertices=x simplices=y
 class TestProjectRootHandling:
     """Test cases for find_project_root functionality."""
 
+    def test_summary_uses_explicit_root_for_evidence_and_output(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A nested Cargo fixture must neither supply measurements nor receive the report."""
+        nested = tmp_path / "tests" / "fixture"
+        nested.mkdir(parents=True)
+        for root in (tmp_path, nested):
+            (root / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "1.2.3"\n', encoding=UTF8)
+        write_complete_summary_measurement(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["benchmark-utils", "generate-summary", "--project-root", "../..", "--strict", "--output", "summary.md"])
+        with chdir(nested), pytest.raises(SystemExit) as result:
+            benchmark_utils.main()
+        assert result.value.code == 0
+        assert (tmp_path / "summary.md").stat().st_size > 0
+        assert not (nested / "summary.md").exists()
+
     def test_find_project_root_success(self) -> None:
         """Test finding project root when Cargo.toml exists."""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1885,7 +1868,7 @@ class TestTimeoutHandling:
         assert exc_info.value.code == 1
         mock_generator_class.assert_called_once_with(project_root)
         mock_generator.generate_summary.assert_called_once_with(
-            output_path=Path("summary.md"),
+            output_path=project_root / "summary.md",
             run_benchmarks=True,
             cargo_profile="release",
             bench_timeout=3600,

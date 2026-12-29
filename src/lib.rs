@@ -942,6 +942,10 @@ pub(crate) mod triangulation {
 #[doc(hidden)]
 pub mod bench_fixtures;
 
+#[cfg(feature = "count-calls")]
+#[cfg_attr(docsrs, doc(cfg(feature = "count-calls")))]
+pub mod call_counts;
+
 /// Contains geometric types including the `Point` struct and geometry predicates.
 ///
 /// The geometry module provides coordinate abstractions through the

@@ -240,7 +240,7 @@ with_evidence_backup
 just tag "$TAG"
 ```
 
-Read the annotation. Push only if `Verified annotated tag` names the accepted merge SHA.
+Read the annotation. Push only if `Created local annotated tag` names the accepted merge SHA.
 
 ```bash
 git push origin "refs/tags/$TAG"

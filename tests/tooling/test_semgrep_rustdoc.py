@@ -305,7 +305,9 @@ def test_workflow_upload_requires_current_attempt(tmp_path: Path, native_reports
     steps = workflow["jobs"]["semgrep-sarif"]["steps"]
     command = next(step["run"] for step in steps if step.get("id") == "semgrep")
     assert command.index("rm -f target/semgrep.attempt.json") < command.index("just semgrep-scan")
-    code = command.split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+    launcher = "uv run --locked --no-sync research-repo-tools"
+    assert f"{launcher} semgrep check-reports --output target/semgrep" in command
+    assert f'{launcher} ci export --file "$GITHUB_OUTPUT" exit_code report_current' in command
     marker = tmp_path / "target/semgrep.attempt.json"
     marker.parent.mkdir()
     destination = tmp_path / "target/semgrep"
@@ -329,8 +331,11 @@ def test_workflow_upload_requires_current_attempt(tmp_path: Path, native_reports
     if state == "tampered":
         (destination / "semgrep.sarif").write_bytes(reports["semgrep.sarif"] + b"\n")
     output = tmp_path / "outputs"
-    run_command(sys.executable, ["-c", code], cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": str(output)})
-    assert output.read_text(encoding="utf-8") == f"report_current={str(state == 'current').lower()}\n"
+    # Keep the workflow's status handling and the installed CLI. Simulate only the scan that produced the fixture.
+    command = command.replace("rm -f target/semgrep.attempt.json", "").replace("just semgrep-scan target/semgrep", "false")
+    command = command.replace(launcher, f"{shlex.quote(Path(sys.executable).as_posix())} -m research_repo_tools")
+    run_command("bash", ["-c", command], cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": output.as_posix()})
+    assert output.read_text(encoding="utf-8") == f"exit_code=1\nreport_current={str(state == 'current').lower()}\n"
     upload = next(step for step in steps if step["name"] == "Upload SARIF results")
     assert "steps.semgrep.outputs.report_current == 'true'" in upload["if"]
     gate = next(step for step in steps if step.get("run") == "exit 1")

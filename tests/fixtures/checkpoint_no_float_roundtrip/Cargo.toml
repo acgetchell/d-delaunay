@@ -2,7 +2,7 @@
 name = "checkpoint-no-float-roundtrip"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 publish = false
 
 [dependencies]
@@ -10,3 +10,10 @@ delaunay = { path = "../../.." }
 serde_json = { version = "1.0.157", default-features = true }
 
 [workspace]
+
+# This standalone workspace does not inherit the repository's Cargo profiles.
+[profile.dev]
+trim-paths = "all"
+
+[profile.release]
+trim-paths = "all"

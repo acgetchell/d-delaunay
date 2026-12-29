@@ -22,6 +22,7 @@ on:
       - "rust-toolchain.toml"
       - "tooling/python/benchmark_models.py"
       - "tooling/python/benchmark_utils.py"
+      - "tooling/python/ci/release_build_policy.py"
       - "tooling/python/performance_artifacts.py"
       - "tooling/measurement-*.toml"
       - "src/**"

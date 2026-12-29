@@ -23,6 +23,14 @@
 //! rational dot products, and sparse-polynomial determinants; geometry owns
 //! their admission rules and symbolic perturbation order.
 //!
+//! Provisional LP directions use [`Matrix::solve_direct`] for correctly rounded
+//! components through order five and [`Matrix::solve`] at larger orders. The
+//! basis has already passed a scale-aware pivot check. Neither solver can
+//! restore bits lost while assembling a system. Circumcenters use a nonzero
+//! LU tolerance and rebuild uncertain systems from the original points.
+//!
+//! Spherical projection and radius checks use [`la_stack::norm_factors`]
+//! directly on ambient slices, avoiding an unrepresentable full length.
 //! Fixed-size distances use [`la_stack::Vector::norm`], which can return a finite
 //! length even when its square overflows. Rounded squared quantities use
 //! [`la_stack::Vector::norm_squared`]; predicate-specific exact lifting still forms squares
@@ -39,6 +47,8 @@
 //! exact singularity classification is required.
 
 #![forbid(unsafe_code)]
+
+use core::array::from_fn;
 
 /// Typed errors from the stack-allocated linear algebra backend.
 ///
@@ -190,16 +200,12 @@ pub(crate) fn solve_exact_runtime_system(
 
 /// Adapts an admitted original-coordinate system to the exact binary64 solver.
 fn solve_exact_f64_basis<const N: usize>(
-    mut matrix: Matrix<N>,
+    _shape: Matrix<N>,
     rows: &[Vec<f64>],
     rhs: &[f64],
 ) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
-    for (row, values) in rows.iter().enumerate() {
-        for (column, &value) in values.iter().enumerate() {
-            matrix_set(&mut matrix, row, column, value)?;
-        }
-    }
-    let rhs = LaVector::try_new(std::array::from_fn(|index| rhs[index]))?;
+    let matrix = Matrix::<N>::try_from_rows(from_fn(|i| from_fn(|j| rows[i][j])))?;
+    let rhs = LaVector::try_new(from_fn(|index| rhs[index]))?;
     matrix
         .solve_exact(rhs)
         .map(|solution| solution.into_array().into_iter().collect())

@@ -17,6 +17,8 @@
 //! must validate returned keys against the live triangulation because stale keys
 //! from rolled-back insertions can remain in the cache.
 
+#![forbid(unsafe_code)]
+
 use super::{SecureHashMap, SmallBuffer};
 use crate::core::tds::VertexKey;
 use crate::geometry::traits::coordinate::{HashCoordinate, InvalidCoordinateValue, OrderedEq};

@@ -37,7 +37,7 @@ coordinate model/API rather than as arbitrary scalar genericity.
 Orientation and insphere predicates use staged evaluation:
 
 1. **Certified fast filters** — orientation calls `la_stack::Matrix::det_sign_exact()`
-   once. It filters homogeneous matrices up to order four internally.
+   once. It filters homogeneous matrices up to order five internally.
    Relative in-sphere construction uses `la_stack::Interval` to enclose coordinate
    differences and squared norms before rounding can lose information, then
    `IntervalMatrix::det_sign()` for matrices of size at most 7 (D ≤ 6).
@@ -71,7 +71,7 @@ and Mücke [7]. The numbered entries are maintained in
 **Dimension limits:** the stack-allocated matrix dispatch supports up to 7×7 matrices
 (`MAX_STACK_MATRIX_DIM = 7`). This means:
 
-- Orientation f64 filter: D ≤ 3 (the augmented matrix has size D+1 ≤ 4)
+- Orientation f64 filter: D ≤ 4 (the augmented matrix has size D+1 ≤ 5)
 - Relative in-sphere interval filter: D ≤ 6 (matrix size D+1 ≤ 7)
 - Exact orientation: D ≤ 6 (matrix is (D+1)×(D+1))
 - Public exact-insphere / `ExactPredicates` support: D ≤ 6 (the relative lifted
@@ -218,8 +218,11 @@ Incremental insertion is transactional: if an insertion attempt fails, the trian
 rolled back to the pre-insertion state.
 
 Retryable insertion failures use a deterministic signed displacement. The local scale is the
-nearest vertex distance in the hint simplex when available, otherwise the nearest distance
-across all vertices. With no candidates it defaults to 1.0. The scale has a floor of `1e-15`.
+nearest representable vertex distance in the hint simplex when available, otherwise
+the nearest representable distance across all vertices. The grid hint and the
+local scale use `la-stack`'s scaled vector norm so a distance can remain usable
+even when its square overflows or underflows. With no usable candidates the
+retry scale defaults to 1.0. The scale has a floor of `1e-15`.
 
 Each retry multiplies the base magnitude by ten. For zero-based axis `i`, multiply the
 magnitude by `i + 1` and apply the deterministic sign. The default base magnitudes are
@@ -295,7 +298,41 @@ see `docs/construction_and_validation.md`.
 ### Exact circumcenter computation (v0.7.3+)
 
 Circumcenter computation keeps ordinary well-conditioned systems on the
-allocation-free `f64` LU path. When that solve is near singular, the cold path
+allocation-free `f64` LU path. For squared edge lengths `b` measured from the
+first point, the pivot threshold is the larger of the absolute LU tolerance
+and `sqrt(sqrt(f64::EPSILON) * max(b))`. For a right triangle with base
+2²⁸ and height 5, adding 25 to the squared base rounds the increment to 32.
+The height survives as a pivot, yet solving those rounded equations would
+place the center 3.2 units above the base instead of 2.5. The threshold
+guards against losing roughly half the significant bits of a squared height.
+It guides fallback selection without certifying an error bound.
+
+Several individually acceptable pivots can still hide affine dependence
+after rounded subtraction. Let `M = sqrt(max(b))`. In dimensions 4 through 8
+we also require the absolute LU determinant to exceed
+`sqrt(f64::EPSILON) × M^D`. A smaller product or an overflow triggers an
+exact solve. Above dimension eight we always use the exact solve.
+
+The rank bound uses partial pivoting and fused updates in la-stack 0.6.1.
+Write ε for binary64 machine epsilon. The absolute pivot floor of 10⁻¹²
+keeps underflow errors smaller than εM for an accepted system. Multipliers
+have magnitude at most one. Each update can at most double the largest
+entry before rounding, so at step k (starting at zero) entries are bounded
+by `2^(k+1) M`, allowing a factor of two for accumulated roundoff.
+Each fused update or rounded multiplier times its pivot contributes at
+most `2^(k+3) εM` to the residual in that entry. Summing these errors and
+the initial edge subtraction bounds each entry of the difference between
+the exact permuted edges and the reconstructed LU product by `2^(D+3) εM`.
+
+Both matrices have row lengths below `2M`. Replace one row at a time and
+apply Hadamard's inequality to each determinant difference. If the original
+edges were singular, the absolute determinant of the product would be at most
+`D × sqrt(D) × 2^(2D+2) × ε × M^D`. Through dimension three this is below
+the product implied by the per-pivot threshold `2^-13 M`. Through dimension
+eight it is below one tenth of the additional determinant threshold, leaving
+room for rounding the pivot product and scale. This checks rank only.
+
+When either rank check is inconclusive or substitution overflows, the cold path
 converts the original point coordinates to `la-stack`'s re-exported
 `BigRational`, forms every difference and squared-norm term rationally, and uses
 `RationalMatrix::solve` with a `RationalVector` right-hand side. Only the final
@@ -306,8 +343,48 @@ Forming the system first in `f64` and passing it to an exact solver is
 insufficient because cancellation may already have erased the affine offset the
 solver is meant to recover.
 
+For a subnormal circumradius, rounding each component of the exact offset
+can erase the entire displacement. For example, in a right triangle whose
+legs both have the least positive binary64 length `t`, both coordinates of
+the center round from `t/2` to zero. The radius `t/√2` rounds to `t`.
+The exact solve retains the squared length for this rounding decision.
+
 See [upstream integration](dev/upstream_integration.md#numerical-operations)
 for the division of work between geometric construction and exact arithmetic.
+
+### Area and volume near the limits of binary64
+
+Planar triangles and triangular facets in 3D use one or three projected
+determinants, respectively. If their norm loses range or falls within the
+collinearity tolerance, Delaunay rebuilds the edges from the original
+coordinates with rational arithmetic. It compares the squared magnitude with
+the squared tolerance before rounding the projected areas. For a subnormal
+area with several nonzero projections, it compares the exact squared area
+to the squared midpoint between adjacent binary64 values and rounds ties
+to even. This preserves a small tilt that changes the last bit of the area.
+
+For a positive subnormal volume or a computed inradius at or below the
+smallest normal value, `inradius` rebuilds the edge matrix with exact
+coordinates. This covers both loss of volume precision and a rounded
+perimeter that moves the radius across a rounding midpoint.
+
+Let `Aᵢ` be the measure of facet `i` and `hᵢ` the corresponding height.
+Since `Aᵢ hᵢ = D V`, the inradius satisfies `1/r = Σ 1/hᵢ`. The barycentric
+coordinate for vertex `i` changes from zero on that facet to one at the
+vertex, so its gradient has length `1/hᵢ`. Rational solves give the exact
+squared lengths. Integer square roots bound each length from below and above.
+Refining these bounds until both reciprocal sums round to the same binary64
+value avoids rounding the facets first. A radius that rounds to zero still
+produces a typed error.
+
+For full-dimensional 4D simplices, the Gram volume formula of
+[Minemyer [10]](../REFERENCES.md#volume-computation-and-gram-matrix-methods)
+gives `sqrt(det(G)) / 24`. The Gram determinant equals the square of
+the homogeneous determinant. If that square overflows, rounds to zero or
+becomes subnormal, Delaunay uses the absolute value of the 5×5 determinant
+divided by 24. Reordering vertices preserves this unsigned volume.
+The LDLT rank test still runs first. The fallback cannot bypass rejected
+pivots or recover a Gram entry that overflowed during construction.
 
 ### Certified simplex-intersection separation
 
@@ -318,6 +395,13 @@ to D ≤ 6. Provisional LP basis selection may use rounded floating-point
 values. Certification always solves the original rational system. Exact
 arithmetic stays in temporary geometric or LP state. Triangulations and
 public certificates store no exact arithmetic state.
+
+After the basis passes the pivot threshold, `Matrix::solve_direct` rounds each
+component of a provisional pivot direction once for orders through five.
+Larger bases use `Matrix::solve`. Both operate on the stored binary64 equations.
+Shared-face separator refinement divides each ray by the two factors from
+`norm_factors` separately. A finite nonzero ray can have a well-defined unit
+direction even when its length exceeds the binary64 range.
 
 Level 4 shared-vertex separation uses
 `la_stack::Vector::dot_with_errbound` on the original coordinates. It reuses
@@ -477,8 +561,8 @@ if only the selected exact or epsilon equivalence should apply before insertion.
 
 ## Current limitations
 
-- **Orientation performance in D = 4–6:** the direct determinant fast filter
-  used by `simplex_orientation` is available through D = 3; dimensions 4–6
+- **Orientation performance in D = 5–6:** the direct determinant fast filter
+  used by `simplex_orientation` is available through D = 4. Dimensions 5–6
   always use exact Bareiss arithmetic. The relative in-sphere determinant has
   an interval filter through D = 6, although its orientation sub-predicate
   still follows the orientation limits.

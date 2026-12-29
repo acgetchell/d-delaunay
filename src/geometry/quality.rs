@@ -45,6 +45,8 @@ use core::{array, fmt};
 use num_traits::One;
 use thiserror::Error;
 
+#[cfg(feature = "count-calls")]
+use crate::call_counts::Operation;
 use crate::core::{
     collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer},
     tds::{SimplexKey, TdsError, VertexKey},
@@ -388,12 +390,9 @@ fn simplex_points<K, U, V, const D: usize>(
 /// not representable, even when all input coordinates are finite. The running
 /// mean fallback returns [`QualityError::NumericConversion`] if its edge count
 /// cannot be represented as `u32`.
-#[expect(
-    clippy::inline_always,
-    reason = "measured 2D–5D quality kernels eliminate edge traversal call overhead"
-)]
-#[inline(always)]
 fn scale_aware_epsilon<const D: usize>(points: &[Point<D>]) -> Result<(f64, f64), QualityError> {
+    #[cfg(feature = "count-calls")]
+    Operation::ScaleAwareEpsilon.record(Some(D));
     let mut total = 0.0;
     let mut edge_count = 0_u32;
     for (i, point_i) in points.iter().enumerate() {
@@ -543,6 +542,8 @@ pub fn radius_ratio<K, U, V, const D: usize>(
     tri: &Triangulation<K, U, V, D>,
     simplex_key: SimplexKey,
 ) -> Result<f64, QualityError> {
+    #[cfg(feature = "count-calls")]
+    Operation::RadiusRatio.record(Some(D));
     // Extract simplex points using helper
     let points = simplex_points(tri, simplex_key)?;
 
@@ -660,6 +661,8 @@ pub fn normalized_volume<K, U, V, const D: usize>(
     tri: &Triangulation<K, U, V, D>,
     simplex_key: SimplexKey,
 ) -> Result<f64, QualityError> {
+    #[cfg(feature = "count-calls")]
+    Operation::NormalizedVolume.record(Some(D));
     // Extract simplex points using helper
     let points = simplex_points(tri, simplex_key)?;
 

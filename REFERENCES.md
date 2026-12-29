@@ -375,11 +375,14 @@ See [API selection and scope](docs/scientific_basis.md#api-selection-and-scope) 
 
   Background for stable angle evaluation and the former norm-weighted half-angle
   implementation. `SphericalMetric::try_distance` now delegates unsigned angles to
-  [la-stack's `VectorAngle`](https://docs.rs/la-stack/0.6.0/la_stack/trait.VectorAngle.html).
-  Its [derivation](https://github.com/acgetchell/la-stack/blob/v0.6.0/docs/mathematical_basis.md#unsigned-vector-angles)
+  [la-stack's `VectorAngle`](https://docs.rs/la-stack/0.6.1/la_stack/trait.VectorAngle.html).
+  Its [derivation](https://github.com/acgetchell/la-stack/blob/v0.6.1/docs/mathematical_basis.md#unsigned-vector-angles)
   describes power-of-two scaling, compensated exterior products, and the small-angle
   quotient that preserves representable subnormal angles. The resulting arc length
-  is a rounded distance. See the [numerical integration policy](docs/dev/upstream_integration.md#numerical-operations).
+  is a rounded distance. For projection and radius checks,
+  [scaled norm factors](https://github.com/acgetchell/la-stack/blob/v0.6.1/docs/mathematical_basis.md#scaled-euclidean-vector-norm)
+  preserve directions even when the full norm would overflow.
+  See the [numerical integration policy](docs/dev/upstream_integration.md#numerical-operations).
 
 ## Mesh Quality Metrics
 

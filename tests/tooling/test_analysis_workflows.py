@@ -1,6 +1,8 @@
 """Exercise workflow shell behavior without running benchmarks or uploading artifacts."""
 
 import os
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,42 @@ mkdir -p "$out"
 printf '{"full_id":"%s"}' "${STUB_ID-$id}" > "$out/benchmark.json"
 printf '{"times":[%s],"iters":[1]}' "${STUB_TIME-42}" > "$out/sample.json"
 """
+
+
+def _installed_export(command: str) -> str:
+    """Run the workflow's pinned CLI from pytest's environment in a scratch directory."""
+    launcher = "uv run --locked --no-sync research-repo-tools ci export"
+    assert launcher in command
+    return command.replace(launcher, f"{shlex.quote(Path(sys.executable).as_posix())} -I -m research_repo_tools ci export")
+
+
+@pytest.mark.parametrize(("workflow", "job"), [("prepare-release", "verify"), ("publish-crates", "verify"), ("release-benchmarks", "runtime")])
+def test_release_runtime_outputs(tmp_path: Path, workflow: str, job: str) -> None:
+    """Exercise the handoff after runtime installation without constructing a release."""
+    steps = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_bytes())["jobs"][job]["steps"]
+    command = next(step["run"] for step in steps if step.get("id") == "runtime")
+    assert command.index("release runtime install") < command.index("uv_version=")
+    output = tmp_path / "action outputs"
+    env = os.environ | {"GITHUB_OUTPUT": output.as_posix(), "digest": "a" * 64}
+    export = _installed_export(command[command.index("uv_version=") :])
+    run_command("bash", ["-euo", "pipefail", "-c", export], cwd=tmp_path, env=env)
+    version = run_command("uv", ["--version"], cwd=tmp_path).stdout.split()[1]
+    assert output.read_bytes() == f"digest={env['digest']}\nuv={version}\n".encode()
+
+
+def test_codacy_exports_both_paths_together(tmp_path: Path) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/codacy.yml").read_bytes())
+    steps = workflow["jobs"]["codacy-quality-scan"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Set Codacy paths")
+    assert step["env"] == {"CODACY_WORKDIR": "${{ runner.temp }}/codacy-src", "CODACY_SARIF": "${{ runner.temp }}/results-${{ matrix.tool }}.sarif"}
+    argv = shlex.split(step["run"])
+    assert argv[:6] == ["uv", "run", "--locked", "--no-sync", "--no-python-downloads", "research-repo-tools"]
+    assert argv[6:] == ["ci", "export", "CODACY_WORKDIR", "CODACY_SARIF"]
+    output = tmp_path / "environment"
+    paths = {"CODACY_WORKDIR": "runner temp/codacy-src", "CODACY_SARIF": "runner temp/results-opengrep.sarif"}
+    env = os.environ | paths | {"GITHUB_ENV": str(output)}
+    run_command(sys.executable, ["-I", "-m", "research_repo_tools", *argv[6:]], cwd=tmp_path, env=env)
+    assert dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()) == paths
 
 
 @pytest.mark.parametrize(
@@ -133,9 +171,11 @@ def test_profiling_executes_selected_suite_once(
     select = next(step for step in steps if step.get("name") == "Select diagnostic workload")
     measure = next(step for step in steps if step.get("name") == "Measure selected diagnostic suite once")
     output = tmp_path / "environment"
-    environment = os.environ | {"INPUT_MODE": mode, "INPUT_SUITE": suite, "INPUT_FILTER": requested_filter, "GITHUB_ENV": str(output)}
-    run_command("bash", ["-euo", "pipefail", "-c", select["run"]], cwd=tmp_path, env=environment, timeout=30)
-    settings = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    environment = os.environ | {"INPUT_MODE": mode, "INPUT_SUITE": suite, "INPUT_FILTER": requested_filter, "GITHUB_ENV": output.as_posix()}
+    run_command("bash", ["-euo", "pipefail", "-c", _installed_export(select["run"])], cwd=tmp_path, env=environment, timeout=30)
+    settings = workflow["env"] | dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert (settings["PROFILE_METADATA_MODE"], settings["PROFILE_METADATA_SUITE"]) == (mode, suite)
+    assert (settings["BENCH_SAMPLE_SIZE"], settings["BENCH_WARMUP_SECS"], settings["BENCH_MEASUREMENT_TIME"]) == ("10", "2", "3")
     assert settings["BENCH_FILTER_VALUE"] == selected_filter
     assert ("BENCH_LARGE_SCALE" in settings) is (mode == "production")
     assert ("PROFILING_DEV_MODE" in settings) is (mode == "development")
@@ -180,7 +220,7 @@ def test_profiling_rejects_incompatible_or_multiline_filters(tmp_path: Path, sui
     output = tmp_path / "environment"
     result = run_command(
         "bash",
-        ["-euo", "pipefail", "-c", select["run"]],
+        ["-euo", "pipefail", "-c", _installed_export(select["run"])],
         cwd=tmp_path,
         check=False,
         timeout=30,
@@ -222,7 +262,7 @@ def test_profiling_requires_new_matching_samples(tmp_path: Path, output_kind: st
 @pytest.mark.parametrize("detached", [False, True])
 def test_profile_resolves_launcher_before_changing_checkout(tmp_path: Path, *, detached: bool) -> None:
     """The prepared checkout owns the launcher even when Cargo runs at another ref."""
-    recipe = (ROOT / "justfile").read_text(encoding="utf-8")
+    recipe = (ROOT / "just/helpers.just").read_text(encoding="utf-8")
     start = recipe.index('    CARGO_TARGET_DIR="$run_dir/target"')
     command = recipe[start:].split("\n\n", 1)[0].replace("{{ managed }}", "managed")
     rustup = tmp_path / "rustup"

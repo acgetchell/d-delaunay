@@ -445,13 +445,13 @@ fn replace_cells<T: Copy + PartialEq>(
 ) -> Result<(), TriangleGluingError> {
     for record in remove {
         let cell = id(record);
-        let index = records
+        let removed = records
             .binary_search_by_key(&cell, &id)
-            .map_err(|_| TriangleGluingError::EditMismatch { cell })?;
-        if records[index] != *record {
+            .ok()
+            .and_then(|index| records.try_remove(index));
+        if removed != Some(*record) {
             return Err(TriangleGluingError::EditMismatch { cell });
         }
-        records.remove(index);
     }
     for record in insert {
         let cell = id(record);

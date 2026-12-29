@@ -119,6 +119,15 @@ pub fn duplicate_coordinate_tolerance_from_references<'a, const D: usize>(
     scale_aware_duplicate_coordinate_tolerance(feature_scale, magnitude_scale)
 }
 
+/// An unrepresentable distance between finite points exceeds every finite
+/// candidate. It cannot supply a usable location hint or local length scale.
+fn vertex_distance<U, const D: usize>(vertex: &Vertex<U, D>, coords: &[f64; D]) -> Option<f64> {
+    let point = vertex.point().coords();
+    LaVector::<D>::try_new(from_fn(|i| point[i] - coords[i]))
+        .and_then(|edge| edge.norm())
+        .ok()
+}
+
 /// Combine relative geometry scale with an ULP floor for translated inputs.
 fn scale_aware_duplicate_coordinate_tolerance(feature_scale: f64, magnitude_scale: f64) -> f64 {
     let relative_tolerance = DUPLICATE_RELATIVE_TOLERANCE * feature_scale;
@@ -1061,18 +1070,10 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                 return true;
             }
 
-            let vcoords = vertex.point().coords();
-            let mut dist_sq = 0.0;
-            for i in 0..D {
-                let diff = vcoords[i] - coords[i];
-                dist_sq = diff.mul_add(diff, dist_sq);
-            }
-
-            match best {
-                Some((best_dist, _)) if dist_sq >= best_dist => {}
-                _ => {
-                    best = Some((dist_sq, simplex_key));
-                }
+            if let Some(distance) = vertex_distance(vertex, coords)
+                && best.is_none_or(|(best_dist, _)| distance < best_dist)
+            {
+                best = Some((distance, simplex_key));
             }
 
             true
@@ -1101,7 +1102,9 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             );
         }
 
-        let feature_scale = self.nearest_vertex_distance(coords, None);
+        let Some(feature_scale) = self.nearest_vertex_distance(coords, None) else {
+            return DUPLICATE_RELATIVE_TOLERANCE;
+        };
         let magnitude_scale = coords.iter().fold(feature_scale, |scale, coordinate| {
             scale.max(coordinate.abs())
         });
@@ -1219,40 +1222,29 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         hint: Option<SimplexKey>,
     ) -> f64 {
         self.nearest_vertex_distance(coords, hint)
+            .unwrap_or(1.0)
             .max(DEFAULT_TOLERANCE_F64)
     }
 
     /// Duplicate tests need the actual local scale, including subnormal distances.
-    fn nearest_vertex_distance(&self, coords: &[f64; D], hint: Option<SimplexKey>) -> f64 {
-        let distance = |vertex: &Vertex<U, D>| {
-            let point = vertex.point().coords();
-            let mut squared = 0.0;
-            for i in 0..D {
-                let diff = point[i] - coords[i];
-                squared = diff.mul_add(diff, squared);
-            }
-            if squared.is_normal() {
-                squared.sqrt()
-            } else {
-                // Squaring can underflow or overflow even for representable lengths.
-                (0..D).fold(0.0_f64, |length, i| length.hypot(point[i] - coords[i]))
-            }
-        };
+    fn nearest_vertex_distance(&self, coords: &[f64; D], hint: Option<SimplexKey>) -> Option<f64> {
+        if self.tds.number_of_vertices() == 0 {
+            return Some(1.0);
+        }
         if let Some(simplex) = hint.and_then(|key| self.tds.simplex(key))
             && let Some(nearest) = simplex
                 .vertices()
                 .iter()
                 .filter_map(|&key| self.tds.vertex(key))
-                .map(distance)
+                .filter_map(|vertex| vertex_distance(vertex, coords))
                 .reduce(f64::min)
         {
-            return nearest;
+            return Some(nearest);
         }
         self.tds
             .vertices()
-            .map(|(_, vertex)| distance(vertex))
+            .filter_map(|(_, vertex)| vertex_distance(vertex, coords))
             .reduce(f64::min)
-            .unwrap_or(1.0)
     }
 
     /// Attempt an insertion, and if Level 3 validation fails, roll back and try a
@@ -3714,6 +3706,31 @@ mod tests {
             .unwrap();
         let tolerance = tri.estimate_duplicate_coordinate_tolerance(&positive, None);
         assert_relative_eq!(tolerance, DUPLICATE_RELATIVE_TOLERANCE);
+
+        // A distance outside the finite range cannot displace the finite
+        // 3-4-5 edge. Its squared length alone would overflow.
+        let overflowing = [f64::MAX; D];
+        tri.tds
+            .insert_vertex_with_mapping(vertex!(overflowing).unwrap())
+            .unwrap();
+        tri.tds
+            .insert_vertex_with_mapping(vertex!(reference).unwrap())
+            .unwrap();
+        assert_relative_eq!(
+            tri.nearest_vertex_distance(&origin, None).unwrap(),
+            5.0e200,
+            max_relative = 1.0e-14
+        );
+        let tiny = f64::from_bits(1);
+        tri.tds
+            .insert_vertex_with_mapping(vertex!(coords_with_first::<D>(tiny)).unwrap())
+            .unwrap();
+        assert_eq!(
+            tri.nearest_vertex_distance(&origin, None)
+                .unwrap()
+                .to_bits(),
+            tiny.to_bits()
+        );
     }
 
     fn duplicate_coordinate_tolerance_scales_down_for_small_features<const D: usize>() {

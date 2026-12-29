@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::iter::repeat_n;
+
 use super::{
     FacetHandle, FastHashSet, FlipContext, FlipContextError, FlipError, FlipPredicateError,
     FlipPredicateOperation, GlobalTopologyModelAdapter, Key, LastAppliedFlip,
@@ -22,7 +24,7 @@ pub(super) fn orient_replacement_simplices<U, V, const D: usize>(
     periodic_offsets: &mut [Option<PeriodicOffsetBuffer<D>>],
     external_facets: &[FacetHandle],
 ) -> Result<(), FlipError> {
-    let mut flips = SmallBuffer::from_elem(None, simplices.len());
+    let mut flips = SmallBuffer::from_iter(repeat_n(None, simplices.len()));
     if periodic_offsets.len() != simplices.len() {
         return Err(FlipContextError::ReplacementPeriodicOffsetCountMismatch {
             simplex_count: simplices.len(),
@@ -207,7 +209,7 @@ pub(super) fn replacement_simplex_periodic_offsets<U, V, const D: usize>(
     if !replacement_sources_use_periodic_offsets(tds, &source_simplices)?
         && newly_inserted_vertex.is_none()
     {
-        return Ok(SmallBuffer::from_elem(None, simplices.len()));
+        return Ok(repeat_n(None, simplices.len()).collect());
     }
 
     let target_simplex_key = *removed_simplices
@@ -1516,7 +1518,7 @@ mod tests {
                 #[test]
                 fn [<test_set_flip_assignment_rejects_conflicts_and_invalid_indices_ $dim d>]() {
                     let mut assignments: SmallBuffer<Option<bool>, MAX_PRACTICAL_DIMENSION_SIZE> =
-                        SmallBuffer::from_elem(None, 1);
+                        SmallBuffer::from([None]);
 
                     assert!(set_flip_assignment(&mut assignments, 0, true).unwrap());
                     assert_eq!(assignments[0], Some(true));

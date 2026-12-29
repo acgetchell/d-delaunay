@@ -27,12 +27,12 @@ classifiers = [
 # Project dependencies
 dependencies = [
     "packaging>=26.3",
-    "research-repo-tools==0.3.7",
+    "research-repo-tools==0.3.8",
 ]
 
 [project.optional-dependencies]
 notebooks = [
-    "research-repo-tools[notebooks,python-tools]==0.3.7",
+    "research-repo-tools[notebooks,python-tools]==0.3.8",
 ]
 
 [project.urls]
@@ -278,10 +278,10 @@ build = [
     "setuptools==84.2.1",
     "wheel==0.48.0",
 ]
-tooling = [ "research-repo-tools[python-tools]==0.3.7" ]
+tooling = [ "research-repo-tools[python-tools]==0.3.8" ]
 dev = [
     { include-group = "tooling" },
-    "research-repo-tools[python-tools,semgrep]==0.3.7",
+    "research-repo-tools[python-tools,semgrep]==0.3.8",
     "actionlint-py>=1.7.12.25",
     "pyyaml>=6.0.3",
     "shellcheck-py>=0.11.0.1",
@@ -289,7 +289,7 @@ dev = [
     "yamllint>=1.38.0",
 ]
 notebooks = [
-    "research-repo-tools[notebooks,python-tools]==0.3.7",
+    "research-repo-tools[notebooks,python-tools]==0.3.8",
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.4",
     "matplotlib>=3.11.2",
@@ -309,7 +309,7 @@ override-dependencies = [
     "jsonschema==4.26.0",
     "mcp==1.30.0",
     "tomli==2.5.0",
-    "wcmatch==11.2",
+    "wcmatch==13.0.2",
 ]
 
 [tool.uv.dependency-groups]
@@ -331,12 +331,18 @@ inherit-python = true
 inherit-python-tools = true
 inherit-rust = true
 inherit-rust-msrv = true
+rust-msrv-projects = [ "checkpoint-fixture" ]
+
+[[tool.research-repo-tools.toolchain.supplier-workflows]]
+path = ".github/workflows/dependabot-auto-merge.yml"
+job = "approve-and-enable-auto-merge"
+reusable = "dependabot-approve.yml"
 
 [tool.research-repo-tools.toolchain.binaries]
-dprint = "0.67.1"
+dprint = "0.67.2"
 gitleaks = "8.30.1"
-osv-scanner = "2.8.0"
-rumdl = "0.4.2"
+osv-scanner = "2.8.1"
+rumdl = "0.4.4"
 
 [tool.research-repo-tools.toolchain.cargo]
 cargo-audit = "0.23.0"

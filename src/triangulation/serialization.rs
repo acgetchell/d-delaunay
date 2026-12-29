@@ -7,6 +7,8 @@
 //! not portable; keys and incidence are rebuilt from UUIDs. Untrusted metadata
 //! never supplies a high-dimensional PL-link proof.
 
+#![forbid(unsafe_code)]
+
 use crate::core::tds::{MAX_CBOR_PAYLOAD_DEPTH, RawTdsSnapshot, Tds, ValidatedTdsSerialization};
 use crate::core::traits::data_type::{DataDeserialize, DataSerialize};
 use crate::geometry::kernel::Kernel;

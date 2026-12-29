@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tomllib
 from dataclasses import replace
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -104,8 +105,15 @@ def gh_main() -> None:
     # That launch uses an isolated interpreter without project or user configuration.
     bootstrap = next(record["args"] for record in observations if record["args"][:2] == ["run", "--no-config"])
     assert bootstrap[:8] == ["run", "--no-config", "--no-project", "--isolated", "--python", ">=3.11,<4", "python", "-I"]
-    # Both the exact-pin check and the installed release runtime probe uv.
-    assert sum(record["args"] == ["--version"] for record in observations) >= 2
+    # CLI help exits at argument parsing. Real release operations also probe uv in test_release_tag.
+    assert any(record["args"] == ["--version"] for record in observations)
+    controller = next(record["args"] for record in observations if record["args"][:3] == ["run", "--locked", "--active"])
+    launch = controller[controller.index("python") :]
+    assert launch[:4] == ["python", "-I", "-m", "research_repo_tools"]
+    if recipe == "tag":
+        assert launch[4:7] == ["changelog", "tag", "--isolated-runtime"]
+    else:
+        assert launch[4:6] == ["release", "--isolated-runtime"]
     for record in observations:
         if record["args"] == ["--version"] or record["args"][:3] == ["run", "--locked", "--active"]:
             paths = [Path(entry) for entry in record["path"]]
@@ -168,15 +176,14 @@ def release_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         prerelease=False,
         title=TAG,
         body=changelog.notes(POLICY, TAG)[0],
-        assets=((f"delaunay-{TAG}-criterion-baseline.tar.gz", 7, 100, "digest"),),
-        asset_states=((7, "uploaded"),),
+        asset_records=(release_assets.ReleaseAsset(f"delaunay-{TAG}-criterion-baseline.tar.gz", 7, 100, "b" * 64, "uploaded"),),
     )
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
 
     def published(root: Path, *, packages: tuple[str, ...] | None = None) -> tuple[dependency_provenance.DependencyIdentity, ...]:
         assert root == ROOT
         assert packages == ("research-repo-tools",)
-        return (dependency_provenance.DependencyIdentity("research-repo-tools", "0.3.7", "https://pypi.org/simple"),)
+        return (dependency_provenance.DependencyIdentity("research-repo-tools", version("research-repo-tools"), "https://pypi.org/simple"),)
 
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", published)
     return {"event": event, "path": event_file, "checks": checks, "release": release}
@@ -215,7 +222,7 @@ def test_wrong_release_identity_or_missing_asset_blocks_gate(release_event: dict
         monkeypatch.setattr(
             release_publishing,
             "lookup_release",
-            lambda *_args: replace(release_event["release"], assets=(), asset_states=()),
+            lambda *_args: replace(release_event["release"], asset_records=()),
         )
     else:
         release_event["event"]["release"][mismatch] = True
@@ -384,8 +391,10 @@ def test_registry_verification_binds_checksum_to_uploaded_crate(
     observed = release_publishing.lookup_release(ROOT, "acgetchell/delaunay", TAG)
     release = replace(
         observed,
-        assets=(*observed.assets, (f"delaunay-{VERSION}.crate", 8, 99, "c" * 64)),
-        asset_states=(*observed.asset_states, (8, "new" if failure == "incomplete crate" else "uploaded")),
+        asset_records=(
+            *observed.asset_records,
+            release_assets.ReleaseAsset(f"delaunay-{VERSION}.crate", 8, 99, "c" * 64, "starter" if failure == "incomplete crate" else "uploaded"),
+        ),
     )
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_: release)
 

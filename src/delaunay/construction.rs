@@ -2483,15 +2483,15 @@ pub(crate) struct PreprocessVertices<U, const D: usize> {
 
 impl<U, const D: usize> fmt::Debug for PreprocessVertices<U, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lengths = self
+            .fallbacks
+            .iter()
+            .map(|order| order.as_ref().map(Vec::len));
         f.debug_struct("PreprocessVertices")
             .field("primary_len", &self.primary.as_ref().map(Vec::len))
-            .field(
-                "fallback_lens",
-                &self
-                    .fallbacks
-                    .each_ref()
-                    .map(|order| order.as_ref().map(Vec::len)),
-            )
+            .field_with("fallback_lens", |f| {
+                f.debug_list().entries(lengths).finish()
+            })
             .field("has_grid_cell_size", &self.grid_cell_size.is_some())
             .finish()
     }
@@ -7661,6 +7661,13 @@ mod tests {
                 terminal
             );
         }
+    }
+
+    #[test]
+    fn preprocessing_debug_preserves_missing_fallback_slots() {
+        let (_, mut preprocessed) = preprocess_retry_fixture();
+        preprocessed.fallbacks[0] = None;
+        assert!(format!("{preprocessed:?}").contains("fallback_lens: [None, Some(3)]"));
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //! over. Mutation-heavy insertion and repair orchestration remain implemented
 //! with the triangulation type until they can be split into narrower modules.
 
+#![forbid(unsafe_code)]
+
 use crate::core::algorithms::flips::DelaunayRepairError;
 use crate::core::algorithms::insertion::{
     CavityFillingError, DelaunayRepairFailureContext, HullExtensionReason, InsertionError,

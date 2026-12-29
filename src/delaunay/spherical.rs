@@ -29,6 +29,7 @@
 
 use std::fmt;
 
+use la_stack::{LaError, norm_factors};
 use thiserror::Error;
 
 use crate::builder::DelaunayTriangulationBuilder;
@@ -639,12 +640,21 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
                     },
                 );
             }
-            let norm_over_radius = scaled_norm_over_radius(point.coords(), self.radius);
+            let factors = norm_factors(point.coords()).map_err(|source| {
+                SphericalDelaunayValidationError::PointNorm {
+                    point_index,
+                    source: Box::new(source),
+                }
+            })?;
+            // Compare near unity without forming a possibly overflowing length.
+            // Underflow of scale/radius already puts the point far outside tolerance.
+            let norm_over_radius =
+                factors.map_or(0.0, |f| (f.scale() / self.radius) * f.scaled_norm());
             if (norm_over_radius - 1.0).abs() > 1.0e-12 {
                 return Err(SphericalDelaunayValidationError::PointNotOnSphere {
                     point_index,
                     radius: self.radius,
-                    norm: scaled_euclidean_norm(point.coords()),
+                    norm: factors.map_or(0.0, |f| f.scale() * f.scaled_norm()),
                 });
             }
         }
@@ -1443,33 +1453,6 @@ fn synthetic_topology_coordinates<const D: usize>(
     Ok(coords)
 }
 
-/// Computes `||coords|| / radius` without squaring very large radii.
-/// This spherical ratio can be finite when the unscaled norm is not. Stable
-/// const generics cannot express its arbitrary `D + 1` ambient length as the
-/// vector's const parameter, so this geometry-specific scaled reduction remains
-/// separate from distance queries through `la_stack::Vector::norm`.
-fn scaled_norm_over_radius(coords: &[f64], radius: f64) -> f64 {
-    let max_abs = coords
-        .iter()
-        .fold(0.0_f64, |max_abs, &coord| max_abs.max(coord.abs()));
-    if max_abs == 0.0 {
-        return 0.0;
-    }
-    let scaled_norm = coords
-        .iter()
-        .fold(0.0, |acc, &coord| {
-            let scaled = coord / max_abs;
-            scaled.mul_add(scaled, acc)
-        })
-        .sqrt();
-    (max_abs / radius) * scaled_norm
-}
-
-/// Computes a best-effort Euclidean norm for validation diagnostics.
-fn scaled_euclidean_norm(coords: &[f64]) -> f64 {
-    scaled_norm_over_radius(coords, 1.0)
-}
-
 /// Wraps TDS invariant failures from the synthetic topology bridge.
 fn intrinsic_tds_error(source: TdsError) -> SphericalDelaunayValidationError {
     intrinsic_error(InvariantError::Tds { source })
@@ -1768,6 +1751,18 @@ pub enum SphericalDelaunayValidationError {
         expected: usize,
         /// Actual ambient coordinate count.
         actual: usize,
+    },
+
+    /// The numerical backend rejected a stored point's coordinates.
+    #[error("spherical point {point_index} norm calculation failed: {source}")]
+    PointNorm {
+        /// Zero-based point index.
+        point_index: usize,
+        /// Typed numerical failure, including the input coordinate index.
+        /// Boxing this rare failure keeps the validation error aligned to
+        /// 8 bytes instead of 16 on 64-bit Arm (120 bytes instead of 128).
+        #[source]
+        source: Box<LaError>,
     },
 
     /// A stored point is not on the configured sphere.
@@ -2241,6 +2236,22 @@ mod tests {
             }) if expected.to_bits() == 1.0_f64.to_bits()
                 && actual.to_bits() == 2.0_f64.to_bits()
         );
+    }
+
+    #[test]
+    fn level3_accepts_subnormal_radius_without_norm_underflow() {
+        let radius = f64::MIN_POSITIVE / 2.0;
+        let points = tetrahedron_boundary_points_with_radius(radius);
+        let triangulation = SphericalDelaunayTriangulation::<2> {
+            simplices: tetrahedron_boundary_simplices(points.len()),
+            points,
+            radius,
+            construction_provenance: SphericalConstructionProvenance::Unproven,
+        };
+
+        triangulation
+            .validate_topology()
+            .expect("the ratio stays near one even when squared coordinates underflow");
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! These aliases encode the small-buffer capacities expected by common topology
 //! relationships such as facets, neighbors, simplices, and vertex incidence.
 
+#![forbid(unsafe_code)]
+
 use super::{
     FacetIndex, FastHashMap, FastHashSet, MAX_PRACTICAL_DIMENSION_SIZE, NeighborBuffer,
     SimplexVertexKeyBuffer, SmallBuffer,

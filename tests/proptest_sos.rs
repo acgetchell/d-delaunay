@@ -145,7 +145,7 @@ macro_rules! gen_sos_tests {
 
                 /// `SoS` orientation is translation-invariant for degenerate points.
                 ///
-                /// The offset uses integers (not arbitrary f64) because SoS
+                /// The offset uses integers because `SoS`
                 /// translation invariance relies on the "1" column cancelling
                 /// the shift *exactly*. Non-integer f64 offsets can change the
                 /// represented input before the exact symbolic expansion.

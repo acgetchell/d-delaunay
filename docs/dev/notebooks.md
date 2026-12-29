@@ -50,6 +50,8 @@ This command uses shared notebook structure/output checks, native Ruff and ty
 notebook support, advice, and the configured lowercase kebab-case ID pattern. It does
 not extract cells into temporary Python files or execute them.
 
+`just notebook-setup` runs RRT from an isolated tooling environment so it can
+sync the project's locked dependencies and register its local kernel.
 `just notebook` launches shared JupyterLab with declared caches under
 `target/notebooks/jupyter`. `just notebook-reset-from-git` explicitly applies the
 shared reset from the index and removes configured scratch/checkpoints; an

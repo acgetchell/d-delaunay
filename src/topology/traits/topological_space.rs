@@ -6,6 +6,8 @@
 //! Topology-specific behavior is delegated through the internal
 //! `global_topology_model` adapter layer.
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 
 use crate::core::{facet::FacetError, tds::TdsError};

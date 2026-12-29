@@ -16,14 +16,15 @@
 
 #![forbid(unsafe_code)]
 
-use la_stack::BigRational;
 use thiserror::Error;
 
 use crate::construction::default_duplicate_tolerance;
 use crate::core::algorithms::insertion::{
     CavityFillingError, InitialSimplexConstructionError, InsertionError,
 };
-use crate::core::collections::{SimplexVertexKeyBuffer, spatial_hash_grid::HashGridIndex};
+use crate::core::collections::{
+    SimplexVertexKeyBuffer, SmallBuffer, spatial_hash_grid::HashGridIndex,
+};
 use crate::core::operations::{
     DelaunayInsertionState, InsertionOutcome, InsertionResult, InsertionStatistics,
 };
@@ -36,6 +37,9 @@ use crate::core::vertex::Vertex;
 use crate::delaunay_model::{DelaunayTriangulation, EuclideanDelaunayReportDomain};
 use crate::draft::DelaunayTriangulationDraft;
 use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
+use crate::geometry::matrix::{
+    BigRational, DeterminantSign, LaError, RationalMatrix, RationalVector,
+};
 use crate::geometry::traits::coordinate::CoordinateValues;
 use crate::refinement::RefinementError;
 use crate::repair::DelaunayCheckPolicy;
@@ -202,38 +206,46 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
             })
     }
 
-    /// A dependent prefix cannot be completed by adding one point per remaining
-    /// slot. Reduce homogeneous coordinates exactly so near dependence is allowed.
-    fn independent_prefix(&self) -> bool {
-        let mut basis: Vec<(usize, Vec<BigRational>)> =
-            Vec::with_capacity(self.vertex_keys.len() + 1);
-        for (_, vertex) in self.tds.vertices() {
-            let coords = vertex.point().coords();
-            let Some(mut row) = coords
-                .iter()
-                .copied()
-                .map(BigRational::from_float)
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            row.push(BigRational::ONE);
-            for (pivot, vector) in &basis {
-                let factor = row[*pivot].clone();
-                for (entry, coefficient) in row.iter_mut().zip(vector) {
-                    *entry -= &factor * coefficient;
-                }
-            }
-            let Some(pivot) = row.iter().position(|value| *value != BigRational::ZERO) else {
-                return false;
-            };
-            let scale = row[pivot].clone();
-            for entry in &mut row {
-                *entry /= &scale;
-            }
-            basis.push((pivot, row));
-        }
-        true
+    /// A prefix is affinely independent iff its edge Gram determinant is
+    /// positive. Convert before subtracting so even a subnormal height survives.
+    /// Identity padding leaves the determinant unchanged at every prefix size.
+    fn independent_prefix(&self) -> Result<bool, LaError> {
+        let mut points = self.tds.vertices().map(|(_, vertex)| {
+            vertex.point().coords().map(|value| {
+                BigRational::from_float(value).expect("validated Point coordinates are finite")
+            })
+        });
+        let Some(origin) = points.next() else {
+            return Ok(true);
+        };
+        let edges = points
+            .map(|point| RationalVector::<D>::try_from_fn(|i| &point[i] - &origin[i]))
+            .collect::<Result<SmallBuffer<_, D>, _>>()?;
+        let gram = RationalMatrix::<D>::try_from_fn(|i, j| match (edges.get(i), edges.get(j)) {
+            (Some(left), Some(right)) => left.dot(right),
+            _ if i == j => BigRational::ONE,
+            _ => BigRational::ZERO,
+        })?;
+        Ok(gram.det_sign() == DeterminantSign::Positive)
+    }
+
+    /// Only proven dependence permits a degeneracy retry.
+    fn check_prefix(&self) -> Result<(), InsertionError> {
+        let reason = match self.independent_prefix() {
+            Ok(true) => return Ok(()),
+            Ok(false) => InitialSimplexConstructionError::GeometricDegeneracy {
+                message: format!(
+                    "affinely dependent bootstrap prefix of {} vertices in {D}D",
+                    self.tds.number_of_vertices()
+                ),
+            },
+            Err(source) => InitialSimplexConstructionError::OrientationPredicate {
+                source: source.into(),
+            },
+        };
+        Err(InsertionError::CavityFilling {
+            reason: CavityFillingError::InitialSimplexConstruction { reason },
+        })
     }
 
     /// Inserts one bootstrap vertex without constructing a higher-layer owner.
@@ -262,18 +274,8 @@ impl<K, U, V, const D: usize> DelaunayBootstrapWorkspace<K, U, V, D> {
 
         // A distinct pair is independent. The final vertex goes through the
         // normal full-dimensional predicate and publication checks.
-        if (2..D).contains(&self.vertex_keys.len()) && !self.independent_prefix() {
-            return Err(InsertionError::CavityFilling {
-                reason: CavityFillingError::InitialSimplexConstruction {
-                    reason: InitialSimplexConstructionError::GeometricDegeneracy {
-                        message: format!(
-                            "affinely dependent bootstrap prefix of {} vertices in {D}D",
-                            self.vertex_keys.len() + 1
-                        ),
-                    },
-                },
-            }
-            .into());
+        if (2..D).contains(&self.vertex_keys.len()) {
+            self.check_prefix()?;
         }
 
         let hint = if self.vertex_keys.len() + 1 == D + 1 {
@@ -1510,6 +1512,29 @@ mod tests {
         assert_eq!(tri.vertex(origin).unwrap().point().coords(), &[0.0; 3]);
         assert_eq!(tri.vertex(unit).unwrap().point().coords(), &[1.0, 0.0, 0.0]);
         tri.validate().unwrap();
+    }
+
+    #[test]
+    fn bootstrap_accepts_independent_prefix_when_squared_height_underflows() {
+        // The Gram determinant for (1,0,0) and (2,h,0) is h². Even the
+        // smallest positive binary64 height gives a strictly positive result.
+        let h = f64::from_bits(1);
+        let mut builder: DelaunayIncrementalBuilder<_, (), (), 3> =
+            DelaunayIncrementalBuilder::new();
+        builder
+            .insert_vertex(vertex![0.0, 0.0, 0.0].unwrap())
+            .unwrap();
+        builder
+            .insert_vertex(vertex![1.0, 0.0, 0.0].unwrap())
+            .unwrap();
+        let key = builder
+            .insert_vertex(vertex![2.0, h, 0.0].unwrap())
+            .unwrap();
+        assert_eq!(builder.number_of_vertices(), 3);
+        assert_eq!(
+            builder.vertex(key).unwrap().point().coords()[1].to_bits(),
+            1
+        );
     }
 
     #[test]

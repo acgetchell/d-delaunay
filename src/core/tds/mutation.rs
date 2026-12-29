@@ -1,5 +1,7 @@
 //! Mutation and repair operations for the triangulation data structure.
 
+#![forbid(unsafe_code)]
+
 use super::errors::{
     EntityKind, NeighborValidationError, TdsConstructionError, TdsError, TdsMutationError,
     TriangulationConstructionState,
