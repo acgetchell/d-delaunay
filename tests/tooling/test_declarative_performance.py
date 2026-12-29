@@ -173,18 +173,70 @@ def test_actual_declarations_preserve_scientific_counts_and_release_membership()
     assert benchmark_utils._sampling_policy(tuple(counts)).sampling == topology.current.policy.sampling
     profiling = load_measurement(ROOT, "tooling/profiling-inputs.toml")
     assert isinstance(profiling, measurement.MeasurementConfig)
-    for config in (plan.measurement, topology.measurement, profiling):
+    adapter = "tooling/python/ci/release_build_policy.py"
+    assert adapter in plan.harness
+    assert dict(plan.measurement.probes)["build-policy"] == ("python", "-I", adapter)
+    for config in (topology.measurement, profiling):
         assert dict(config.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
 
 
-def test_cargo_fingerprint_tracks_build_overrides_but_excludes_credentials(tmp_path: Path) -> None:
+def test_release_build_policy_compares_v085_with_uninstrumented_rust_1101(tmp_path: Path) -> None:
+    """Reproduce the v0.8.5 comparison without fetching tags or timing benchmarks."""
+    suites = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
+    assert isinstance(suites, SuiteMeasurementPlan)
+    plan = suites.suites[0].measurement
+    probe = dict(plan.measurement.probes)["build-policy"]
+    for path in plan.harness:
+        if path.endswith(".py"):
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, tmp_path / path)
+
+    def policy(manifest: bytes, environment: dict[str, str]) -> str:
+        (tmp_path / "Cargo.toml").write_bytes(manifest)
+        return run_command(probe[0], probe[1:], cwd=tmp_path, env=os.environ | environment).stdout
+
+    current = (ROOT / "Cargo.toml").read_bytes()
+    previous = tomllib.loads(current.decode("utf-8"))
+    assert previous["features"].pop("count-calls") == []
+    for profile in ("dev", "release"):
+        assert previous["profile"].pop(profile) == {"trim-paths": "all"}
+    baseline = tomli_w.dumps(previous).encode()
+    before = policy(baseline, dict(plan.baseline.environment))
+    settings = dict(plan.current.environment)
+    assert policy(current, settings) == before
+    assert json.loads(before)["schema"] == "delaunay/release-build-policy/v1"
+    for phase in (plan.baseline, plan.current):
+        assert dict(phase.environment)["CARGO_PROFILE_PERF_TRIM_PATHS"] == "all"
+        assert isinstance(phase.policy, DiscoveryPolicy)
+        for command in (phase.command, phase.gate, *(suite.command for suite in phase.policy.discovery.suites)):
+            assert command[command.index("--profile") + 1] == "perf"
+            assert not any(arg.startswith(("--all-features", "--features", "-F", "--config")) for arg in command)
+    for trimming in ("none", "diagnostics"):
+        unaligned = settings | {"CARGO_PROFILE_PERF_TRIM_PATHS": trimming}
+        assert policy(baseline, unaligned) != policy(current, unaligned)
+    altered = tomllib.loads(current.decode("utf-8"))
+    altered["profile"]["perf"]["lto"] = "fat"
+    assert policy(tomli_w.dumps(altered).encode(), settings) != before
+    instrumented = tomllib.loads(current.decode("utf-8"))
+    instrumented["features"]["default"] = ["count-calls"]
+    assert policy(tomli_w.dumps(instrumented).encode(), settings) != before
+    assert policy(current, settings | {"RUSTFLAGS": "-Copt-level=1"}) != before
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo/config.toml").write_text('[build]\nrustflags = ["-Copt-level=2"]\n', encoding="utf-8")
+    assert policy(current, settings) != before
+
+
+@pytest.mark.parametrize("suite", ["release-signal", "topology"])
+def test_cargo_fingerprint_tracks_build_overrides_but_excludes_credentials(tmp_path: Path, suite: str) -> None:
     """Use the declared probe and check sensitivity without persisting raw flags."""
-    plan = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
-    assert isinstance(plan, SuiteMeasurementPlan)
-    probe = dict(plan.suites[0].measurement.measurement.probes)["build-policy"]
+    plan = load_measurement(ROOT, f"tooling/measurement-{suite}.toml")
+    if isinstance(plan, SuiteMeasurementPlan):
+        plan = plan.suites[0].measurement
+    assert isinstance(plan, CompleteMeasurementPlan)
+    probe = dict(plan.measurement.probes)["build-policy"]
 
     def fingerprint(settings: dict[str, str]) -> str:
-        observed = run_command(probe[0], probe[1:], cwd=ROOT, env=os.environ | settings).stdout
+        observed = run_command(probe[0], probe[1:], cwd=ROOT, env=os.environ | dict(plan.current.environment) | settings).stdout
         assert "fixture-credential" not in observed
         assert "CARGO_REGISTRY_TOKEN" not in observed
         assert "-Cdebug-assertions" not in observed
@@ -200,8 +252,12 @@ def test_cargo_fingerprint_tracks_build_overrides_but_excludes_credentials(tmp_p
     }
     baseline = fingerprint(flags)
     record = json.loads(baseline)
-    assert set(record) == {"schema", "manifest_sha256", "configuration_sha256", "environment_sha256"}
-    assert record["schema"] == "research-repo-tools/cargo-build-fingerprint/v1"
+    if suite == "release-signal":
+        assert set(record) == {"schema", "compatible_manifest_sha256", "configuration_sha256", "environment_sha256"}
+        assert record["schema"] == "delaunay/release-build-policy/v1"
+    else:
+        assert set(record) == {"schema", "manifest_sha256", "configuration_sha256", "environment_sha256"}
+        assert record["schema"] == "research-repo-tools/cargo-build-fingerprint/v1"
     assert fingerprint(flags | {"CARGO_REGISTRY_TOKEN": "fixture-credential"}) == baseline
     for changed in ({"RUSTFLAGS": "-Cdebug-assertions=on"}, {"CARGO_PROFILE_PERF_LTO": "fat"}):
         assert json.loads(fingerprint(flags | changed))["environment_sha256"] != record["environment_sha256"]

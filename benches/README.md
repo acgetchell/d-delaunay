@@ -42,6 +42,14 @@ unexpected IDs. Each phase executes its own correctness gate before either
 phase is timed. The native command also saves `retained`; its benchmark,
 estimate, sample and Tukey bytes must equal the fresh files.
 
+For the v0.8.5 comparison, both phases set `CARGO_PROFILE_PERF_TRIM_PATHS=all`
+and use the default feature set. The [release probe](../tooling/python/ci/release_build_policy.py)
+recognizes two exact RRT manifest fingerprints. They differ only in the
+disabled `count-calls` feature and the `dev` and `release` path-trimming defaults.
+The comparison records both fingerprints, and each source export retains
+its own manifest identity. Compiler, environment and configuration checks
+still apply. Any other manifest policy requires an exact match.
+
 ## Release Comparison Artifacts
 
 | Path | Owner / role |

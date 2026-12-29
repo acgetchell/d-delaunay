@@ -18,7 +18,7 @@ harness-mode = "common"
 backend = "export"
 minimum-release = "v0.8.2"
 sources = [ "src/**/*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml" ]
-harness = [ "benches/ci_performance_suite.rs", "benches/circumsphere_containment.rs", "benches/locate.rs", "benches/common/bench_utils.rs", "benches/common/flip_fixtures.rs", "benches/common/flip_workflows.rs", ".cargo/config.toml" ]
+harness = [ "benches/ci_performance_suite.rs", "benches/circumsphere_containment.rs", "benches/locate.rs", "benches/common/bench_utils.rs", "benches/common/flip_fixtures.rs", "benches/common/flip_workflows.rs", ".cargo/config.toml", "tooling/python/ci/release_build_policy.py" ]
 workloads = [ "benches/ci_performance_suite.rs", "benches/circumsphere_containment.rs", "benches/locate.rs", "benches/common/flip_fixtures.rs" ]
 raw-files = [ "tukey.json" ]
 saved-sample = "retained"
@@ -37,14 +37,14 @@ profile = "perf"
 [suites.measurement.probes]
 cargo = [ "cargo", "--version" ]
 rustc = [ "rustc", "--version", "--verbose" ]
-build-policy = [ "research-repo-tools", "performance", "cargo-fingerprint" ]
+build-policy = [ "python", "-I", "tooling/python/ci/release_build_policy.py" ]
 
 criterion = [ "python", "-c", "import json,tomllib; from pathlib import Path; d=tomllib.loads(Path('Cargo.lock').read_text(encoding='utf-8')); print(json.dumps([p for p in d['package'] if p['name']=='criterion'],sort_keys=True))" ]
 
 [suites.measurement.phases.baseline]
 command = [ "cargo", "bench", "--locked", "--profile", "perf", "--bench", "ci_performance_suite", "--bench", "circumsphere_containment", "--bench", "locate", "--", "--save-baseline=retained", "--noplot" ]
 gate = [ "cargo", "bench", "--locked", "--profile", "perf", "--bench", "ci_performance_suite", "--bench", "circumsphere_containment", "--bench", "locate", "--", "--test" ]
-environment = { CRITERION_HOME = "target/criterion", CARGO_TARGET_DIR = "target", CARGO_INCREMENTAL = "0" }
+environment = { CRITERION_HOME = "target/criterion", CARGO_TARGET_DIR = "target", CARGO_INCREMENTAL = "0", CARGO_PROFILE_PERF_TRIM_PATHS = "all" }
 
 [suites.measurement.phases.baseline.sample-counts]
 "2d/insphere" = 100
@@ -242,7 +242,7 @@ timeout = 1800
 [suites.measurement.phases.current]
 command = [ "cargo", "bench", "--locked", "--profile", "perf", "--bench", "ci_performance_suite", "--bench", "circumsphere_containment", "--bench", "locate", "--", "--save-baseline=retained", "--noplot" ]
 gate = [ "cargo", "bench", "--locked", "--profile", "perf", "--bench", "ci_performance_suite", "--bench", "circumsphere_containment", "--bench", "locate", "--", "--test" ]
-environment = { CRITERION_HOME = "target/criterion", CARGO_TARGET_DIR = "target", CARGO_INCREMENTAL = "0" }
+environment = { CRITERION_HOME = "target/criterion", CARGO_TARGET_DIR = "target", CARGO_INCREMENTAL = "0", CARGO_PROFILE_PERF_TRIM_PATHS = "all" }
 
 [suites.measurement.phases.current.sample-counts]
 "2d/insphere" = 100

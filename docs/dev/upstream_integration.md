@@ -117,6 +117,13 @@ selects the README rows, medians and ratios. Keep complete confidence
 intervals and the union of both inventories. Suppress ratios for incompatible
 hosts, workloads, compilers or separate hosted sessions.
 
+- **Release comparison.** RRT 0.3.8 fingerprints all Cargo features and
+  profiles. For the v0.8.5 baseline, the [common harness](../../benches/README.md#how-the-workflow-fits-together)
+  sets identical `perf` path trimming and compares the two reviewed manifest
+  policies through [a release probe](../../tooling/python/ci/release_build_policy.py).
+  Once v0.8.6 is the baseline and both fingerprints match, remove that probe
+  from the harness and restore the direct RRT command. Check both phases with
+  `just performance-local` before retiring the regression fixture.
 - **Single checkout.** The paired command would measure twice. Compose RRT's
   public APIs for one run, preserving named baselines and construction counters.
   RRT's `performance cargo-fingerprint` probe tracks build settings throughout

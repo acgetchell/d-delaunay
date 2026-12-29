@@ -33,8 +33,9 @@ Semgrep scan budgets and Python tool pins. See the
 | [`performance-report.toml`](performance-report.toml) | Current report, archive paths and initialization checks |
 | [`performance-publication.toml`](performance-publication.toml) | README rows, timing statistic, comparison ratios and CSV output |
 
-Profiling and measurement use `research-repo-tools performance cargo-fingerprint`
-to record build inputs without exposing raw values. See
+Profiling and measurement use RRT's Cargo fingerprint to record build inputs
+without exposing raw values. The [release probe](python/ci/release_build_policy.py)
+compares the two exact policies for the v0.8.5 transition. See
 [benchmark evidence](../docs/dev/upstream_integration.md#benchmark-evidence)
 for single-checkout runs and historical archives.
 

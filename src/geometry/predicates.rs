@@ -1801,6 +1801,32 @@ mod tests {
     }
 
     #[test]
+    fn insphere_distance_uses_absolute_chart_when_translation_overflows() {
+        // The first edge spans a diameter of 2e308. The other vertices
+        // sit on the same sphere centered at the origin. A positive
+        // query near the far pole overflows when translated by the first.
+        fn check<const D: usize>() {
+            let axis = |i, value| {
+                Point::<D>::try_new(from_fn(|j| if i == j { value } else { 0.0 })).unwrap()
+            };
+            let simplex: Vec<_> = once(axis(0, -1.0e308))
+                .chain((0..D).map(|i| axis(i, 1.0e308)))
+                .collect();
+            for (x, expected) in [
+                (9.0e307, InSphere::INSIDE),
+                (1.0e308, InSphere::BOUNDARY),
+                (1.1e308, InSphere::OUTSIDE),
+            ] {
+                assert_eq!(insphere_distance(&simplex, axis(0, x)), Ok(expected));
+            }
+        }
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
+    }
+
+    #[test]
     fn insphere_distance_accepts_finite_distance_with_overflowing_square() {
         let simplex_points = [
             Point::try_new([0.0, 0.0, 0.0]).unwrap(),

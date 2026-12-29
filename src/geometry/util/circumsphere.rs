@@ -775,6 +775,19 @@ mod tests {
     }
 
     #[test]
+    fn circumradius_is_normal_when_tiny_components_combine() {
+        // The 3-4-5 triangle has radius 5u, even though its center
+        // components are at or below the smallest normal value, 4u.
+        let u = f64::MIN_POSITIVE / 4.0;
+        let points = [[0.0, 0.0], [6.0 * u, 0.0], [0.0, 8.0 * u]]
+            .map(|coords| Point::try_new(coords).unwrap());
+        assert_eq!(
+            circumradius(&points).unwrap().to_bits(),
+            (5.0 * u).to_bits()
+        );
+    }
+
+    #[test]
     fn circumradius_subnormal_midpoint_rounds_ties_to_even() {
         // Scaled 3-4-5 triangles have radii exactly 2.5t and 7.5t.
         for (scale, expected) in [(1, 2), (3, 8)] {

@@ -435,17 +435,19 @@ rules:
     paths:
       include:
         - "/src/**/*.rs"
-    # Rust block comments nest. A bracket in a quoted attribute value
-    # does not end the attribute. Raw strings close with the opening
-    # delimiter's hash count. Consume each complete header token
-    # without backtracking into its contents, then report the first item.
+    # Rust block comments nest. Brackets inside strings and character
+    # literals do not end an attribute. Match a complete character before
+    # falling back to a lifetime's apostrophe. Raw strings close with the
+    # opening delimiter's hash count. Do not backtrack into header tokens.
     pattern-regex: |-
       (?x)\A
       (?(DEFINE)
         (?<block> /\* (?: [^*/]++ | /(?!\*) | \*(?!/) | (?&block) )*+ \*/ )
         (?<raw> r (?<hashes> \#{0,255} ) " (?s:.*?) " \k<hashes> )
+        (?<char> ' (?: [^'\\\r\n] | \\ (?: [nrt0\\'"] | x[[:xdigit:]]{2} | u\{[[:xdigit:]_]++\} ) ) ' )
         (?<attr> \[ (?:
-          [^\[\]"/r]++ | (?&raw) | r | "(?: [^"\\]++ | \\(?s:.) )*+"
+          [^\[\]"'/r]++ | (?&raw) | r | "(?: [^"\\]++ | \\(?s:.) )*+"
+          | (?&char) | '
           | //[^\n]* | (?&block) | /(?![*/]) | (?&attr)
         )*+ \] )
       )
