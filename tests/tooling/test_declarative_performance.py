@@ -180,8 +180,9 @@ def test_actual_declarations_preserve_scientific_counts_and_release_membership()
         assert dict(config.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
 
 
-def test_release_build_policy_compares_v085_with_uninstrumented_rust_1101(tmp_path: Path) -> None:
+def test_release_build_policy_compares_v085_with_uninstrumented_rust_1101(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reproduce the v0.8.5 comparison without fetching tags or timing benchmarks."""
+    monkeypatch.delenv("RUSTFLAGS", raising=False)
     suites = load_measurement(ROOT, "tooling/measurement-release-signal.toml")
     assert isinstance(suites, SuiteMeasurementPlan)
     plan = suites.suites[0].measurement
