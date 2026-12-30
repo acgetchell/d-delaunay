@@ -32,6 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 notebooks = [
+    "pillow>=13.0.0",
     "research-repo-tools[notebooks,python-tools]==0.3.8",
 ]
 
@@ -283,12 +284,14 @@ dev = [
     { include-group = "tooling" },
     "research-repo-tools[python-tools,semgrep]==0.3.8",
     "actionlint-py>=1.7.12.25",
+    "pillow>=13.0.0",
     "pyyaml>=6.0.3",
     "shellcheck-py>=0.11.0.1",
     "shfmt-py>=4.2.0",
     "yamllint>=1.38.0",
 ]
 notebooks = [
+    "pillow>=13.0.0",
     "research-repo-tools[notebooks,python-tools]==0.3.8",
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.4",
@@ -342,21 +345,21 @@ reusable = "dependabot-approve.yml"
 dprint = "0.67.2"
 gitleaks = "8.30.1"
 osv-scanner = "2.8.1"
-rumdl = "0.4.4"
+rumdl = "0.4.5"
 
 [tool.research-repo-tools.toolchain.cargo]
 cargo-audit = "0.23.0"
 cargo-edit = "0.13.14"
 cargo-llvm-cov = "0.9.4"
 cargo-machete = "0.10.1"
-cargo-nextest = "0.9.154"
+cargo-nextest = "0.9.155"
 clippy-sarif = "0.8.0"
 git-cliff = "2.14.2"
 samply = "0.13.1"
 sarif-fmt = "0.8.0"
 taplo-cli = "0.10.0"
 typos-cli = "1.53.0"
-zizmor = "1.33.1"
+zizmor = "1.34.0"
 
 [tool.research-repo-tools.notebooks]
 group = "notebooks"

@@ -46,6 +46,227 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use uuid::Uuid;
 
+#[cfg(not(feature = "bench-logging"))]
+#[path = "../benches/common/benchmark_logging.rs"]
+mod benchmark_logging;
+#[cfg(feature = "bench-logging")]
+use profiling_fixtures::benchmark_logging;
+
+#[cfg(feature = "bench-logging")]
+#[path = "../benches/common/bench_utils.rs"]
+pub mod bench_utils;
+#[cfg(feature = "bench-logging")]
+#[path = "../benches/common/profiling_fixtures.rs"]
+mod profiling_fixtures;
+
+#[cfg(all(feature = "bench-logging", feature = "count-calls"))]
+#[test]
+fn benchmark_logging_keeps_call_profile_seed_silent() {
+    const CHILD: &str = "DELAUNAY_TEST_CALL_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // The call profiler computes this seed before writing its CSV header.
+        let _ = profiling_fixtures::seed_for_case::<2>(24);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "benchmark_logging_keeps_call_profile_seed_silent",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("RUST_LOG", "delaunay::bench::seed=debug")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout} {stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(!stdout.contains("benchmark seed"), "{stdout}");
+    assert!(!stderr.contains("benchmark seed"), "{stderr}");
+}
+
+#[test]
+#[cfg(feature = "bench-logging")]
+fn benchmark_logging_isolates_rss_sample() {
+    use profiling_fixtures::{log_memory_sample, measure_construction_with_memory};
+    use tracing_subscriber::EnvFilter;
+
+    #[cfg(feature = "count-calls")]
+    let mut baseline = None;
+    for filter in ["off", "delaunay::bench::memory=debug", "delaunay=trace"] {
+        let mut reads = 0;
+        #[cfg(feature = "count-calls")]
+        delaunay::call_counts::reset();
+        let sample = measure_construction_with_memory::<2, true>(12, 42, || {
+            reads += 1;
+            reads * 10
+        });
+        benchmark_logging::with_setup_logging(EnvFilter::new(filter), || {
+            log_memory_sample(&sample);
+        });
+        assert_eq!((reads, sample.delta, sample.tds_delta), (3, 20, 10));
+        #[cfg(feature = "count-calls")]
+        {
+            let counts = delaunay::call_counts::take();
+            assert!(counts.iter().any(|(_, _, count)| count > 0));
+            assert_eq!(
+                baseline.get_or_insert_with(|| counts.clone()),
+                &counts,
+                "{filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn benchmark_logging_stops_before_measured_library_work() {
+    let enabled = || {
+        tracing::event_enabled!(
+            target: "delaunay::locate", tracing::Level::TRACE, message, mode
+        )
+    };
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        assert!(!enabled());
+        benchmark_logging::with_setup_logging(
+            tracing_subscriber::EnvFilter::new("delaunay=trace"),
+            || assert!(enabled()),
+        );
+        assert!(!enabled());
+        let unwind = catch_unwind(|| {
+            benchmark_logging::with_setup_logging(benchmark_logging::setup_filter(), || {
+                panic!("setup failed")
+            });
+        });
+        assert!(unwind.is_err());
+        assert!(!enabled());
+    });
+}
+
+#[test]
+fn duplicate_metrics_survive_thread_local_teardown() {
+    use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
+    use std::cell::OnceCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD: &str = "DELAUNAY_TEST_METRICS_TEARDOWN_CHILD";
+    struct BuildOnExit(OnceCell<mpsc::Sender<bool>>);
+    thread_local! {
+        static CLEANUP: BuildOnExit = const { BuildOnExit(OnceCell::new()) };
+    }
+
+    fn build() {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![4.0, 0.0].unwrap(),
+            vertex![0.0, 4.0].unwrap(),
+            vertex![0.25, 0.5].unwrap(),
+            vertex![1.0, 0.5].unwrap(),
+            vertex![0.5, 2.5].unwrap(),
+        ];
+        let dt = DelaunayTriangulationBuilder::new(&vertices)
+            .build()
+            .unwrap();
+        assert_eq!(dt.number_of_vertices(), 6);
+        assert_eq!(dt.number_of_simplices(), 7);
+    }
+
+    impl Drop for BuildOnExit {
+        fn drop(&mut self) {
+            // Never unwind out of a thread-local destructor.
+            let completed = catch_unwind(|| {
+                build();
+                assert!(
+                    Triangulation::<FastKernel<f64>, (), (), 2>::duplicate_detection_metrics()
+                        .is_none()
+                );
+                DuplicateDetectionCollector::default().scope(build);
+            });
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(completed.is_ok());
+            }
+        }
+    }
+
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "duplicate_metrics_survive_thread_local_teardown",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("both teardown orders completed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    for cleanup_first in [false, true] {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Initialize the UUID generator before either destructor is registered.
+            assert!(!vertex![0.0, 0.0].unwrap().uuid().is_nil());
+            if !cleanup_first {
+                build();
+            }
+            CLEANUP.with(|cleanup| cleanup.0.set(sender).unwrap());
+            if cleanup_first {
+                build();
+            }
+        })
+        .join()
+        .unwrap();
+        // join() may return before thread-local destructors finish.
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "cleanup_first={cleanup_first}"
+        );
+    }
+    println!("both teardown orders completed");
+}
+
+#[test]
+fn checked_insphere_reports_contradiction_with_both_witnesses() {
+    use delaunay::prelude::geometry::{
+        InsphereConsistencyError, insphere_distance, robust_insphere, robust_insphere_checked,
+    };
+
+    // For this right triangle the exact squared margin at (1/2, y) is
+    // 1/4 + y * (h - y) > 0 (about 1.75e-14). The approximate center
+    // solve loses precision when it subtracts 1 from the rounded 1 + h².
+    let simplex =
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 0.001]].map(|coords| Point::try_new(coords).unwrap());
+    let query = Point::try_new([0.5, 0.500_500_249_999_92]).unwrap();
+    assert_eq!(robust_insphere(&simplex, &query).unwrap(), InSphere::INSIDE);
+    assert_eq!(
+        insphere_distance(&simplex, query).unwrap(),
+        InSphere::OUTSIDE
+    );
+    let CoordinateConversionError::InsphereInconsistency {
+        source,
+        simplex_points,
+        test_point,
+    } = robust_insphere_checked(&simplex, &query).unwrap_err()
+    else {
+        panic!("expected a typed in-sphere contradiction");
+    };
+    assert_eq!(
+        source,
+        InsphereConsistencyError::DirectContradiction {
+            determinant_result: InSphere::INSIDE,
+            distance_result: InSphere::OUTSIDE,
+        }
+    );
+    assert_eq!(simplex_points, format!("{simplex:?}"));
+    assert_eq!(test_point, format!("{query:?}"));
+}
+
 // Deliberately lacks Copy, Hash, Ord, PartialEq, and Debug.
 #[derive(Clone, Deserialize, Serialize)]
 struct PersistencePayload {
@@ -1835,12 +2056,36 @@ fn regression_issue_668_seed_3291_periodic_move_and_global_validation_agree() {
         include_bytes!("fixtures/periodic_seed_3291/after_final_move.cbor").as_slice(),
     )
     .unwrap();
-    TriangulationBuilder::new(final_tds, RobustKernel::new())
+    // Ignore transient simplex IDs, slot order and common image translations.
+    let connectivity = |mesh: &Triangulation<RobustKernel<f64>, u32, i32, 2>| {
+        let mut cells: Vec<_> = mesh
+            .simplices()
+            .map(|(_, simplex)| {
+                let offsets = simplex.periodic_vertex_offsets().unwrap();
+                let mut slots: Vec<_> = simplex
+                    .vertices()
+                    .iter()
+                    .zip(offsets)
+                    .map(|(&key, offset)| (mesh.vertex(key).unwrap().uuid(), offset.map(i16::from)))
+                    .collect();
+                slots.sort_unstable();
+                let base = slots[0].1;
+                for (_, offset) in &mut slots {
+                    offset[0] -= base[0];
+                    offset[1] -= base[1];
+                }
+                slots
+            })
+            .collect();
+        cells.sort_unstable();
+        cells
+    };
+    let expected = TriangulationBuilder::new(final_tds, RobustKernel::new())
         .global_topology(topology)
         .build()
-        .expect("the exact original final connectivity and offsets must also publish")
-        .validate_realization()
-        .unwrap();
+        .expect("the exact original final connectivity and offsets must also publish");
+    expected.validate_realization().unwrap();
+    assert_eq!(connectivity(&tri), connectivity(&expected));
 }
 
 /// Finds a periodic simplex by exact coordinate bits and lattice offsets.
@@ -2095,7 +2340,7 @@ fn regression_issue_557_initial_simplex_publishes_a_valid_constructed_tds() {
         vertex!([0.0, 0.0, 1.0]).unwrap(),
     ];
 
-    let tds = Triangulation::<RobustKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)
+    let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)
         .expect("the 3D bootstrap should publish a complete TDS");
 
     tds.validate()
@@ -2387,8 +2632,8 @@ fn periodic_traversal_published_owner_report_and_occurrence_queries_agree() {
 }
 
 #[test]
-fn periodic_structure_local_facet_repair_preserves_valid_t2() {
-    let mut tri = periodic_regression_fixture_t2().into_triangulation();
+fn periodic_structure_local_facet_detection_preserves_valid_t2() {
+    let tri = periodic_regression_fixture_t2().into_triangulation();
     tri.validate().unwrap();
     let keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
     let mut quotient_facets = Vec::new();
@@ -2413,7 +2658,8 @@ fn periodic_structure_local_facet_repair_preserves_valid_t2() {
     );
     let before = serde_json::to_value(&tri).unwrap();
     assert!(!tri.has_local_facet_issues(&keys).unwrap());
-    assert!(tri.local_facet_repair(&keys).unwrap().is_none());
+    let repeated = keys.repeat(3);
+    assert!(!tri.has_local_facet_issues(&repeated).unwrap());
     assert_eq!(serde_json::to_value(&tri).unwrap(), before);
     tri.validate().unwrap();
 }

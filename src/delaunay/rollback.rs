@@ -88,7 +88,7 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
 
     /// Restores all owner-coupled rollback state and keeps the transaction open.
     pub(super) fn restore(&mut self) {
-        self.tds_transaction.restore();
+        // Restore owner metadata before the journal can release user payloads.
         let owner = self.tds_transaction.owner_mut();
         owner.insertion_state = self.insertion_state_snapshot;
         owner.euclidean_report_domain = self.euclidean_report_domain_snapshot;
@@ -100,6 +100,7 @@ impl<'dt, K, U, V, const D: usize> DelaunayRollbackTransaction<'dt, K, U, V, D> 
             DelaunaySpatialIndexRollback::Restore => self.spatial_index_snapshot.clone(),
             DelaunaySpatialIndexRollback::Invalidate => None,
         };
+        self.tds_transaction.restore();
     }
 
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.

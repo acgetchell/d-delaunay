@@ -44,7 +44,6 @@
 
 use core::{array::from_fn, cmp::Ordering, fmt};
 use std::{
-    env,
     hash::{Hash, Hasher},
     num::NonZeroUsize,
     time::{Duration, Instant},
@@ -93,7 +92,7 @@ use crate::diagnostics::{BatchLocalRepairTrigger, ConstructionTelemetry, LocalRe
 use crate::draft::DelaunayTriangulationDraft;
 use crate::geometry::coordinate_range::CoordinateRange;
 use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
-use crate::geometry::matrix::LaVector;
+use crate::geometry::matrix::{BigRational, LaVector};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateValidationError, CoordinateValues,
@@ -114,8 +113,9 @@ use crate::topology::traits::{
 use crate::triangulation::Triangulation;
 use crate::triangulation::builder::{TriangulationBuilder, TriangulationBuilderError};
 pub use crate::triangulation::construction::PeriodicQuotientFacetKeyDerivationFailure;
+use crate::triangulation::construction::build_initial_simplex;
 use crate::triangulation::construction::{
-    FinalDelaunayValidationContext, FinalTopologyValidationContext, TriangulationConstructionError,
+    FinalTopologyValidationContext, TriangulationConstructionError,
 };
 use crate::triangulation::insertion::record_duplicate_detection_metrics;
 use crate::triangulation::locality::{
@@ -139,7 +139,12 @@ const DELAUNAY_SHUFFLE_ATTEMPTS: usize = 6;
 const DELAUNAY_SHUFFLE_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
 fn batch_repair_trace_enabled() -> bool {
-    env::var_os("DELAUNAY_BATCH_REPAIR_TRACE").is_some()
+    diagnostic_events_enabled!(
+        "delaunay::repair::batch",
+        tracing::Level::DEBUG,
+        [idx, seed_simplices, flips, checked, max_queue, elapsed],
+        [idx, seed_simplices, error, elapsed],
+    )
 }
 
 /// Common errors for user-facing Delaunay triangulation workflows.
@@ -666,7 +671,8 @@ pub enum DelaunayTriangulationConstructionError {
     /// Lower-layer construction failure summarized for Delaunay construction.
     #[error(transparent)]
     Triangulation {
-        /// Typed lower-layer construction failure.
+        /// Typed construction failure, including Level 5 checks.
+        #[from]
         source: DelaunayConstructionFailure,
     },
 
@@ -683,6 +689,34 @@ impl From<TriangulationConstructionError> for DelaunayTriangulationConstructionE
     fn from(source: TriangulationConstructionError) -> Self {
         Self::Triangulation {
             source: source.into(),
+        }
+    }
+}
+
+/// Classifies the construction phase that failed final Level 5 Delaunay validation.
+///
+/// This context is carried by
+/// [`DelaunayConstructionFailure::FinalDelaunayValidation`] so callers can
+/// distinguish ordinary construction finalization from periodic-quotient
+/// Delaunay checks without collapsing the typed source error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FinalDelaunayValidationContext {
+    /// Standard final Level 5 Delaunay validation after construction.
+    ConstructionFinalize,
+    /// Final Level 5 Delaunay validation for a periodic quotient.
+    PeriodicQuotientDelaunay,
+}
+
+impl std::fmt::Display for FinalDelaunayValidationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConstructionFinalize => {
+                f.write_str("Delaunay validation failed after construction")
+            }
+            Self::PeriodicQuotientDelaunay => {
+                f.write_str("periodic quotient failed final Level 5 Delaunay validation")
+            }
         }
     }
 }
@@ -863,6 +897,17 @@ pub enum DelaunayConstructionFailure {
         /// Typed insertion-layer source that failed during orientation canonicalization.
         #[source]
         source: Box<InsertionError>,
+    },
+
+    /// A valid triangulation fell below the generator's requested retention floor.
+    #[error("{dimension}D generation retained {actual} vertices, below the minimum of {minimum}")]
+    InsufficientRetainedVertices {
+        /// Coordinate dimension.
+        dimension: usize,
+        /// Number of vertices left after construction.
+        actual: usize,
+        /// Minimum number requested by the generator.
+        minimum: usize,
     },
 
     /// Insufficient vertices were provided.
@@ -1164,6 +1209,16 @@ pub enum DelaunayConstructionFailure {
         message: String,
     },
 
+    /// A soft seeded completion failure was followed by a failed global repair.
+    #[error("Seeded completion failed ({seeded}), then global repair failed: {source}")]
+    CompletionRepairFallback {
+        /// The original failed local pass.
+        seeded: Box<DelaunayRepairError>,
+        /// The terminal failure determines retryability.
+        #[source]
+        source: Box<DelaunayRepairError>,
+    },
+
     /// Flip-based Delaunay repair failed during construction.
     #[error("Delaunay repair failed during {phase}: {source}")]
     DelaunayRepair {
@@ -1340,9 +1395,6 @@ impl From<TriangulationConstructionError> for DelaunayConstructionFailure {
             TriangulationConstructionError::InsertionNeighborWiring { source } => {
                 Self::InsertionNeighborWiring { source }
             }
-            TriangulationConstructionError::InsertionDelaunayRepair { context, source } => {
-                Self::InsertionDelaunayRepair { context, source }
-            }
             TriangulationConstructionError::InsertionPerturbedCoordinateInvalid { source } => {
                 Self::InsertionPerturbedCoordinateInvalid { source }
             }
@@ -1507,9 +1559,6 @@ impl From<TriangulationConstructionError> for DelaunayConstructionFailure {
             TriangulationConstructionError::InsertionHullExtension { reason } => {
                 Self::InsertionHullExtension { reason }
             }
-            TriangulationConstructionError::InsertionDelaunayValidation { source } => {
-                Self::InsertionDelaunayValidation { source }
-            }
             TriangulationConstructionError::InsertionRealizationValidation { source } => {
                 Self::InsertionRealizationValidation { source }
             }
@@ -1525,9 +1574,6 @@ impl From<TriangulationConstructionError> for DelaunayConstructionFailure {
             },
             TriangulationConstructionError::FinalTopologyValidation { context, source } => {
                 Self::FinalTopologyValidation { context, source }
-            }
-            TriangulationConstructionError::FinalDelaunayValidation { context, source } => {
-                Self::FinalDelaunayValidation { context, source }
             }
         }
     }
@@ -2861,6 +2907,18 @@ fn farthest_candidate_replaces_best<const D: usize>(
     }
 }
 
+fn completion_fallback_error(
+    seeded: &DelaunayRepairError,
+    global: DelaunayRepairError,
+) -> DelaunayTriangulationConstructionError {
+    DelaunayTriangulationConstructionError::Triangulation {
+        source: DelaunayConstructionFailure::CompletionRepairFallback {
+            seeded: Box::new(seeded.clone()),
+            source: Box::new(global),
+        },
+    }
+}
+
 /// Computes the bounded candidate-pool size for max-volume simplex search.
 const INITIAL_SIMPLEX_MAX_VOLUME_CANDIDATE_CAP: usize = 18;
 
@@ -3005,6 +3063,37 @@ fn extend_candidate_pool_by_farthest_points<const D: usize>(
 
 /// Chooses a bounded pool of real extreme vertices for max-volume simplex
 /// search.
+/// Exact elimination keeps dependent extrema from displacing the only
+/// off-plane site. Only the oversubscribed high-dimensional path uses it.
+fn affine_basis_indices<const D: usize>(coords: &[[f64; D]], preferred: &[usize]) -> Vec<usize> {
+    let origin = preferred[0];
+    let mut indices = vec![origin];
+    let mut basis = Vec::<(usize, [BigRational; D])>::new();
+    let exact = |x| BigRational::from_float(x).expect("validated finite coordinate");
+    for index in preferred.iter().copied().chain(0..coords.len()) {
+        let mut row: [BigRational; D] =
+            core::array::from_fn(|axis| exact(coords[index][axis]) - exact(coords[origin][axis]));
+        for (pivot, vector) in &basis {
+            let factor = row[*pivot].clone();
+            for (x, y) in row.iter_mut().zip(vector) {
+                *x -= &factor * y;
+            }
+        }
+        if let Some(pivot) = row.iter().position(|x| *x != BigRational::ZERO) {
+            let divisor = row[pivot].clone();
+            for x in &mut row {
+                *x /= &divisor;
+            }
+            basis.push((pivot, row));
+            indices.push(index);
+            if basis.len() == D {
+                break;
+            }
+        }
+    }
+    indices
+}
+
 fn initial_simplex_candidate_pool_indices<const D: usize>(coords_f64: &[[f64; D]]) -> Vec<usize> {
     let candidate_cap = initial_simplex_candidate_cap::<D>(coords_f64.len());
     if candidate_cap == 0 {
@@ -3016,6 +3105,18 @@ fn initial_simplex_candidate_pool_indices<const D: usize>(coords_f64: &[[f64; D]
         push_unique_index(&mut candidates, lexicographic_min);
     }
     append_axis_extrema(coords_f64, &mut candidates);
+    if candidates.len() > candidate_cap {
+        // High-dimensional custom kernels can contribute two new extrema
+        // per axis. Retain an affine basis before filling spare slots.
+        let mut bounded = affine_basis_indices(coords_f64, &candidates);
+        for index in candidates {
+            if bounded.len() == candidate_cap {
+                break;
+            }
+            push_unique_index(&mut bounded, index);
+        }
+        return bounded;
+    }
     extend_candidate_pool_by_farthest_points(coords_f64, &mut candidates, candidate_cap);
 
     candidates
@@ -3635,17 +3736,12 @@ where
         let enforce_final_delaunay = final_delaunay.enforces_final_delaunay();
 
         #[cfg(debug_assertions)]
-        let log_shuffle = env::var_os("DELAUNAY_DEBUG_SHUFFLE").is_some();
-
-        #[cfg(debug_assertions)]
-        if log_shuffle {
-            tracing::debug!(
-                base_seed,
-                attempts = attempts.get(),
-                vertex_count = vertices.len(),
-                "build_with_shuffled_retries: starting"
-            );
-        }
+        tracing::debug!(target: "delaunay::bulk_retry",
+            base_seed,
+            attempts = attempts.get(),
+            vertex_count = vertices.len(),
+            "build_with_shuffled_retries: starting"
+        );
 
         // Attempt 0: original order, no extra perturbation salt.
         log_construction_retry_result(0, None, 0_u64, "started", None, None);
@@ -3670,15 +3766,7 @@ where
                     }
                     Err(source) if is_non_retryable_delaunay_certification_error(&source) => {
                         let err = Self::map_final_delaunay_validation_error(source);
-                        let err_string = err.to_string();
-                        log_construction_retry_result(
-                            0,
-                            None,
-                            0_u64,
-                            "failed",
-                            Some(&err_string),
-                            None,
-                        );
+                        log_construction_retry_result(0, None, 0_u64, "failed", Some(&err), None);
                         return Err(err);
                     }
                     Err(source) => DelaunayConstructionRetryFailure::DelaunayValidation {
@@ -3687,16 +3775,8 @@ where
                 }
             }
             Err(err) => {
-                let err_string = err.to_string();
                 if Self::is_non_retryable_construction_error(&err) {
-                    log_construction_retry_result(
-                        0,
-                        None,
-                        0_u64,
-                        "failed",
-                        Some(&err_string),
-                        None,
-                    );
+                    log_construction_retry_result(0, None, 0_u64, "failed", Some(&err), None);
                     return Err(err);
                 }
                 DelaunayConstructionRetryFailure::Construction {
@@ -3704,18 +3784,15 @@ where
                 }
             }
         };
-        let mut last_error = last_failure.to_string();
 
         #[cfg(debug_assertions)]
-        if log_shuffle {
-            tracing::debug!(
-                attempt = 0,
-                perturbation_seed = 0_u64,
-                last_error = %last_error,
-                "build_with_shuffled_retries: initial attempt failed: {last_error}"
-            );
-        }
-        log_construction_retry_result(0, None, 0_u64, "failed", Some(&last_error), None);
+        tracing::debug!(target: "delaunay::bulk_retry",
+            attempt = 0,
+            perturbation_seed = 0_u64,
+            last_error = %last_failure.category(),
+            "build_with_shuffled_retries: initial attempt failed"
+        );
+        log_construction_retry_result(0, None, 0_u64, "failed", Some(&last_failure), None);
 
         // Shuffled retries (total iterations: attempts shuffled).
         for attempt in 1..=attempts.get() {
@@ -3733,14 +3810,12 @@ where
             let perturbation_seed = attempt_seed ^ 0xD1B5_4A32_D192_ED03;
 
             #[cfg(debug_assertions)]
-            if log_shuffle {
-                tracing::debug!(
-                    attempt,
-                    attempt_seed,
-                    perturbation_seed,
-                    "build_with_shuffled_retries: shuffled attempt starting"
-                );
-            }
+            tracing::debug!(target: "delaunay::bulk_retry",
+                attempt,
+                attempt_seed,
+                perturbation_seed,
+                "build_with_shuffled_retries: shuffled attempt starting"
+            );
             log_construction_retry_start(attempt, attempt_seed, perturbation_seed);
 
             match Self::build_with_kernel_inner_seeded(
@@ -3779,13 +3854,12 @@ where
                         Err(source) => {
                             if is_non_retryable_delaunay_certification_error(&source) {
                                 let err = Self::map_final_delaunay_validation_error(source);
-                                let err_string = err.to_string();
                                 log_construction_retry_result(
                                     attempt,
                                     Some(attempt_seed),
                                     perturbation_seed,
                                     "failed",
-                                    Some(&err_string),
+                                    Some(&err),
                                     None,
                                 );
                                 return Err(err);
@@ -3793,19 +3867,17 @@ where
                             last_failure = DelaunayConstructionRetryFailure::DelaunayValidation {
                                 source: Box::new(source),
                             };
-                            last_error = last_failure.to_string();
                         }
                     }
                 }
                 Err(err) => {
-                    let err_string = err.to_string();
                     if Self::is_non_retryable_construction_error(&err) {
                         log_construction_retry_result(
                             attempt,
                             Some(attempt_seed),
                             perturbation_seed,
                             "failed",
-                            Some(&err_string),
+                            Some(&err),
                             None,
                         );
                         return Err(err);
@@ -3813,26 +3885,23 @@ where
                     last_failure = DelaunayConstructionRetryFailure::Construction {
                         source: Box::new(err),
                     };
-                    last_error = last_failure.to_string();
                 }
             }
 
             #[cfg(debug_assertions)]
-            if log_shuffle {
-                tracing::debug!(
-                    attempt,
-                    attempt_seed,
-                    perturbation_seed,
-                    last_error = %last_error,
-                    "build_with_shuffled_retries: attempt failed: {last_error}"
-                );
-            }
+            tracing::debug!(target: "delaunay::bulk_retry",
+                attempt,
+                attempt_seed,
+                perturbation_seed,
+                last_error = %last_failure.category(),
+                "build_with_shuffled_retries: attempt failed"
+            );
             log_construction_retry_result(
                 attempt,
                 Some(attempt_seed),
                 perturbation_seed,
                 "failed",
-                Some(&last_error),
+                Some(&last_failure),
                 None,
             );
         }
@@ -3878,17 +3947,12 @@ where
         let enforce_final_delaunay = final_delaunay.enforces_final_delaunay();
 
         #[cfg(debug_assertions)]
-        let log_shuffle = env::var_os("DELAUNAY_DEBUG_SHUFFLE").is_some();
-
-        #[cfg(debug_assertions)]
-        if log_shuffle {
-            tracing::debug!(
-                base_seed,
-                attempts = attempts.get(),
-                vertex_count = vertices.len(),
-                "build_shuffled_with_statistics: starting"
-            );
-        }
+        tracing::debug!(target: "delaunay::bulk_retry",
+            base_seed,
+            attempts = attempts.get(),
+            vertex_count = vertices.len(),
+            "build_shuffled_with_statistics: starting"
+        );
 
         let mut last_stats: Option<ConstructionStatistics> = None;
         let mut aggregate_stats = ConstructionStatistics::default();
@@ -3935,13 +3999,12 @@ where
                         last_stats.replace(stats);
                         if is_non_retryable_delaunay_certification_error(&err) {
                             let error = Self::map_final_delaunay_validation_error(err);
-                            let last_error = error.to_string();
                             log_construction_retry_result(
                                 0,
                                 None,
                                 0_u64,
                                 "failed",
-                                Some(&last_error),
+                                Some(&error),
                                 last_stats.as_ref(),
                             );
                             return Err(DelaunayTriangulationConstructionErrorWithStatistics {
@@ -3960,13 +4023,12 @@ where
                     err;
                 aggregate_stats.merge_from(&statistics);
                 if Self::is_non_retryable_construction_error(&error) {
-                    let last_error = error.to_string();
                     log_construction_retry_result(
                         0,
                         None,
                         0_u64,
                         "failed",
-                        Some(&last_error),
+                        Some(&error),
                         Some(&statistics),
                     );
                     return Err(DelaunayTriangulationConstructionErrorWithStatistics {
@@ -3980,23 +4042,20 @@ where
                 }
             }
         };
-        let mut last_error = last_failure.to_string();
 
         #[cfg(debug_assertions)]
-        if log_shuffle {
-            tracing::debug!(
-                attempt = 0,
-                perturbation_seed = 0_u64,
-                last_error = %last_error,
-                "build_shuffled_with_statistics: initial attempt failed: {last_error}"
-            );
-        }
+        tracing::debug!(target: "delaunay::bulk_retry",
+            attempt = 0,
+            perturbation_seed = 0_u64,
+            last_error = %last_failure.category(),
+            "build_shuffled_with_statistics: initial attempt failed"
+        );
         log_construction_retry_result(
             0,
             None,
             0_u64,
             "failed",
-            Some(&last_error),
+            Some(&last_failure),
             last_stats.as_ref(),
         );
 
@@ -4016,14 +4075,12 @@ where
             let perturbation_seed = attempt_seed ^ 0xD1B5_4A32_D192_ED03;
 
             #[cfg(debug_assertions)]
-            if log_shuffle {
-                tracing::debug!(
-                    attempt,
-                    attempt_seed,
-                    perturbation_seed,
-                    "build_shuffled_with_statistics: shuffled attempt starting"
-                );
-            }
+            tracing::debug!(target: "delaunay::bulk_retry",
+                attempt,
+                attempt_seed,
+                perturbation_seed,
+                "build_shuffled_with_statistics: shuffled attempt starting"
+            );
             log_construction_retry_start(attempt, attempt_seed, perturbation_seed);
 
             match Self::build_seeded_with_statistics(
@@ -4073,13 +4130,12 @@ where
                             last_stats.replace(stats);
                             if is_non_retryable_delaunay_certification_error(&err) {
                                 let error = Self::map_final_delaunay_validation_error(err);
-                                let last_error = error.to_string();
                                 log_construction_retry_result(
                                     attempt,
                                     Some(attempt_seed),
                                     perturbation_seed,
                                     "failed",
-                                    Some(&last_error),
+                                    Some(&error),
                                     last_stats.as_ref(),
                                 );
                                 return Err(DelaunayTriangulationConstructionErrorWithStatistics {
@@ -4090,7 +4146,6 @@ where
                             last_failure = DelaunayConstructionRetryFailure::DelaunayValidation {
                                 source: Box::new(err),
                             };
-                            last_error = last_failure.to_string();
                         }
                     }
                 }
@@ -4099,13 +4154,12 @@ where
                         err;
                     aggregate_stats.merge_from(&statistics);
                     if Self::is_non_retryable_construction_error(&error) {
-                        let last_error = error.to_string();
                         log_construction_retry_result(
                             attempt,
                             Some(attempt_seed),
                             perturbation_seed,
                             "failed",
-                            Some(&last_error),
+                            Some(&error),
                             Some(&statistics),
                         );
                         return Err(DelaunayTriangulationConstructionErrorWithStatistics {
@@ -4117,26 +4171,23 @@ where
                     last_failure = DelaunayConstructionRetryFailure::Construction {
                         source: Box::new(error),
                     };
-                    last_error = last_failure.to_string();
                 }
             }
 
             #[cfg(debug_assertions)]
-            if log_shuffle {
-                tracing::debug!(
-                    attempt,
-                    attempt_seed,
-                    perturbation_seed,
-                    last_error = %last_error,
-                    "build_shuffled_with_statistics: attempt failed: {last_error}"
-                );
-            }
+            tracing::debug!(target: "delaunay::bulk_retry",
+                attempt,
+                attempt_seed,
+                perturbation_seed,
+                last_error = %last_failure.category(),
+                "build_shuffled_with_statistics: attempt failed"
+            );
             log_construction_retry_result(
                 attempt,
                 Some(attempt_seed),
                 perturbation_seed,
                 "failed",
-                Some(&last_error),
+                Some(&last_failure),
                 last_stats.as_ref(),
             );
         }
@@ -4241,12 +4292,12 @@ where
 
         // Build initial simplex directly (no Bowyer-Watson)
         let initial_vertices = &vertices[..=D];
-        let tds = Triangulation::<K, U, V, D>::build_initial_simplex(initial_vertices).map_err(
-            |error| DelaunayTriangulationConstructionErrorWithStatistics {
+        let tds = build_initial_simplex::<U, V, D>(initial_vertices).map_err(|error| {
+            DelaunayTriangulationConstructionErrorWithStatistics {
                 error: error.into(),
                 statistics: ConstructionStatistics::default(),
-            },
-        )?;
+            }
+        })?;
 
         let mut dt =
             DelaunayBatchWorkspace::try_from_initial_simplex(tds, kernel, topology_guarantee)
@@ -4374,7 +4425,7 @@ where
 
         // Build initial simplex directly (no Bowyer-Watson)
         let initial_vertices = &vertices[..=D];
-        let tds = Triangulation::<K, U, V, D>::build_initial_simplex(initial_vertices)?;
+        let tds = build_initial_simplex::<U, V, D>(initial_vertices)?;
 
         let mut dt =
             DelaunayBatchWorkspace::try_from_initial_simplex(tds, kernel, topology_guarantee)?;
@@ -4458,7 +4509,7 @@ where
     }
 
     /// Preserves the established typed mapping for insertion failures.
-    fn map_insertion_error(error: InsertionError) -> TriangulationConstructionError {
+    fn map_insertion_error(error: InsertionError) -> DelaunayConstructionFailure {
         DelaunayTriangulation::<K, U, V, D>::map_insertion_error(error)
     }
 
@@ -4524,15 +4575,13 @@ where
         let max_flips = local_repair_flip_budget::<D>(seed_simplices_len);
         let trace_repair = batch_repair_trace_enabled();
         let mut phase_timing = LocalRepairPhaseTiming::default();
-        if trace_repair {
-            tracing::debug!(
-                idx = index,
-                seed_simplices = seed_simplices_len,
-                max_flips,
-                trigger = ?trigger,
-                "bulk batch repair: starting local repair"
-            );
-        }
+        tracing::debug!(target: "delaunay::repair::batch",
+            idx = index,
+            seed_simplices = seed_simplices_len,
+            max_flips,
+            trigger = ?trigger,
+            "bulk batch repair: starting local repair"
+        );
         let collect_telemetry = construction_telemetry.is_some();
         let repair_started = (collect_telemetry || trace_repair).then(Instant::now);
 
@@ -4576,33 +4625,29 @@ where
                         &stats,
                     );
                 }
-                if trace_repair {
-                    tracing::debug!(
-                        idx = index,
-                        seed_simplices = seed_simplices_len,
-                        flips = stats.flips_performed,
-                        checked = stats.facets_checked,
-                        max_queue = stats.max_queue_len,
-                        elapsed = ?repair_elapsed.unwrap_or_default(),
-                        "bulk batch repair: local repair succeeded"
-                    );
-                }
+                tracing::debug!(target: "delaunay::repair::batch",
+                    idx = index,
+                    seed_simplices = seed_simplices_len,
+                    flips = stats.flips_performed,
+                    checked = stats.facets_checked,
+                    max_queue = stats.max_queue_len,
+                    elapsed = ?repair_elapsed.unwrap_or_default(),
+                    "bulk batch repair: local repair succeeded"
+                );
                 clear_simplex_seed_set(pending_seed_simplices, pending_seen);
             }
             Err(repair_err) => {
-                if trace_repair {
-                    tracing::debug!(
-                        idx = index,
-                        seed_simplices = seed_simplices_len,
-                        error = %repair_err,
-                        elapsed = ?repair_elapsed.unwrap_or_default(),
-                        "bulk batch repair: local repair failed"
-                    );
-                }
+                tracing::debug!(target: "delaunay::repair::batch",
+                    idx = index,
+                    seed_simplices = seed_simplices_len,
+                    error = %repair_err,
+                    elapsed = ?repair_elapsed.unwrap_or_default(),
+                    "bulk batch repair: local repair failed"
+                );
                 if !Self::can_soft_fail(&repair_err) {
                     return Err(Self::map_hard_repair_error(index, repair_err));
                 }
-                tracing::debug!(
+                tracing::debug!(target: "delaunay::repair::batch",
                     idx = index,
                     error = %repair_err,
                     seed_simplices = seed_simplices_len,
@@ -4653,8 +4698,7 @@ where
             }
         }
 
-        let trace_insertion = env::var_os("DELAUNAY_INSERT_TRACE").is_some();
-        let mut batch_progress = bulk_progress_every_from_env().map(|progress_every| {
+        let mut batch_progress = bulk_progress_every().map(|progress_every| {
             let initial_simplex_vertices = vertices.len().min(D + 1);
             let started = Instant::now();
             BatchProgressState {
@@ -4687,14 +4731,19 @@ where
                 for (offset, vertex) in vertices.iter().skip(D + 1).enumerate() {
                     let index = (D + 1).saturating_add(offset);
                     let uuid = vertex.uuid();
-                    let coords = trace_insertion.then(|| vertex_coords_f64(vertex)).flatten();
+                    tracing::trace!(target: "delaunay::insertion",
+                        index, %uuid, coords = ?vertex.point().coords(), "[bulk] start"
+                    );
 
-                    if trace_insertion && let Some(coords) = coords.as_ref() {
-                        tracing::debug!(index, %uuid, coords = ?coords, "[bulk] start");
-                    }
-
-                    let started = trace_insertion.then(Instant::now);
-                    let mut insert = || {
+                    let started = diagnostic_events_enabled!(
+                        "delaunay::insertion",
+                        tracing::Level::TRACE,
+                        [index, uuid, elapsed],
+                        [index, uuid, attempts, elapsed, error],
+                        [index, uuid, elapsed, error],
+                    )
+                    .then(Instant::now);
+                    let insert = || {
                         // Pass the batch index through to transactional insertion so the
                         // lower-layer retryable-skip trace can point back to this exact
                         // bulk-construction position.
@@ -4709,17 +4758,11 @@ where
                             retry_degenerate_realization,
                         )
                     };
-                    let insert_result = if trace_insertion {
-                        let span = tracing::warn_span!(
-                            "bulk_insert",
-                            index,
-                            uuid = %uuid,
-                            coords = ?coords
-                        );
-                        span.in_scope(insert)
-                    } else {
-                        insert()
-                    };
+                    let span = tracing::trace_span!(target: "delaunay::insertion",
+                        "bulk_insert",
+                        index, %uuid, coords = ?vertex.point().coords()
+                    );
+                    let insert_result = span.in_scope(insert);
                     let elapsed = started.map(|started| started.elapsed());
                     let insert_result = insert_result.map(|detail| {
                         let repair_seed_simplices = detail.repair_seed_simplices;
@@ -4741,8 +4784,8 @@ where
                             delaunay_repair_required,
                         )) => {
                             inserted_vertices = inserted_vertices.saturating_add(1);
-                            if trace_insertion && let Some(elapsed) = elapsed {
-                                tracing::debug!(index, %uuid, elapsed = ?elapsed, "[bulk] inserted");
+                            if let Some(elapsed) = elapsed {
+                                tracing::trace!(target: "delaunay::insertion", index, %uuid, elapsed = ?elapsed, "[bulk] inserted");
                             }
                             // Cache hint for faster subsequent insertions.
                             self.insertion_state.last_inserted_simplex = hint;
@@ -4801,8 +4844,8 @@ where
                             _delaunay_repair_required,
                         )) => {
                             skipped_vertices = skipped_vertices.saturating_add(1);
-                            if trace_insertion && let Some(elapsed) = elapsed {
-                                tracing::debug!(
+                            if let Some(elapsed) = elapsed {
+                                tracing::trace!(target: "delaunay::insertion",
                                     index,
                                     %uuid,
                                     attempts = stats.attempts,
@@ -4811,18 +4854,10 @@ where
                                     "[bulk] skipped"
                                 );
                             }
-                            // Keep going: this vertex was intentionally skipped (e.g. duplicate/near-duplicate
-                            // coordinates, or an unsalvageable geometric degeneracy after retries).
-                            #[cfg(debug_assertions)]
-                            tracing::debug!(
-                                attempts = stats.attempts,
-                                error = %error,
-                                "SKIPPED: vertex insertion during construction"
+                            tracing::debug!(target: "delaunay::insertion",
+                                index, attempts = stats.attempts, result = ?stats.result,
+                                "skipped bulk insertion"
                             );
-                            #[cfg(not(debug_assertions))]
-                            {
-                                let _ = (error, stats);
-                            }
                             log_bulk_progress_if_due(
                                 BatchProgressSample {
                                     bulk_processed: offset + 1,
@@ -4835,8 +4870,8 @@ where
                             );
                         }
                         Err(e) => {
-                            if trace_insertion && let Some(elapsed) = elapsed {
-                                tracing::debug!(
+                            if let Some(elapsed) = elapsed {
+                                tracing::trace!(target: "delaunay::insertion",
                                     index,
                                     %uuid,
                                     elapsed = ?elapsed,
@@ -4856,14 +4891,12 @@ where
                 for (offset, vertex) in vertices.iter().skip(D + 1).enumerate() {
                     let index = (D + 1).saturating_add(offset);
                     let uuid = vertex.uuid();
-                    let coords = trace_insertion.then(|| vertex_coords_f64(vertex)).flatten();
-
-                    if trace_insertion && let Some(coords) = coords.as_ref() {
-                        tracing::debug!(index, %uuid, coords = ?coords, "[bulk] start");
-                    }
+                    tracing::trace!(target: "delaunay::insertion",
+                        index, %uuid, coords = ?vertex.point().coords(), "[bulk] start"
+                    );
 
                     let started = Instant::now();
-                    let mut insert = || {
+                    let insert = || {
                         // Keep the stats and non-stats branches aligned so bulk-index-based
                         // tracing behaves the same regardless of whether the caller records
                         // construction statistics.
@@ -4878,17 +4911,11 @@ where
                             retry_degenerate_realization,
                         )
                     };
-                    let insert_result = if trace_insertion {
-                        let span = tracing::warn_span!(
-                            "bulk_insert",
-                            index,
-                            uuid = %uuid,
-                            coords = ?coords
-                        );
-                        span.in_scope(insert)
-                    } else {
-                        insert()
-                    };
+                    let span = tracing::trace_span!(target: "delaunay::insertion",
+                        "bulk_insert",
+                        index, %uuid, coords = ?vertex.point().coords()
+                    );
+                    let insert_result = span.in_scope(insert);
                     let elapsed = started.elapsed();
                     let elapsed_nanos = duration_nanos_saturating(elapsed);
                     let insert_result = insert_result.map(|detail| {
@@ -4913,15 +4940,13 @@ where
                             telemetry,
                         )) => {
                             inserted_vertices = inserted_vertices.saturating_add(1);
-                            if trace_insertion {
-                                tracing::debug!(
-                                    index,
-                                    %uuid,
-                                    attempts = stats.attempts,
-                                    elapsed = ?elapsed,
-                                    "[bulk] inserted"
-                                );
-                            }
+                            tracing::trace!(target: "delaunay::insertion",
+                                index,
+                                %uuid,
+                                attempts = stats.attempts,
+                                elapsed = ?elapsed,
+                                "[bulk] inserted"
+                            );
                             construction_stats.record_insertion(&stats);
                             construction_stats.telemetry.record_insertion(&telemetry);
                             construction_stats
@@ -5009,16 +5034,14 @@ where
                             telemetry,
                         )) => {
                             skipped_vertices = skipped_vertices.saturating_add(1);
-                            if trace_insertion {
-                                tracing::debug!(
-                                    index,
-                                    %uuid,
-                                    attempts = stats.attempts,
-                                    elapsed = ?elapsed,
-                                    error = %error,
-                                    "[bulk] skipped"
-                                );
-                            }
+                            tracing::trace!(target: "delaunay::insertion",
+                                index,
+                                %uuid,
+                                attempts = stats.attempts,
+                                elapsed = ?elapsed,
+                                error = %error,
+                                "[bulk] skipped"
+                            );
                             construction_stats.record_insertion(&stats);
                             construction_stats.telemetry.record_insertion(&telemetry);
                             construction_stats
@@ -5045,29 +5068,24 @@ where
                             );
 
                             // Keep the first few skip samples so we have concrete reproduction anchors.
-                            let (coords, coords_available) = vertex_coords_f64(vertex)
-                                .map_or_else(|| (Vec::new(), false), |coords| (coords, true));
-                            construction_stats.record_skip_sample(ConstructionSkipSample {
-                                index,
-                                uuid: vertex.uuid(),
-                                coords,
-                                coords_available,
-                                attempts: stats.attempts,
-                                error: error.clone(),
-                            });
-
-                            // Keep going: this vertex was intentionally skipped (e.g. duplicate/near-duplicate
-                            // coordinates, or an unsalvageable geometric degeneracy after retries).
-                            #[cfg(debug_assertions)]
-                            tracing::debug!(
-                                attempts = stats.attempts,
-                                error = %error,
-                                "SKIPPED: vertex insertion during construction"
-                            );
-                            #[cfg(not(debug_assertions))]
+                            if construction_stats.skip_samples.len()
+                                < ConstructionStatistics::MAX_SKIP_SAMPLES
                             {
-                                let _ = (error, stats);
+                                let (coords, coords_available) = vertex_coords_f64(vertex)
+                                    .map_or_else(|| (Vec::new(), false), |coords| (coords, true));
+                                construction_stats.record_skip_sample(ConstructionSkipSample {
+                                    index,
+                                    uuid: vertex.uuid(),
+                                    coords,
+                                    coords_available,
+                                    attempts: stats.attempts,
+                                    error,
+                                });
                             }
+                            tracing::debug!(target: "delaunay::insertion",
+                                index, attempts = stats.attempts, result = ?stats.result,
+                                "skipped bulk insertion"
+                            );
                             log_bulk_progress_if_due(
                                 BatchProgressSample {
                                     bulk_processed: offset + 1,
@@ -5080,15 +5098,13 @@ where
                             );
                         }
                         Err(e) => {
-                            if trace_insertion {
-                                tracing::debug!(
-                                    index,
-                                    %uuid,
-                                    elapsed = ?elapsed,
-                                    error = %e,
-                                    "[bulk] failed"
-                                );
-                            }
+                            tracing::trace!(target: "delaunay::insertion",
+                                index,
+                                %uuid,
+                                elapsed = ?elapsed,
+                                error = %e,
+                                "[bulk] failed"
+                            );
                             // Non-retryable failure: abort construction with a structured error.
                             return Err(Self::map_insertion_error(e).into());
                         }
@@ -5143,12 +5159,22 @@ where
             && batch_repair_policy != DelaunayRepairPolicy::Never
             && !completion_seed_simplices.is_empty()
         {
-            let repair_started = Instant::now();
+            let started = (construction_telemetry.is_some()
+                || tracing::enabled!(tracing::Level::DEBUG))
+            .then(Instant::now);
             let repair_result = self.run_seeded_completion_repair(&completion_seed_simplices);
-            if let Some(telemetry) = construction_telemetry.as_mut() {
-                telemetry.record_construction_completion_repair_timing(duration_nanos_saturating(
-                    repair_started.elapsed(),
-                ));
+            if let Some(started) = started {
+                let elapsed = started.elapsed();
+                if let Some(telemetry) = construction_telemetry.as_mut() {
+                    telemetry.record_construction_completion_repair_timing(
+                        duration_nanos_saturating(elapsed),
+                    );
+                }
+                tracing::debug!(
+                    ?elapsed,
+                    success = repair_result.is_ok(),
+                    "post-construction: seeded completion Delaunay repair finished"
+                );
             }
             repair_result?;
         }
@@ -5203,22 +5229,12 @@ where
             max_flips,
             "post-construction: starting seeded completion Delaunay repair"
         );
-        let repair_started = Instant::now();
-        let repair_result = {
-            self.invalidate_locate_hint_cache();
-            let (tds, kernel) = (&mut self.tri.tds, &self.tri.kernel);
-            repair_delaunay_local_single_pass(tds, kernel, completion_seed_simplices, max_flips)
-        };
-        let repair_outcome = match repair_result {
+        self.invalidate_locate_hint_cache();
+        let (tds, kernel) = (&mut self.tri.tds, &self.tri.kernel);
+        match repair_delaunay_local_single_pass(tds, kernel, completion_seed_simplices, max_flips) {
             Ok(_) => Ok(()),
             Err(error) => self.try_final_global_repair_after_seeded_failure(&error),
-        };
-        tracing::debug!(
-            elapsed = ?repair_started.elapsed(),
-            success = repair_outcome.is_ok(),
-            "post-construction: seeded completion Delaunay repair finished"
-        );
-        repair_outcome
+        }
     }
 
     fn try_final_global_repair_after_seeded_failure(
@@ -5242,7 +5258,7 @@ where
         };
         match global_result {
             Ok(_) => Ok(()),
-            Err(global_error) => Err(Self::map_completion_repair_error(global_error)),
+            Err(global_error) => Err(completion_fallback_error(seeded_error, global_error)),
         }
     }
 }
@@ -5663,6 +5679,7 @@ where
             err,
             DelaunayTriangulationConstructionError::Triangulation { source:
                 DelaunayConstructionFailure::DelaunayRepair { source, .. }
+                    | DelaunayConstructionFailure::CompletionRepairFallback { source, .. }
                     | DelaunayConstructionFailure::InsertionDelaunayRepair { source, .. },
              } if is_non_retryable_repair_error(source.as_ref())
         )
@@ -5811,77 +5828,72 @@ where
 
     /// Classifies insertion-layer failures as input degeneracy or internal
     /// inconsistency for construction callers.
-    pub(crate) fn map_insertion_error(error: InsertionError) -> TriangulationConstructionError {
+    pub(crate) fn map_insertion_error(error: InsertionError) -> DelaunayConstructionFailure {
         match error {
             InsertionError::PublishedOwnerBootstrapRequiresBuilder { dimension } => {
-                TriangulationConstructionError::InternalInconsistency {
+                DelaunayConstructionFailure::InternalInconsistency {
                     message: format!(
                         "published {dimension}D owner entered the unpublished construction path"
                     ),
                 }
             }
             InsertionError::CavityFilling { reason } => {
-                TriangulationConstructionError::InsertionCavityFilling { source: reason }
+                DelaunayConstructionFailure::InsertionCavityFilling { source: reason }
             }
             InsertionError::NeighborWiring { reason } => {
-                TriangulationConstructionError::InsertionNeighborWiring { source: reason }
+                DelaunayConstructionFailure::InsertionNeighborWiring { source: reason }
             }
-            InsertionError::TopologyValidation { source } => {
-                TriangulationConstructionError::from(TdsConstructionError::ValidationError {
-                    source,
-                })
-            }
-            InsertionError::DuplicateUuid { entity, uuid } => {
-                TriangulationConstructionError::from(TdsConstructionError::DuplicateUuid {
-                    entity,
-                    uuid,
-                })
-            }
+            InsertionError::TopologyValidation { source } => DelaunayConstructionFailure::Tds {
+                reason: TdsConstructionError::ValidationError { source }.into(),
+            },
+            InsertionError::DuplicateUuid { entity, uuid } => DelaunayConstructionFailure::Tds {
+                reason: TdsConstructionError::DuplicateUuid { entity, uuid }.into(),
+            },
             InsertionError::DuplicateCoordinates { coordinates } => {
-                TriangulationConstructionError::DuplicateCoordinates { coordinates }
+                DelaunayConstructionFailure::DuplicateCoordinates { coordinates }
             }
             InsertionError::DelaunayRepairFailed { source, context } => {
-                TriangulationConstructionError::InsertionDelaunayRepair { context, source }
+                DelaunayConstructionFailure::InsertionDelaunayRepair { context, source }
             }
 
             InsertionError::ConflictRegion { source } => {
-                TriangulationConstructionError::InsertionConflictRegion { source }
+                DelaunayConstructionFailure::InsertionConflictRegion { source }
             }
             InsertionError::Location { source } => {
-                TriangulationConstructionError::InsertionLocation { source }
+                DelaunayConstructionFailure::InsertionLocation { source }
             }
             InsertionError::NonManifoldTopology {
                 facet_hash,
                 simplex_count,
-            } => TriangulationConstructionError::InsertionNonManifoldTopology {
+            } => DelaunayConstructionFailure::InsertionNonManifoldTopology {
                 facet_hash,
                 simplex_count,
             },
             InsertionError::HullExtension { reason } => {
-                TriangulationConstructionError::InsertionHullExtension { reason }
+                DelaunayConstructionFailure::InsertionHullExtension { reason }
             }
             InsertionError::DelaunayValidationFailed { source } => {
-                TriangulationConstructionError::InsertionDelaunayValidation { source }
+                DelaunayConstructionFailure::InsertionDelaunayValidation { source }
             }
             InsertionError::RealizationValidationFailed { source }
             | InsertionError::OrientationValidationFailed { source } => {
-                TriangulationConstructionError::InsertionRealizationValidation { source }
+                DelaunayConstructionFailure::InsertionRealizationValidation { source }
             }
             InsertionError::TopologyValidationFailed { context, source } => {
-                TriangulationConstructionError::InsertionTopologyValidation { context, source }
+                DelaunayConstructionFailure::InsertionTopologyValidation { context, source }
             }
             InsertionError::MaxSimplicesRemovedExceeded {
                 max_simplices_removed,
                 attempted,
-            } => TriangulationConstructionError::LocalRepairBudgetExceeded {
+            } => DelaunayConstructionFailure::LocalRepairBudgetExceeded {
                 max_simplices_removed,
                 attempted,
             },
             InsertionError::SpatialIndexConstruction { reason } => {
-                TriangulationConstructionError::SpatialIndexConstruction { reason }
+                DelaunayConstructionFailure::SpatialIndexConstruction { reason }
             }
             InsertionError::PerturbedCoordinateInvalid { source } => {
-                TriangulationConstructionError::InsertionPerturbedCoordinateInvalid { source }
+                DelaunayConstructionFailure::InsertionPerturbedCoordinateInvalid { source }
             }
         }
     }
@@ -5911,23 +5923,16 @@ where
     }
 }
 
-/// Reads the optional batch-construction progress cadence from the environment.
-///
-/// `DELAUNAY_BULK_PROGRESS_EVERY` is the canonical knob. The large-scale debug
-/// harness also reuses `DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY` so manual runs can
-/// request periodic progress without additional wiring.
-pub(crate) fn bulk_progress_every_from_env() -> Option<usize> {
-    [
-        "DELAUNAY_BULK_PROGRESS_EVERY",
-        "DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY",
-    ]
-    .into_iter()
-    .find_map(|name| {
-        env::var(name)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-    })
-    .filter(|every| *every > 0)
+/// Avoid timing or computing throughput unless a subscriber wants progress.
+fn bulk_progress_every() -> Option<usize> {
+    tracing::event_enabled!(
+        target: "delaunay::bulk_progress", tracing::Level::DEBUG,
+        message, perturbation_seed, input_vertices, initial_simplex_vertices,
+        bulk_processed, bulk_vertices, bulk_inserted, bulk_skipped, simplices,
+        elapsed, total_rate_pts_per_s, recent_rate_pts_per_s
+    )
+    .then(|| crate::diagnostics::TraceOptions::current().bulk_progress_every)
+    .filter(|&every| every != 0)
 }
 
 /// Converts a measured duration to nanoseconds while saturating pathological
@@ -5961,9 +5966,7 @@ pub(crate) struct BatchProgressState {
 /// Emits periodic batch-construction progress for long-running release-mode
 /// investigations such as the 4D large-scale debug harness.
 ///
-/// Progress is emitted via `tracing::debug!`; enable with `RUST_LOG=debug` (the
-/// large-scale debug harness wires this up automatically when
-/// `DELAUNAY_BULK_PROGRESS_EVERY` is set).
+/// The subscriber selects `delaunay::bulk_progress` at DEBUG.
 pub(crate) fn log_bulk_progress_if_due(
     sample: BatchProgressSample,
     state: &mut Option<BatchProgressState>,
@@ -6020,10 +6023,6 @@ pub(crate) fn log_construction_retry_start(
     attempt_seed: u64,
     perturbation_seed: u64,
 ) {
-    if !construction_retry_trace_enabled() {
-        return;
-    }
-
     tracing::debug!(
         target: "delaunay::bulk_retry",
         attempt,
@@ -6033,28 +6032,53 @@ pub(crate) fn log_construction_retry_start(
     );
 }
 
+/// A retry source can embed geometry in its Display implementation. Keep
+/// the DEBUG category independent of all nested formatting.
+trait RetryDiagnostic: fmt::Display {
+    fn category(&self) -> &'static str;
+}
+
+impl RetryDiagnostic for DelaunayTriangulationConstructionError {
+    fn category(&self) -> &'static str {
+        match self {
+            Self::Level5CertificationDisabled => "certification_disabled",
+            Self::ValidationConfiguration { .. } => "validation_configuration",
+            Self::ExplicitConstruction { .. } => "explicit_construction",
+            Self::Triangulation {
+                source: DelaunayConstructionFailure::InsertionConflictRegion { .. },
+            } => "insertion_conflict",
+            Self::Triangulation { .. } => "construction",
+        }
+    }
+}
+
+impl RetryDiagnostic for DelaunayConstructionRetryFailure {
+    fn category(&self) -> &'static str {
+        match self {
+            Self::Construction { source } => source.category(),
+            Self::DelaunayValidation { .. } => "delaunay_validation",
+        }
+    }
+}
+
 /// Emits retry attempt outcomes with optional construction statistics.
-pub(crate) fn log_construction_retry_result(
+fn log_construction_retry_result(
     attempt: usize,
     attempt_seed: Option<u64>,
     perturbation_seed: u64,
     outcome: &'static str,
-    error: Option<&str>,
+    error: Option<&dyn RetryDiagnostic>,
     stats: Option<&ConstructionStatistics>,
 ) {
-    if !construction_retry_trace_enabled() {
-        return;
-    }
-
     let attempt_seed_display =
-        attempt_seed.map_or_else(|| String::from("input-order"), |seed| format!("0x{seed:X}"));
-    let error_display = error.unwrap_or("-");
+        || attempt_seed.map_or_else(|| String::from("input-order"), |seed| format!("0x{seed:X}"));
+    let category = error.map_or("-", RetryDiagnostic::category);
 
     if let Some(stats) = stats {
         tracing::debug!(
             target: "delaunay::bulk_retry",
             attempt,
-            attempt_seed = %attempt_seed_display,
+            attempt_seed = %attempt_seed_display(),
             perturbation_seed = format_args!("0x{:X}", perturbation_seed),
             outcome,
             inserted = stats.inserted,
@@ -6064,27 +6088,23 @@ pub(crate) fn log_construction_retry_result(
             max_attempts = stats.max_attempts,
             simplices_removed_total = stats.simplices_removed_total,
             simplices_removed_max = stats.simplices_removed_max,
-            error = %error_display,
+            error = %category,
             "shuffled retry attempt result (with stats)"
         );
     } else {
         tracing::debug!(
             target: "delaunay::bulk_retry",
             attempt,
-            attempt_seed = %attempt_seed_display,
+            attempt_seed = %attempt_seed_display(),
             perturbation_seed = format_args!("0x{:X}", perturbation_seed),
             outcome,
-            error = %error_display,
+            error = %category,
             "shuffled retry attempt result"
         );
     }
-}
-
-/// Enables release-visible retry-boundary tracing for bulk construction.
-fn construction_retry_trace_enabled() -> bool {
-    bulk_progress_every_from_env().is_some()
-        || env::var_os("DELAUNAY_DEBUG_SHUFFLE").is_some()
-        || env::var_os("DELAUNAY_INSERT_TRACE").is_some()
+    if let Some(error) = error {
+        tracing::trace!(target: "delaunay::bulk_retry", attempt, %error, "shuffled retry failure detail");
+    }
 }
 
 #[cfg(test)]
@@ -6706,6 +6726,104 @@ mod tests {
     }
 
     #[test]
+    fn shuffled_retry_trace_formats_only_requested_errors() {
+        use std::cell::Cell;
+
+        struct CountedError(Cell<usize>);
+
+        impl RetryDiagnostic for CountedError {
+            fn category(&self) -> &'static str {
+                "test_category"
+            }
+        }
+
+        impl fmt::Display for CountedError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str("retry failed")
+            }
+        }
+
+        let stats = ConstructionStatistics::default();
+        for statistics in [None, Some(&stats)] {
+            let error = CountedError(Cell::new(0));
+            let log =
+                || log_construction_retry_result(0, None, 0, "failed", Some(&error), statistics);
+            let ((), silent) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::INFO, log);
+            assert_eq!(silent, "");
+            assert_eq!(error.0.get(), 0);
+
+            let ((), output) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::DEBUG, log);
+            assert!(output.contains("error=test_category"), "{output}");
+            assert_eq!(error.0.get(), 0);
+            let ((), output) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::TRACE, log);
+            assert!(output.contains("error=retry failed"), "{output}");
+            assert_eq!(error.0.get(), 1);
+        }
+    }
+
+    #[test]
+    fn shuffled_retry_trace_preserves_failures_with_and_without_statistics() {
+        let vertices = [0.0, 1.0, 2.0, 3.0].map(|x| vertex![x, 0.0].unwrap());
+        let options = ConstructionOptions::default()
+            .with_insertion_order(InsertionOrderStrategy::Input)
+            .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+            .with_retry_policy(RetryPolicy::Shuffled {
+                attempts: NonZeroUsize::MIN,
+                base_seed: Some(7),
+            });
+        for with_stats in [false, true] {
+            let build = || {
+                let builder =
+                    DelaunayTriangulation::builder(&vertices).construction_options(options);
+                if with_stats {
+                    builder.build_with_statistics().unwrap_err().error
+                } else {
+                    builder.build().unwrap_err()
+                }
+            };
+            let (baseline, silent) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::INFO, build);
+            assert_eq!(silent, "");
+            let (error, output) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::DEBUG, build);
+            assert_eq!(error, baseline);
+            let DelaunayTriangulationConstructionError::Triangulation {
+                source:
+                    DelaunayConstructionFailure::ShuffledRetryExhausted {
+                        attempt_count: 2,
+                        source,
+                    },
+            } = error
+            else {
+                panic!("expected shuffled retry exhaustion, got {error:?}");
+            };
+            assert_eq!(output.matches("outcome=\"failed\"").count(), 2, "{output}");
+            assert_eq!(
+                output.contains("result (with stats)"),
+                with_stats,
+                "{output}"
+            );
+            assert!(
+                output.contains(&format!(" error={}", source.category())),
+                "{output}"
+            );
+            #[cfg(debug_assertions)]
+            assert!(
+                output.contains(&format!("last_error={}", source.category())),
+                "{output}"
+            );
+            let (traced_error, trace) =
+                crate::tests::capture_trace("delaunay::bulk_retry", tracing::Level::TRACE, build);
+            assert_eq!(traced_error, baseline);
+            assert!(trace.contains(&format!(" error={source}")), "{trace}");
+        }
+    }
+
+    #[test]
     fn shuffled_statistics_preserve_degeneracy_after_retry_exhaustion() {
         // No permutation of this input can form an initial triangle.
         let vertices = [0.0, 1.0, 2.0, 3.0].map(|x| vertex![x, 0.0].unwrap());
@@ -7018,6 +7136,330 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].elapsed_nanos >= pair[1].elapsed_nanos)
         );
+    }
+
+    fn bulk_trace_vertices() -> [Vertex<(), 2>; 6] {
+        [
+            vertex!([0.0, 0.0]).unwrap(),
+            vertex!([4.0, 0.0]).unwrap(),
+            vertex!([0.0, 4.0]).unwrap(),
+            vertex!([0.25, 0.5]).unwrap(),
+            vertex!([1.0, 0.5]).unwrap(),
+            vertex!([0.5, 2.5]).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn bulk_progress_respects_event_and_field_filters() {
+        use tracing_subscriber::filter::filter_fn;
+
+        let vertices = bulk_trace_vertices();
+        for require_field in [false, true] {
+            let filter = filter_fn(move |meta| {
+                meta.target() == "delaunay::bulk_progress"
+                    && meta.is_event()
+                    && (!require_field || meta.fields().field("bulk_processed").is_some())
+            });
+            let (dt, output) = crate::tests::capture_filtered_trace(filter, || {
+                DelaunayTriangulationBuilder::new(&vertices)
+                    .build()
+                    .unwrap()
+            });
+            dt.validate().unwrap();
+            assert_eq!(output.matches("bulk_processed=3").count(), 1, "{output}");
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    mod conflict_tracing {
+        use super::*;
+        use crate::geometry::kernel::Kernel;
+        use crate::geometry::predicates::InSphere;
+        use crate::geometry::robust_predicates::InsphereConsistencyError;
+        use std::cell::Cell;
+        use tracing_subscriber::{EnvFilter, Layer, Registry, filter::filter_fn};
+
+        #[derive(Clone, Debug)]
+        struct WitnessKernel;
+
+        impl ExactPredicates<2> for WitnessKernel {}
+
+        impl Kernel<2> for WitnessKernel {
+            type Scalar = f64;
+
+            fn orientation(&self, points: &[Point<2>]) -> Result<i32, CoordinateConversionError> {
+                AdaptiveKernel::<f64>::new().orientation(points)
+            }
+
+            fn in_sphere(
+                &self,
+                _: &[Point<2>],
+                _: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                Err(CoordinateConversionError::InsphereInconsistency {
+                    source: InsphereConsistencyError::DirectContradiction {
+                        determinant_result: InSphere::INSIDE,
+                        distance_result: InSphere::OUTSIDE,
+                    },
+                    simplex_points: "private-simplex".into(),
+                    test_point: "private-query".into(),
+                })
+            }
+
+            fn in_sphere_positive_oriented(
+                &self,
+                simplex: &[Point<2>],
+                query: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                self.in_sphere(simplex, query)
+            }
+        }
+
+        #[test]
+        fn shuffled_retry_trace_keeps_nested_witnesses_out_of_debug() {
+            type Mesh2 = DelaunayTriangulation<WitnessKernel, (), (), 2>;
+            let vertices = [
+                vertex![0.0, 0.0].unwrap(),
+                vertex![1.0, 0.0].unwrap(),
+                vertex![0.0, 1.0].unwrap(),
+                vertex![0.25, 0.25].unwrap(),
+            ];
+            // Keep the query interior on both attempts. Shuffling it into the
+            // initial triangle sends the fourth point down the hull path.
+            let seed = (1_u64..=64)
+                .find(|seed| {
+                    let mut shuffled = vertices;
+                    Mesh2::shuffle_vertices(
+                        &mut shuffled,
+                        seed.wrapping_add(DELAUNAY_SHUFFLE_SEED_SALT),
+                    );
+                    shuffled[3].uuid() == vertices[3].uuid()
+                })
+                .unwrap();
+            let options = ConstructionOptions::default()
+                .with_insertion_order(InsertionOrderStrategy::Input)
+                .with_initial_simplex_strategy(InitialSimplexStrategy::First)
+                .with_retry_policy(RetryPolicy::Shuffled {
+                    attempts: NonZeroUsize::MIN,
+                    base_seed: Some(seed),
+                });
+            for with_stats in [false, true] {
+                let build = || {
+                    let topology = TopologyGuarantee::PLManifold;
+                    if with_stats {
+                        Mesh2::build_with_kernel_options_and_statistics(
+                            &WitnessKernel,
+                            &vertices,
+                            topology,
+                            options,
+                        )
+                        .unwrap_err()
+                        .error
+                    } else {
+                        Mesh2::build_with_kernel_options(
+                            &WitnessKernel,
+                            &vertices,
+                            topology,
+                            options,
+                        )
+                        .unwrap_err()
+                    }
+                };
+                let (error, debug) = crate::tests::capture_trace(
+                    "delaunay::bulk_retry",
+                    tracing::Level::DEBUG,
+                    build,
+                );
+                let (traced, trace) = crate::tests::capture_trace(
+                    "delaunay::bulk_retry",
+                    tracing::Level::TRACE,
+                    build,
+                );
+                assert_eq!(error, traced);
+                assert!(debug.contains("shuffled retry attempt result"), "{debug}");
+                for witness in ["private-simplex", "private-query"] {
+                    assert!(trace.contains(witness), "{trace}");
+                    assert!(!debug.contains(witness), "{debug}");
+                }
+            }
+        }
+
+        /// Count real predicate work independently of whether any event is emitted.
+        #[derive(Clone)]
+        struct CountingKernel<'a>(&'a Cell<usize>);
+
+        impl ExactPredicates<2> for CountingKernel<'_> {}
+
+        impl Kernel<2> for CountingKernel<'_> {
+            type Scalar = f64;
+
+            fn orientation(&self, points: &[Point<2>]) -> Result<i32, CoordinateConversionError> {
+                AdaptiveKernel::<f64>::new().orientation(points)
+            }
+
+            fn in_sphere(
+                &self,
+                simplex: &[Point<2>],
+                query: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                self.0.set(self.0.get() + 1);
+                AdaptiveKernel::<f64>::new().in_sphere(simplex, query)
+            }
+
+            fn in_sphere_positive_oriented(
+                &self,
+                simplex: &[Point<2>],
+                query: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                self.0.set(self.0.get() + 1);
+                AdaptiveKernel::<f64>::new().in_sphere_positive_oriented(simplex, query)
+            }
+        }
+
+        type Mesh = Vec<(SimplexKey, Vec<VertexKey>, Vec<Option<SimplexKey>>)>;
+
+        fn build(
+            vertices: &[Vertex<(), 2>],
+            filter: impl Layer<Registry> + Send + Sync + 'static,
+        ) -> ((usize, Mesh), String) {
+            let calls = Cell::new(0);
+            let (dt, output) = crate::tests::capture_filtered_trace(filter, || {
+                DelaunayTriangulationBuilder::new(vertices)
+                    .build_with_kernel(&CountingKernel(&calls))
+                    .unwrap()
+            });
+            let count = calls.get();
+            assert_eq!(dt.number_of_vertices(), vertices.len());
+            assert_eq!(dt.number_of_simplices(), 7);
+            dt.validate().unwrap();
+            let mesh = dt
+                .simplices()
+                .map(|(key, simplex)| {
+                    let neighbors = simplex.neighbor_keys().into_iter().flatten().collect();
+                    (key, simplex.vertices().to_vec(), neighbors)
+                })
+                .collect();
+            ((count, mesh), output)
+        }
+
+        #[test]
+        fn test_verify_conflict_region_completeness_bfs_filter_keeps_walk_local() {
+            let vertices = bulk_trace_vertices();
+            let (baseline, _) = build(&vertices, EnvFilter::new("off"));
+            let (calls, output) = build(&vertices, EnvFilter::new("delaunay::conflict=trace"));
+            assert!(baseline.0 > 0);
+            assert_eq!(calls, baseline, "{output}");
+            assert!(!output.contains("brute_force_conflict"));
+            #[cfg(debug_assertions)]
+            assert!(output.contains("in_conflict="), "{output}");
+        }
+
+        #[test]
+        fn test_verify_conflict_region_completeness_explicit_query_owns_scan() {
+            let vertices = bulk_trace_vertices();
+            let calls = Cell::new(0);
+            for end in 3..6 {
+                let dt = DelaunayTriangulationBuilder::new(&vertices[..end])
+                    .build_with_kernel(&CountingKernel(&calls))
+                    .unwrap();
+                let start = dt.simplices().next().unwrap().0;
+                calls.set(0);
+                let region = dt
+                    .find_conflict_region(vertices[end].point(), start)
+                    .unwrap();
+                assert_eq!(calls.get(), 1 + 2 * (end - 3));
+                let (missed, output) = crate::tests::capture_trace(
+                    "delaunay::verify::conflict",
+                    tracing::Level::TRACE,
+                    || region.number_of_missed_simplices().unwrap(),
+                );
+                assert!(missed <= region.len());
+                assert_eq!(
+                    output.matches("brute_force_conflict=").count(),
+                    1,
+                    "{output}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_verify_conflict_region_completeness_follows_event_interest() {
+            fn events_only(meta: &tracing::Metadata<'_>) -> bool {
+                meta.is_event()
+            }
+
+            let vertices = bulk_trace_vertices();
+            let (baseline, _) = build(&vertices, EnvFilter::new("off"));
+            let (rejected, silent) = build(&vertices, filter_fn(|meta| !meta.is_event()));
+            let (accepted, events) = build(&vertices, filter_fn(events_only));
+            let (selected, fields) = build(
+                &vertices,
+                filter_fn(|meta| meta.fields().field("brute_force_conflict").is_some()),
+            );
+            assert_eq!(rejected, baseline);
+            assert!(!silent.contains("brute_force_conflict"));
+            for (work, output) in [
+                (accepted, events),
+                (selected, fields),
+                build(&vertices, EnvFilter::new("delaunay=debug")),
+                build(&vertices, EnvFilter::new("delaunay=trace")),
+            ] {
+                assert_eq!(work.0, baseline.0, "subscriber changed in-sphere work");
+                assert_eq!(work.1, baseline.1, "subscriber changed mesh or adjacency");
+                assert!(!output.contains("brute_force_conflict"), "{output}");
+                assert!(!output.contains("ridge-link validation passed after insertion"));
+                assert!(!output.contains("post-insertion orientation audit"));
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_sampling_and_metrics_preserve_construction() {
+        use crate::diagnostics::{DuplicateDetectionCollector, TraceOptions};
+        let vertices = bulk_trace_vertices();
+        let build = || {
+            let dt: TestDelaunay<2> = DelaunayTriangulationBuilder::new(&vertices)
+                .build()
+                .unwrap();
+            dt.validate().unwrap();
+            (dt.number_of_vertices(), dt.number_of_simplices())
+        };
+        let expected = build();
+        assert_eq!(expected.0, vertices.len());
+        for (interval, count) in [(0, 0), (1, 3), (2, 2), (4, 1)] {
+            let options = TraceOptions {
+                bulk_progress_every: interval,
+                ..TraceOptions::default()
+            };
+            let collector = DuplicateDetectionCollector::default();
+            let (observed, progress) = collector.scope(|| {
+                options.scope(|| {
+                    crate::tests::capture_trace(
+                        "delaunay::bulk_progress",
+                        tracing::Level::DEBUG,
+                        build,
+                    )
+                })
+            });
+            assert_eq!(observed, expected);
+            assert_eq!(
+                progress.matches("bulk-construction progress").count(),
+                count,
+                "{progress}"
+            );
+            assert!(!progress.contains("coords="));
+            assert!(collector.snapshot().total_checks > 0);
+        }
+        for level in [tracing::Level::DEBUG, tracing::Level::TRACE] {
+            let (observed, output) =
+                crate::tests::capture_trace("delaunay::insertion", level, build);
+            assert_eq!(observed, expected);
+            assert_eq!(
+                output.contains("coords="),
+                level == tracing::Level::TRACE,
+                "{output}"
+            );
+        }
     }
 
     #[test]
@@ -7495,6 +7937,22 @@ mod tests {
         ],
         [0, 6, 7, 8, 9, 10]
     );
+
+    #[test]
+    fn signed_basis_extrema_respect_candidate_budget_and_span() {
+        let coords: Vec<[f64; 16]> = (0..32)
+            .map(|i| {
+                let mut point = [0.; 16];
+                point[i / 2] = if i % 2 == 0 { 1. } else { -1. };
+                point
+            })
+            .collect();
+        let pool = initial_simplex_candidate_pool_indices(&coords);
+        assert_eq!(pool.len(), 18);
+        for (axis, _) in coords[0].iter().enumerate() {
+            assert!(pool.iter().any(|&i| coords[i][axis] != 0.));
+        }
+    }
 
     #[test]
     fn test_select_max_volume_simplex_indices_rejects_degenerate_pool() {
@@ -8251,6 +8709,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_trace_keeps_coordinates_in_the_error_and_trace_only() {
+        let mut vertices = simplex_vertices::<2>();
+        vertices.push(vertex!([0.0, 0.0]).unwrap());
+        for level in [tracing::Level::DEBUG, tracing::Level::TRACE] {
+            let ((dt, stats), output) = crate::tests::capture_trace("delaunay", level, || {
+                DelaunayTriangulationBuilder::new(&vertices)
+                    .construction_options(
+                        ConstructionOptions::default()
+                            .with_insertion_order(InsertionOrderStrategy::Input)
+                            .with_retry_policy(RetryPolicy::Disabled),
+                    )
+                    .build_with_statistics()
+                    .unwrap()
+            });
+            dt.validate().unwrap();
+            assert_matches!(&stats.skip_samples[0].error,
+                InsertionError::DuplicateCoordinates { coordinates }
+                if *coordinates == CoordinateValues::from([0.0, 0.0]));
+            assert!(output.contains("duplicate"), "{output}");
+            assert_eq!(
+                output.contains("[0.0, 0.0]"),
+                level == tracing::Level::TRACE,
+                "{output}"
+            );
+        }
+    }
+
     macro_rules! gen_constructor_statistics_tests {
         ($dim:literal) => {
             pastey::paste! {
@@ -8378,6 +8864,15 @@ mod tests {
         let flip_error =
             DelaunayRepairError::from(FlipError::UnsupportedDimension { dimension: 1 });
         assert!(!TestDelaunay::<4>::can_soft_fail(&flip_error));
+        let fallback = completion_fallback_error(&nonconvergent, flip_error.clone());
+        assert!(TestDelaunay::<4>::is_non_retryable_construction_error(
+            &fallback
+        ));
+        assert!(
+            matches!(fallback,DelaunayTriangulationConstructionError::Triangulation {
+            source:DelaunayConstructionFailure::CompletionRepairFallback{seeded,source}
+        } if *seeded == nonconvergent && *source == flip_error)
+        );
 
         let topology_error = DelaunayRepairError::InvalidTopology {
             required: TopologyGuarantee::PLManifold,
@@ -8795,6 +9290,18 @@ mod tests {
     }
 
     #[test]
+    fn final_delaunay_validation_context_display() {
+        assert_eq!(
+            FinalDelaunayValidationContext::ConstructionFinalize.to_string(),
+            "Delaunay validation failed after construction"
+        );
+        assert_eq!(
+            FinalDelaunayValidationContext::PeriodicQuotientDelaunay.to_string(),
+            "periodic quotient failed final Level 5 Delaunay validation"
+        );
+    }
+
+    #[test]
     fn test_map_insertion_error_cavity_filling() {
         let error = InsertionError::CavityFilling {
             reason: CavityFillingError::EmptyFanTriangulation,
@@ -8803,7 +9310,7 @@ mod tests {
         assert!(
             matches!(
                 mapped,
-                TriangulationConstructionError::InsertionCavityFilling {
+                DelaunayConstructionFailure::InsertionCavityFilling {
                     source: CavityFillingError::EmptyFanTriangulation
                 }
             ),
@@ -8819,7 +9326,7 @@ mod tests {
 
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InternalInconsistency { message }
+            DelaunayConstructionFailure::InternalInconsistency { message }
                 if message == "published 3D owner entered the unpublished construction path"
         );
     }
@@ -8835,7 +9342,7 @@ mod tests {
         assert!(
             matches!(
                 mapped,
-                TriangulationConstructionError::InsertionNeighborWiring {
+                DelaunayConstructionFailure::InsertionNeighborWiring {
                     source: NeighborWiringError::MissingSimplex { .. }
                 }
             ),
@@ -8852,7 +9359,7 @@ mod tests {
         };
         let mapped = TestDelaunay::<3>::map_insertion_error(error);
         assert!(
-            matches!(mapped, TriangulationConstructionError::Tds { source: _ }),
+            matches!(mapped, DelaunayConstructionFailure::Tds { reason: _ }),
             "TopologyValidation should map to Tds(ValidationError), got: {mapped:?}"
         );
     }
@@ -8865,7 +9372,7 @@ mod tests {
         };
         let mapped = TestDelaunay::<3>::map_insertion_error(error);
         assert!(
-            matches!(mapped, TriangulationConstructionError::Tds { source: _ }),
+            matches!(mapped, DelaunayConstructionFailure::Tds { reason: _ }),
             "DuplicateUuid should map to Tds(DuplicateUuid), got: {mapped:?}"
         );
     }
@@ -8879,7 +9386,7 @@ mod tests {
         assert!(
             matches!(
                 mapped,
-                TriangulationConstructionError::DuplicateCoordinates { .. }
+                DelaunayConstructionFailure::DuplicateCoordinates { .. }
             ),
             "DuplicateCoordinates should be preserved, got: {mapped:?}"
         );
@@ -8897,7 +9404,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(conflict);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionConflictRegion {
+            DelaunayConstructionFailure::InsertionConflictRegion {
                 source: ConflictError::OpenBoundary { .. },
             }
         );
@@ -8908,7 +9415,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(location);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionLocation {
+            DelaunayConstructionFailure::InsertionLocation {
                 source: LocateError::EmptyTriangulation,
             }
         );
@@ -8920,7 +9427,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(non_manifold);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionNonManifoldTopology {
+            DelaunayConstructionFailure::InsertionNonManifoldTopology {
                 facet_hash: 0xab,
                 simplex_count: 3,
             }
@@ -8932,7 +9439,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(hull);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionHullExtension {
+            DelaunayConstructionFailure::InsertionHullExtension {
                 reason: HullExtensionReason::NoVisibleFacets,
             }
         );
@@ -8943,7 +9450,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(delaunay);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionDelaunayValidation { .. }
+            DelaunayConstructionFailure::InsertionDelaunayValidation { .. }
         );
 
         let topology = InsertionError::TopologyValidationFailed {
@@ -8957,7 +9464,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(topology);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::InsertionTopologyValidation { .. }
+            DelaunayConstructionFailure::InsertionTopologyValidation { .. }
         );
     }
 
@@ -9006,7 +9513,7 @@ mod tests {
             ] {
                 assert_eq!(
                     TestDelaunay::<3>::map_insertion_error(insertion_error),
-                    TriangulationConstructionError::InsertionRealizationValidation {
+                    DelaunayConstructionFailure::InsertionRealizationValidation {
                         source: source.clone(),
                     }
                 );
@@ -9084,11 +9591,10 @@ mod tests {
             .and_then(|source| source.downcast_ref::<HullExtensionReason>());
         assert_eq!(source, Some(&HullExtensionReason::NoVisibleFacets));
 
-        let failure = DelaunayConstructionFailure::from(
-            TriangulationConstructionError::InsertionDelaunayValidation {
+        let failure =
+            TestDelaunay::<3>::map_insertion_error(InsertionError::DelaunayValidationFailed {
                 source: synthetic_delaunay_verification_error(),
-            },
-        );
+            });
         assert_matches!(
             failure,
             DelaunayConstructionFailure::InsertionDelaunayValidation {
@@ -9256,7 +9762,7 @@ mod tests {
         assert!(
             matches!(
                 mapped,
-                TriangulationConstructionError::InsertionDelaunayRepair {
+                DelaunayConstructionFailure::InsertionDelaunayRepair {
                     context: DelaunayRepairFailureContext::LocalRepair,
                     ref source,
                 } if matches!(
@@ -9281,7 +9787,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(error);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::LocalRepairBudgetExceeded {
+            DelaunayConstructionFailure::LocalRepairBudgetExceeded {
                 max_simplices_removed: 2,
                 attempted: 3,
             }
@@ -9309,7 +9815,7 @@ mod tests {
         let mapped = TestDelaunay::<3>::map_insertion_error(error);
         assert_matches!(
             mapped,
-            TriangulationConstructionError::SpatialIndexConstruction {
+            DelaunayConstructionFailure::SpatialIndexConstruction {
                 reason: SpatialIndexConstructionFailure::NonPositiveCellSize { value }
             } if value == CoordinateConversionValue::from_f64(0.0)
         );

@@ -9,16 +9,16 @@ use super::{
     FlipContext, FlipContextDyn, FlipContextError, FlipDirection, FlipError, FlipInfo,
     FlipMutationError, FlipNeighborWiringError, FlipPredicateError, FlipPredicateOperation,
     GlobalTopologyModel, GlobalTopologyModelAdapter, MAX_PRACTICAL_DIMENSION_SIZE, NeighborSlot,
-    NeighborValidationError, Orientation, Point, PreparedFlip, RemovedSimplexVertexSnapshot,
+    NeighborValidationError, Orientation, PreparedFlip, RemovedSimplexVertexSnapshot,
     ReplacementPeriodicOffsets, ReplacementSimplexVertices, Simplex, SimplexKey, SimplexKeyBuffer,
-    SmallBuffer, Tds, TdsValidationFailure, VertexKey, VertexKeyList, env,
-    external_facets_for_boundary, extract_cavity_boundary, facet_order, lift_vertex_point,
-    normalized_facet_order_with_offsets, orient_replacement_simplices,
-    periodic_offsets_or_zero_frame, replacement_simplex_periodic_offsets, robust_orientation,
-    validate_periodic_offset_len, validate_replacement_orientation, vertices_to_points,
-    wire_cavity_neighbors,
+    SmallBuffer, Tds, TdsValidationFailure, VertexKey, VertexKeyList, external_facets_for_boundary,
+    extract_cavity_boundary, facet_order, normalized_facet_order_with_offsets,
+    orient_replacement_simplices, periodic_offsets_or_zero_frame,
+    replacement_simplex_periodic_offsets, robust_orientation, validate_periodic_offset_len,
+    validate_replacement_orientation, vertices_to_points, wire_cavity_neighbors,
 };
 use crate::core::util::permutation::permutation_odd;
+use crate::geometry::predicates::{exact_lift_orientation, exact_periodic_image};
 
 pub(super) fn snapshot_removed_simplex_vertices<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
@@ -314,41 +314,33 @@ pub(super) fn prepare_bistellar_flip<U, V, const D: usize>(
         if newly_inserted_vertex.is_some() {
             continue;
         }
-        let points = replacement_points(tds, topology_model, vertices, offsets.as_deref())?;
-
-        // Exact orientation: reject degenerate simplices and canonicalize to
-        // positive orientation in one pass.  This function uses
-        // robust_orientation (exact arithmetic, no SoS) rather than any
-        // kernel predicate, so it is kernel-independent.
-        match robust_orientation(&points) {
-            Err(e) => {
-                return Err(FlipPredicateError::coordinate_conversion(
-                    FlipPredicateOperation::ReplacementSimplexOrientation,
-                    e,
-                )
-                .into());
-            }
-            Ok(Orientation::DEGENERATE) => {
-                if env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
-                    tracing::debug!(
-                        k_move,
-                        direction = ?direction,
-                        removed_face = ?removed_face_vertices,
-                        inserted_face = ?inserted_face_vertices,
-                        vertices = ?vertices,
-                        "[repair] flip degenerate simplex (exact)"
-                    );
-                }
+        match replacement_orientation(
+            tds,
+            topology_model,
+            vertices,
+            offsets.as_deref(),
+            FlipPredicateOperation::ReplacementSimplexOrientation,
+        )? {
+            Orientation::DEGENERATE => {
+                tracing::debug!(
+                    target: super::repair_queue::FACET_TRACE_TARGET,
+                    k_move,
+                    ?direction,
+                    removed_face = ?removed_face_vertices,
+                    inserted_face = ?inserted_face_vertices,
+                    ?vertices,
+                    "degenerate replacement simplex"
+                );
                 return Err(FlipError::DegenerateSimplex);
             }
-            Ok(Orientation::NEGATIVE) => {
+            Orientation::NEGATIVE => {
                 // Canonicalize to positive orientation by swapping two vertices.
                 vertices.swap(0, 1);
                 if let Some(offsets) = offsets {
                     offsets.swap(0, 1);
                 }
             }
-            Ok(Orientation::POSITIVE) => {}
+            Orientation::POSITIVE => {}
         }
     }
 
@@ -957,23 +949,37 @@ pub(super) fn flip_trial_neighbor_orientation_parity<V, const D: usize>(
     ))
 }
 
-/// Materialize points in exactly the chart whose offsets will be stored on the simplex.
-pub(super) fn replacement_points<U, V, const D: usize>(
+/// Use the same exact image coordinates as Level 4 before and after cavity ordering.
+pub(super) fn replacement_orientation<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     topology_model: &GlobalTopologyModelAdapter<D>,
     vertices: &[VertexKey],
     offsets: Option<&[[i8; D]]>,
-) -> Result<SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>, FlipError> {
-    if let Some(offsets) = offsets
+    operation: FlipPredicateOperation,
+) -> Result<Orientation, FlipError> {
+    let points = vertices_to_points(tds, vertices)?;
+    let sign = if let Some(offsets) = offsets
         && topology_model.supports_periodic_orientation_offsets()
+        && let Some(domain) = topology_model.periodic_domain()
     {
-        return vertices
-            .iter()
-            .zip(offsets)
-            .map(|(&key, &offset)| lift_vertex_point(tds, topology_model, key, Some(offset)))
-            .collect();
-    }
-    vertices_to_points(tds, vertices)
+        let mut lifted = Vec::with_capacity(points.len());
+        for ((&vertex_key, point), &offset) in vertices.iter().zip(&points).zip(offsets) {
+            // The model still rejects unrepresentable images. Its rounded
+            // output cannot certify the sign of a nearly flat replacement.
+            topology_model
+                .lift_for_orientation(*point.coords(), Some(offset))
+                .map_err(|source| FlipPredicateError::PeriodicVertexLift { vertex_key, source })?;
+            lifted.push(exact_periodic_image(
+                point.coords(),
+                domain.periods(),
+                offset.map(i64::from),
+            ));
+        }
+        exact_lift_orientation(&lifted)
+    } else {
+        robust_orientation(&points)
+    };
+    sign.map_err(|source| FlipPredicateError::coordinate_conversion(operation, source).into())
 }
 
 /// A face is present if every vertex matches under the same lattice translation.
@@ -1061,7 +1067,7 @@ mod tests {
     use super::super::test_support::init_tracing;
     use super::super::*;
     use super::*;
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::facet::facet_key_from_vertices;
     use crate::core::test_support::{assert_same_vertex_simplex_topology, snapshot_topology};
     use crate::vertex;

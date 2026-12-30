@@ -99,8 +99,17 @@ where
                 source: Box::new(source),
             })
     }
+}
 
+impl<K, U: Copy, V: Copy, const D: usize> Triangulation<K, U, V, D>
+where
+    K: Kernel<D, Scalar = f64>,
+{
     /// Deletes a vertex by hull clipping or cavity retriangulation, preserving Levels 1–4.
+    ///
+    /// Use a key from this owner. Diverged clones can assign the same slot
+    /// and generation to unrelated vertices. For a detached edit, resolve the
+    /// vertex on this owner and verify its UUID before deletion.
     ///
     /// Returns the number of removed simplices, or zero for a missing key.
     /// A supporting Euclidean hull corner needs no replacement simplices; exact
@@ -284,6 +293,35 @@ mod tests {
         assert_eq!(tri.topology_generation(), generation);
         assert_eq!(tri.topology_construction_provenance, evidence);
         assert_eq!(tri.validation_policy(), ValidationPolicy::ExplicitOnly);
+        tri.validate_realization().unwrap();
+    }
+
+    #[test]
+    fn deletion_only_requires_copyable_labels() {
+        #[derive(Clone, Copy)]
+        struct Label(u8);
+        let vertices = [[0., 0.], [1., 0.], [0., 1.], [0.2, 0.2]]
+            .map(|p| vertex!(p; data = Label(9)).unwrap());
+        let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3]])
+            .simplex_data_type::<Label>()
+            .build()
+            .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .build()
+            .map_err(crate::refinement::RefinementError::into_reason)
+            .unwrap();
+        let center = tri
+            .vertices()
+            .find(|(_, v)| v.uuid() == vertices[3].uuid())
+            .unwrap()
+            .0;
+        assert_eq!(tri.delete_vertex(center).unwrap(), 3);
+        let corner = tri.vertices().next().unwrap().0;
+        assert!(matches!(
+            tri.delete_vertex(corner),
+            Err(TriangulationEditError::Deletion { .. })
+        ));
+        assert_eq!(tri.vertex(corner).unwrap().data().unwrap().0, 9);
         tri.validate_realization().unwrap();
     }
 

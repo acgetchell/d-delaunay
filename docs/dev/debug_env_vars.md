@@ -1,31 +1,16 @@
-# Debug Environment Variables
+# Tracing and Diagnostic Controls
 
-Comprehensive reference for all `DELAUNAY_*` environment variables used for
-runtime diagnostics and debugging.
+The library emits structured `tracing` events. Applications, tests and benchmarks
+install their own subscribers. A subscriber can use `RUST_LOG`, or the caller
+can choose targets directly as in [Flip Repair](#flip-repair). For example,
+`RUST_LOG=warn,delaunay::repair::summary=debug` keeps ordinary warnings and
+adds one summary per repair attempt in a harness that reads `RUST_LOG`.
 
-**Build mode**: most variables are **debug-only** — gated behind
-`#[cfg(debug_assertions)]` and have no effect in release builds. Variables
-marked `[release]` in the tables below are also active in release builds
-(read without a debug-assertions gate). `[diagnostics]` additionally requires
-the `diagnostics` Cargo feature, in either build mode.
-This matters for large-scale investigations that need to run under
-`cargo test --release` or `cargo bench`.
-
-**Activation**: most variables are presence-activated (any value works, e.g.
-`DELAUNAY_DEBUG_CAVITY=1`). Variables that read a **value** are marked below.
-
-**Initialization and threads**: set diagnostic variables before launching the
-process. Several hot-path switches are cached on first use with `OnceLock` or
-`LazyLock`, so they are not live per-owner or per-thread settings. Concurrent
-calls share these cached values. One-shot traces select one caller across the
-process; scheduling determines which caller wins, and claiming a trace does not
-mean its output has finished. Tests should inject configuration directly rather
-than mutate the process environment.
-
-**Output**: all diagnostic output uses the `tracing` crate. Enable with a
-`tracing-subscriber` (e.g. `RUST_LOG=debug`).
-
----
+Tracing does not change algorithm selection or error propagation. For a
+separate point-location walk, call `locate_with_stats` without a hint. To
+compare local and global neighbor repair in a regression, invoke each helper
+on a separate copy of the fixture. See the
+[Rust guidelines](rust/reference.md#logging-and-diagnostics).
 
 ## Contents
 
@@ -38,92 +23,144 @@ than mutate the process environment.
 - [Flip Repair](#flip-repair)
 - [Predicates & Validation](#predicates--validation)
 - [Point Generation](#point-generation)
+- [Sampling and Metrics](#sampling-and-metrics)
 - [Large-Scale Debug Test Harness](#large-scale-debug-test-harness)
 - [Proptest Configuration](#proptest-configuration)
 - [Benchmarks](#benchmarks)
-- [Miscellaneous](#miscellaneous)
-
----
 
 ## Construction & Insertion
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_INSERT_TRACE` | presence | `delaunay/construction.rs` | `[release]` Per-insertion summary (vertex index, location, conflict size, suspicion flags) |
-| `DELAUNAY_BULK_PROGRESS_EVERY` | **value** (integer) | `delaunay/construction.rs` | `[release]` Periodic batch progress for post-simplex bulk vertices. |
-| `DELAUNAY_DEBUG_CAVITY_REDUCTION_ONCE` | presence | `triangulation/insertion.rs` | `[release]` One-shot cavity-reduction trace. |
-| `DELAUNAY_DEBUG_RETRYABLE_SKIP` | presence | `triangulation/insertion.rs` | `[release]` Retryable conflict skip trace with attempt and rollback context. |
-| `DELAUNAY_DEBUG_SHUFFLE` | presence | `delaunay/construction.rs` | Logs vertex shuffle order during batch construction |
-| `DELAUNAY_DUPLICATE_METRICS` | presence | `triangulation/insertion.rs` | `[release]` Duplicate-detection metrics (spatial hash grid stats) |
+| Target | Level | Evidence |
+|---|---|---|
+| `delaunay::insertion` | TRACE | Bulk insertion spans, vertex index, UUID, coordinates, timing and outcome |
+| `delaunay::bulk_progress` | DEBUG | Periodic progress after the initial simplex and a final sample |
+| `delaunay::bulk_retry` | DEBUG / TRACE | DEBUG reports seeds, outcomes and failure categories. TRACE adds errors that may contain coordinates. |
+| `delaunay::retryable_skip` | DEBUG | Retryable conflict skips with attempt and rollback counts |
 
 ## Point Location
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_LOCATE` | presence | `triangulation/insertion.rs` | Locate stats (walk steps, hint usage, fallback) |
-| `DELAUNAY_DEBUG_VALIDATE_LOCATE` | presence | `triangulation/insertion.rs` | Runs another locate walk without a hint and propagates errors. |
-
-A successful walk with `DELAUNAY_DEBUG_VALIDATE_LOCATE` does not force a
-brute-force comparison.
+The `delaunay::locate` target at TRACE reports the mode, hint and query
+point for each walk. Debug builds add walk length and fallback details
+for the walk insertion already performed.
 
 ## Conflict Region
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_CONFLICT` | presence | `core/algorithms/locate.rs` | Per-simplex insphere classification during BFS, including BFS boundary simplices |
-| `DELAUNAY_DEBUG_CONFLICT_PROGRESS` | presence | `core/algorithms/locate.rs` | Periodic progress during large BFS traversals |
-| `DELAUNAY_DEBUG_CONFLICT_PROGRESS_EVERY` | **value** (integer) | `core/algorithms/locate.rs` | Interval for progress logging (default: dimension-dependent) |
-| `DELAUNAY_DEBUG_CONFLICT_VERIFY` | presence | `triangulation/insertion.rs` | `[release]` `[diagnostics]` Brute-force BFS conflict-region completeness check |
-| `DELAUNAY_DEBUG_RIDGE_FAN_ONCE` | presence | `core/algorithms/locate.rs` | `[release]` One-shot ridge-fan dump (ridge verts, boundary facets, extras) |
+Debug builds expose `delaunay::conflict` at TRACE for the DFS frontier and
+per-simplex classifications. Use `delaunay::progress::conflict` at DEBUG for
+periodic counts and elapsed time. With the `diagnostics` feature, explicitly
+call `ConflictRegion::number_of_missed_simplices` to compare the traversal
+with the full query. The `delaunay::verify::conflict` target at TRACE records
+the comparison. Enabling it during insertion performs no additional scan.
 
 ## Cavity & Hull
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_CAVITY` | presence | `core/algorithms/insertion.rs`, `core/algorithms/locate.rs` | Cavity boundary, simplex provenance, orientation |
-| `DELAUNAY_DEBUG_HULL` | presence | `core/algorithms/insertion.rs`, `triangulation/insertion.rs` | Hull extension visibility, locate stats, neighbor summary |
-| `DELAUNAY_DEBUG_HULL_DETAIL` | presence | `core/algorithms/insertion.rs` | Per-facet orientation details during visibility computation |
+- `delaunay::cavity_reduction` at TRACE follows a failed extraction through
+  subsequent reduction attempts. `delaunay::ridge_fan_dump` at TRACE shows the
+  ridge, participating boundary facets and extra simplices. Both work in release.
+- In debug builds, `delaunay::cavity` at TRACE details extraction, filling and
+  wiring. `delaunay::hull` at DEBUG summarizes visibility. TRACE adds query
+  coordinates, facet orientations and exterior insertion details.
 
 ## Orientation
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_ORIENTATION` | presence | `triangulation/orientation.rs`, `triangulation/insertion.rs` | Orientation canonicalization and insertion audit |
+In debug builds, `delaunay::orientation` at TRACE reports the swap and
+degeneracy counts observed during canonicalization and samples the first
+three negative orientations. No predicates are replayed.
 
 ## Neighbor Wiring
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_NEIGHBORS` | presence | `core/algorithms/insertion.rs`, `triangulation/insertion.rs` | Neighbor symmetry after cavity/hull wiring |
-| `DELAUNAY_DEBUG_RIDGE_LINK` | presence | `core/algorithms/insertion.rs`, `triangulation/insertion.rs`, `topology/manifold.rs` | Ridge-link checks |
-| `DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD` | presence | `triangulation/repair.rs` | `[release]` Bypass local repair; use global rebuild for A/B isolation. |
+In debug builds, use `delaunay::neighbors` at TRACE for reciprocal pointers
+and `delaunay::ridge_link` at TRACE for witnesses from ridge-link validation.
+Request validation explicitly when an additional audit is needed.
 
 ## Flip Repair
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_REPAIR_TRACE` | presence | `flips/` | Per-flip trace: enqueue, skip, apply, context details |
-| `DELAUNAY_REPAIR_DEBUG_FACETS` | presence | `flips/` | Facet-level flip skip reasons (degenerate, duplicate, non-manifold, existing simplex) |
-| `DELAUNAY_REPAIR_DEBUG_POSTCONDITION_FACET` | presence | `flips/` | `[release]` One-shot snapshot of the first unresolved k=2 facet with last-flip overlap |
-| `DELAUNAY_REPAIR_DEBUG_PREDICATES` | presence | `flips/` | Insphere classification details for k=2 and k=3 violation checks |
-| `DELAUNAY_REPAIR_DEBUG_RIDGE` | presence | `flips/` | Ridge context snapshots during k=3 repair |
-| `DELAUNAY_REPAIR_DEBUG_RIDGE_LIMIT` | **value** (integer) | `flips/` | Maximum ridge debug snapshots (default: 64) |
-| `DELAUNAY_REPAIR_DEBUG_RIDGE_MIN_MULTIPLICITY` | **value** (integer) | `flips/` | `[release]` Skip low-mult; emit when `found >= N` (default: 0). |
-| `DELAUNAY_REPAIR_DEBUG_SUMMARY` | presence | `flips/` | Per-attempt repair summary (flips, checks, cycles, ambiguous, skips) |
+The `delaunay::repair::facets` target at `DEBUG` reports skipped flips, degeneracy and unresolved k=2 facets.
+At `TRACE` it also records the vertex keys and coordinates of both faces for
+each unresolved k=2 facet. The returned error always identifies the facet.
+
+An application using `tracing-subscriber` can select these events directly.
+Use `tracing::Level::TRACE` in the filter when you need coordinates.
+
+```rust
+use tracing_subscriber::{filter::Targets, prelude::*};
+
+let filter = Targets::new().with_target("delaunay::repair::facets", tracing::Level::DEBUG);
+let subscriber = tracing_subscriber::registry()
+    .with(filter)
+    .with(tracing_subscriber::fmt::layer());
+let _guard = tracing::subscriber::set_default(subscriber);
+// Run the repair on this thread while the guard is alive.
+```
+
+| Target | Level | Evidence |
+|---|---|---|
+| `delaunay::repair::batch` | DEBUG | Cadenced repair seeds, flips, queues and elapsed time |
+| `delaunay::repair::summary` | DEBUG | Per-attempt statistics and skip samples |
+| `delaunay::repair` | TRACE | Queue seeding, flips, cycles and verification |
+| `delaunay::repair::predicates` | TRACE | Violating or ambiguous k=2 classifications |
+| `delaunay::repair::ridge` | TRACE | Bounded k=3 ridge snapshots |
+| `delaunay::repair::postcondition` | TRACE | First unresolved facet per attempt, including predecessor context |
+
+Prefix filters on `delaunay::repair` can also enable its subtargets.
+Choose a narrower filter to control output on long runs.
 
 ## Predicates & Validation
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_STRICT_INSPHERE_CONSISTENCY` | presence | `geometry/robust_predicates.rs` | `[release]` Cached exact-vs-distance insphere diagnostic |
-| `DELAUNAY_DEBUG_LU_FALLBACK` | presence | `geometry/util/circumsphere.rs` | Logs rational solves after a rejected pivot or LU overflow |
+Call `delaunay::geometry::robust_predicates::robust_insphere_checked` to
+compare a query with the distance method through D = 6. A direct contradiction
+returns a typed error with coordinates. Boundary or unavailable distance
+results leave the robust result intact. Higher dimensions already use the
+distance fallback. Ordinary predicates and validation scans run independently.
+
+With `diagnostics`, `debug_print_first_delaunay_violation` uses
+`delaunay::validation::violation`. DEBUG reports counts, keys and neighbor
+slots. TRACE adds the first violating simplex's coordinates and its witness.
+For a periodic simplex, inspect the base points, offsets and periods together.
+The offending point is the exact image used by the empty-sphere check.
+Duplicate insertion errors retain coordinates even when DEBUG logs only the reason.
+
+In debug builds, `delaunay::circumsphere` at DEBUG reports LU fallback.
+TRACE adds call details. `delaunay::measures` at TRACE reports measure calls.
 
 ## Point Generation
 
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_RANDOM_BUILDER` | presence | `geometry/util/triangulation_generation.rs` | Random builder generation and retry traces |
-| `DELAUNAY_DEBUG_RANDOM_POINTSET_RETRIES` | presence | `geometry/util/triangulation_generation.rs` | Retry attempts during random point set generation |
+In debug builds, `delaunay::generation` at DEBUG reports random builder
+settings and retries. TRACE adds point and triangulation generator calls.
+
+## Sampling and Metrics
+
+Use `delaunay::diagnostics::TraceOptions` to bound a synchronous investigation.
+The subscriber still selects which events to emit.
+
+```rust
+use delaunay::diagnostics::{DuplicateDetectionCollector, TraceOptions};
+
+let mut options = TraceOptions::default();
+options.bulk_progress_every = 100;
+options.ridge_min_multiplicity = 3;
+let collector = DuplicateDetectionCollector::default();
+let result = options.scope(|| collector.scope(|| build_mesh()));
+let counts = collector.snapshot();
+```
+
+- Progress intervals default to 1,000 bulk vertices and 5,000 visited
+  simplices. Set an interval to zero to disable its progress events.
+- Each repair attempt permits 64 ridge snapshots by default across queue
+  processing and postcondition verification. A positive minimum multiplicity
+  excludes adjacency-only reports and smaller fans. When the minimum exceeds
+  four, a diagnostic walk can visit more simplices than the capped repair walk
+  to check the threshold. The repair decision and its reported count stay unchanged.
+- Ridge snapshots and fan dumps sample at most 16 entries per incident list.
+  Counts and truncation fields distinguish a sample from the complete fan.
+- Each scope admits one failed cavity reduction chain and one ridge fan dump
+  by default. Set `cavity_reduction_limit` and `ridge_fan_limit` to adjust
+  those budgets. Unscoped TRACE can report every chain and fan.
+- Nested scopes restore the previous settings and remaining budgets on return
+  or unwind. Scopes apply to synchronous work on the current thread. Install
+  a scope in each worker. Clones of the same collector share counters.
+  `Triangulation::duplicate_detection_metrics()` returns `None` outside a
+  collector scope. Metrics work without a subscriber.
 
 ## Large-Scale Debug Test Harness
 
@@ -147,17 +184,19 @@ Both debug modes require `TopologyGuarantee::PLManifold`.
 | `DELAUNAY_LARGE_DEBUG_INITIAL_SIMPLEX` | **value** | Batch initial simplex strategy: `max-volume` (default), `balanced`, or `first` |
 | `DELAUNAY_LARGE_DEBUG_DEBUG_MODE` | **value** | Validation cadence. `cadenced` (default) uses `OnSuspicion`. `always` or `strict` uses `Always`. |
 | `DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED` | **value** | Shuffle insertion order in incremental mode only |
-| `DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY` | **value** | Incremental progress interval; batch fallback if the canonical knob is unset |
+| `DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY` | **value** | Progress interval for either mode (default 1000, zero disables) |
 | `DELAUNAY_LARGE_DEBUG_VALIDATE_EVERY` | **value** | Validation interval |
 | `DELAUNAY_LARGE_DEBUG_VALIDATION` | **value** | Scope: `full` (Levels 1-5), `realization` (Level 4), or `construction` (Levels 1-3 + 5) |
 | `DELAUNAY_LARGE_DEBUG_REPAIR_EVERY` | **value** | Batch/incremental repair interval (default: 1) |
 | `DELAUNAY_LARGE_DEBUG_REPAIR_MAX_FLIPS` | **value** | Flip budget override |
 | `DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS` | **value** | Timeout, plus up to 100 ms waiting for diagnostics (0 = no cap) |
-| `DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT` | **value** | Maximum skipped-vertex percentage before failing (default: 5.0) |
+| `DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT` | **value** | Allowed skipped percentage (default 0.0). Positive budgets are for diagnostics only. |
 | `DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS` | **boolean** | Allow any number of vertex insertion skips |
 | `DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR` | **boolean** | Skip final global repair pass |
 | `DELAUNAY_LARGE_DEBUG_FALLBACK_REBUILD` | **boolean** | Allow final conversion to rebuild after bounded flip repair fails (disabled by default) |
-| `DELAUNAY_BATCH_REPAIR_TRACE` | presence | Trace cadenced batch-repair seed counts, flips, queues, and elapsed time |
+
+The harness selects `warn,delaunay::bulk_progress=debug` by default. Set
+`RUST_LOG` to override the filter. Each run has fresh trace budgets.
 
 The runtime-cap guard cancels and joins its watchdog on normal return or panic.
 Once the timeout wins, a separate reporter gets a 100 ms grace period to write
@@ -167,12 +206,13 @@ be missing or incomplete; a reporting failure must not suppress the abort.
 
 ## Proptest Configuration
 
-These variables configure property tests in `tests/proptest_*.rs`.
+Use `RUST_LOG=delaunay::proptest::rejects=debug` for acceptance and rejection
+counts. Failures include the counts even with logging disabled. The coverage
+workflow selects `delaunay::proptest::coverage` at INFO for higher-dimensional
+duplicate-cloud timings.
 
 | Variable | Activation | Description |
 |---|---|---|
-| `DELAUNAY_PROPTEST_REJECT_STATS` | presence | Log rejection statistics |
-| `DELAUNAY_PROPTEST_COVERAGE_LOGS` | presence | Log coverage statistics |
 | `DELAUNAY_ALLOW_SLOW_COSPHERICAL_FILTER` | presence | Allow slow cospherical point filtering |
 | `DELAUNAY_EMPTY_CIRCUMSPHERE_MAX_VERTICES_{D}D` | **value** | Cap 4D or 5D vertices in empty-circumsphere properties |
 
@@ -180,24 +220,26 @@ These variables configure property tests in `tests/proptest_*.rs`.
 
 ### CI Performance Suite
 
-These variables configure `benches/ci_performance_suite.rs` and run in
-release builds only.
-
-| Variable | Activation | Description |
-|---|---|---|
-| `DELAUNAY_BENCH_DISCOVER_SEEDS` | any value except `0` | Find and print stable seeds for selected construction cases before metric export or timing |
-| `DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT` | **value** (integer) | Maximum seeds to try per (dim, count) pair during discovery or fallback (default: 2000) |
-| `DELAUNAY_BENCH_EXPORT_METRICS` | any value except `0` | Print `api_benchmark_metric` vertex and simplex counts and skip construction timing |
-
-For a metric-only run, filter to `tds_new` and disable seed discovery.
-Without the filter, the other benchmark groups still run.
+Run seed discovery and metric export explicitly. Both commands accept a
+construction ID substring. Seed discovery also accepts a positive search
+limit per case after the filter (default 2000). An unmatched filter fails.
+Ordinary Criterion runs and `--test` always use the committed inputs.
+Preflight checks the `--test` output for every case found by `--list`.
+The measurement controller requests metrics in a separate process after sampling.
 
 ```bash
-DELAUNAY_BENCH_DISCOVER_SEEDS=0 DELAUNAY_BENCH_EXPORT_METRICS=1 \
-  cargo bench --profile perf --bench ci_performance_suite -- tds_new
+cargo bench --profile perf --bench ci_performance_suite -- --discover-seeds tds_new_3d 2000
+cargo bench --profile perf --bench ci_performance_suite -- --export-metrics tds_new
 ```
 
 ### Profiling Suite
+
+For Criterion runs with `bench-logging`, enable `delaunay::bench::seed`
+at DEBUG for the base seed or `delaunay::bench::memory` at DEBUG for the
+memory preflight. Use `delaunay::bench::allocation` at INFO for reservation
+comparisons. The harness restores the caller's subscriber before measurement. The
+[`--count-calls` workflow](../../benches/README.md#call-frequencies) bypasses
+Criterion logging. Its CSV `seed` column gives the derived case seed.
 
 These variables configure the focused diagnostic targets through
 `benches/common/profiling_fixtures.rs`. See the [profiling parity inventory](../../benches/README.md#profiling-suite).
@@ -217,9 +259,3 @@ direct 3D/4D diagnostic workloads with explicit command-line arguments.
 | Variable | Activation | Description |
 |---|---|---|
 | `MOVES_PER_SAMPLE` | **value** (integer) | `[release]` Number of independent fixture clones per Pachner stress Criterion sample |
-
-## Miscellaneous
-
-| Variable | Activation | Module | Description |
-|---|---|---|---|
-| `DELAUNAY_DEBUG_UNUSED_IMPORTS` | presence | `geometry/util/` | Internal call traces for measures, circumspheres, and point/triangulation generators |

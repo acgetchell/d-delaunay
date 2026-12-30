@@ -560,20 +560,20 @@ without carrying separate toy construction-only cases. The normal construction
 cases target roughly one second on release hardware; adversarial construction
 uses the same vertex counts and may take longer.
 
-During setup, the suite prints machine-readable `api_benchmark` manifest lines
-and `api_benchmark_metric` construction lines. `benchmark-utils` stores those
-as sidecars under `target/criterion/` so generated summaries can distinguish
+During setup, the suite prints machine-readable `api_benchmark` manifest lines.
+After sampling, `benchmark-utils` runs `--export-metrics` separately to collect
+`api_benchmark_metric` construction counts. It stores both outputs as sidecars under `target/criterion/` so generated summaries can distinguish
 the current `ci_performance_suite` contract from stale Criterion directories and
 display generated simplex counts beside the current construction timings.
 
-For a quick metric-only refresh while investigating a construction case, set
-`DELAUNAY_BENCH_EXPORT_METRICS=1`. With a `tds_new` Criterion filter, the
-benchmark emits only the selected construction metric and exits before sampling:
+Run these construction tools outside Criterion. The optional filter selects
+matching construction IDs. Discovery searches both regular and adversarial
+cases by default and takes an optional positive limit after the filter.
+Review a discovered seed before changing the committed table.
 
 ```bash
-DELAUNAY_BENCH_EXPORT_METRICS=1 \
-  cargo bench --profile perf --bench ci_performance_suite -- \
-  "tds_new_3d/tds_new/100"
+cargo bench --profile perf --bench ci_performance_suite -- --discover-seeds tds_new_3d 2000
+cargo bench --profile perf --bench ci_performance_suite -- --export-metrics tds_new_3d/tds_new/100
 ```
 
 Use `just bench-latest` to measure the public API plan and capture construction
@@ -669,8 +669,9 @@ cargo bench --profile perf --bench cold_path_predicates -- --noplot
 `cold_path_predicates.rs` tracks the fast filter and exact fallback paths used
 by `insphere`, `insphere_lifted`, and their orientation predicates. Orientation
 uses a determinant error bound through D = 4 and an exact integer determinant
-otherwise. In-sphere uses query-relative interval filtering through D = 6 and
-an exact rational fallback. The 5D hot group requires exact orientation, but its
+otherwise. The in-sphere filter subtracts the first simplex vertex from each
+remaining vertex and the query. The query displacement and its squared norm
+form the last row. Interval filtering through D = 6 has an exact rational fallback. The 5D hot group requires exact orientation, but its
 in-sphere interval filter can still succeed.
 
 Before timing, the `hot` group checks both predicates on 10,000 seeded queries
@@ -720,8 +721,11 @@ The flag runs one seeded workflow and writes CSV to stdout. It bypasses
 Criterion sampling. The workflow builds a mesh from 24 points, inserts
 another point, validates all five levels, then evaluates normalized volume
 and radius ratio on every simplex. Each phase starts with fresh counters.
-The seed comes from the [profiling fixtures](common/profiling_fixtures.rs).
-Record the seed, dimension, revision and final simplex count with the data.
+Read the per-case seed from the CSV `seed` column. The
+[profiling fixtures](common/profiling_fixtures.rs) derive it from the base
+seed, dimension and point count. This mode returns before Criterion logging
+starts. Record the seed, dimension, revision and final simplex count with
+the data.
 Counts are per operation, including nested calls and failed attempts. The
 bucket records the operation's own dimension. A 5D mesh can factor 4D
 facet matrices. Helpers without a dimension use `Independent`. The report
@@ -747,6 +751,13 @@ The former monolith is retired after the parity inventory below. Each retained
 family has an independently runnable target. Filtering and `--list` initialize
 only selected callbacks; fixture construction and independent validation happen
 before the measured closure. Read-only operations share immutable fixtures.
+
+For Criterion runs with `--features bench-logging`, set
+`RUST_LOG=delaunay::bench::seed=debug` to see the base seed. The
+`memory_footprint` preflight also supports `delaunay::bench::memory=debug`.
+Use `delaunay::bench::allocation=info` for the edge reservation comparison.
+The harness scopes its subscriber to setup and restores the previous
+dispatcher before measurement.
 
 | Former group | Classification | Focused destination / retained cases |
 |--------------|----------------|-------------------------------------|

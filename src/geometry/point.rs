@@ -441,12 +441,14 @@ where
     fn try_from(coords: [T; D]) -> Result<Self, Self::Error> {
         let mut out = [0.0; D];
         for (i, c) in coords.into_iter().enumerate() {
-            let coordinate_value = CoordinateConversionValue::from_numeric_debug(&c);
+            // Keep the original value on failure. Converting the diagnostic
+            // through f64 can display a different, exactly representable integer.
+            let original = || CoordinateConversionValue::Other(format!("{c:?}"));
             // Attempt numeric cast
             let v: f64 =
                 cast::cast(c).ok_or_else(|| CoordinateConversionError::ConversionFailed {
                     coordinate_index: i,
-                    coordinate_value: coordinate_value.clone(),
+                    coordinate_value: original(),
                     from_type: any::type_name::<T>(),
                     to_type: any::type_name::<f64>(),
                 })?;
@@ -460,14 +462,14 @@ where
             let round_trip: T =
                 cast::cast(v).ok_or_else(|| CoordinateConversionError::ConversionFailed {
                     coordinate_index: i,
-                    coordinate_value: coordinate_value.clone(),
-                    from_type: any::type_name::<f64>(),
-                    to_type: any::type_name::<T>(),
+                    coordinate_value: original(),
+                    from_type: any::type_name::<T>(),
+                    to_type: any::type_name::<f64>(),
                 })?;
             if round_trip != c {
                 return Err(CoordinateConversionError::ConversionFailed {
                     coordinate_index: i,
-                    coordinate_value,
+                    coordinate_value: original(),
                     from_type: any::type_name::<T>(),
                     to_type: any::type_name::<f64>(),
                 });
@@ -1418,16 +1420,20 @@ mod tests {
 
     #[test]
     fn point_try_from_rejects_lossy_integer_coordinates() {
-        let err = Point::<1>::try_from([9_007_199_254_740_993_u64])
-            .expect_err("integer coordinates that cannot round-trip through f64 must fail");
-
-        assert_matches!(
-            err,
-            CoordinateConversionError::ConversionFailed {
-                coordinate_index: 0,
-                ..
-            }
-        );
+        for value in [9_007_199_254_740_993_u64, u64::MAX] {
+            assert_eq!(
+                Point::<1>::try_from([value]),
+                Err(CoordinateConversionError::ConversionFailed {
+                    coordinate_index: 0,
+                    coordinate_value: CoordinateConversionValue::Other(value.to_string()),
+                    from_type: "u64",
+                    to_type: "f64",
+                })
+            );
+        }
+        for value in [9_007_199_254_740_992_u64, 9_007_199_254_740_994] {
+            assert!(Point::<1>::try_from([value]).is_ok());
+        }
     }
 
     #[test]
@@ -1846,16 +1852,14 @@ mod tests {
 
         // Test with negative infinity at last position
         let result = Point::<3>::try_new([1.0, 2.0, f64::NEG_INFINITY]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            coordinate_value,
-            dimension,
-        }) = result
-        {
-            assert_eq!(coordinate_index, 2);
-            assert_eq!(dimension, 3);
-            assert_eq!(coordinate_value, InvalidCoordinateValue::NegativeInfinity);
-        }
+        assert_matches!(
+            result,
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 2,
+                dimension: 3,
+                coordinate_value: InvalidCoordinateValue::NegativeInfinity
+            })
+        );
     }
 
     #[test]
@@ -1926,13 +1930,14 @@ mod tests {
 
         // Test with invalid at index 0
         let result = Point::<3>::try_new([f64::INFINITY, f64::NAN, 3.0]);
-
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index, ..
-        }) = result
-        {
-            assert_eq!(coordinate_index, 0);
-        }
+        assert_matches!(
+            result,
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 0,
+                dimension: 3,
+                coordinate_value: InvalidCoordinateValue::PositiveInfinity
+            })
+        );
     }
 
     #[test]

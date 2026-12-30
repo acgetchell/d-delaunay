@@ -42,6 +42,26 @@ def visualization_artifact() -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize(
+    ("lower", "upper"),
+    [
+        pytest.param(0.0, 8.0e307, id="automatic-padding-would-overflow"),
+        pytest.param(1.0, math.nextafter(1.0, math.inf), id="adjacent-endpoints"),
+    ],
+)
+def test_explicit_display_window_preserves_finite_endpoints(tmp_path: Path, lower: float, upper: float) -> None:
+    path = tmp_path / "mesh.json"
+    path.write_text(json.dumps(visualization_artifact()), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    coordinates = {key: (upper if key == "b" else lower, y, z) for key, (_, y, z) in mesh.coordinates.items()}
+    limits = ((lower, upper), (0.0, 1.0), (0.0, 1.0))
+
+    explicit = replace(mesh, coordinates=coordinates, display_window=limits)
+
+    assert explicit.axis_limits == limits
+    assert explicit.coordinates == coordinates
+
+
 def test_hull_requires_matching_faces_and_exact_metadata(tmp_path: Path) -> None:
     path = tmp_path / "mesh.json"
     path.write_text(json.dumps(visualization_artifact()), encoding="utf-8")
@@ -132,8 +152,8 @@ def readme_visualization(*, reverse_edges: bool = False) -> Visualization3D:
         simplices={"left": ("a", "b", "c", "d"), "right": ("e", "b", "c", "d")},
         neighbors={"left": ("right", None, None, None), "right": ("left", None, None, None)},
         edges=edges,
-        boundary_faces=[("a", "b", "c"), ("b", "c", "e")],
-        axis_limits=((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
+        boundary_faces=[("a", "b", "c"), ("a", "b", "d"), ("a", "c", "d"), ("b", "c", "e"), ("b", "d", "e"), ("c", "d", "e")],
+        display_window=((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)),
     )
 
 
@@ -146,6 +166,135 @@ def readme_config() -> ReadmeFigureConfig:
         axis_scale=0.3,
         transparent=True,
     )
+
+
+def test_rounded_edge_ties_are_independent_of_input_order(tmp_path: Path) -> None:
+    data = visualization_artifact()
+    for vertex, point in zip(data["vertices"], ([1, 0, 0], [1 + 2**-52, 0, 0], [1, 1, 0], [1, 0, 1]), strict=True):
+        vertex["coordinates"] = point
+    path = tmp_path / "ties.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    edges = [("a", "c"), ("b", "c")]
+    config = replace(readme_config(), edge_limit=1)
+    forward = select_readme_figure_geometry(replace(mesh, edges=edges), [], config)
+    reverse = select_readme_figure_geometry(replace(mesh, edges=edges[::-1]), [], config)
+    assert len(forward.cutaway_edges) == 1
+    assert forward == reverse
+
+
+def test_small_unit_change_preserves_cutaway_and_extent(tmp_path: Path) -> None:
+    data = visualization_artifact()
+    path = tmp_path / "units.json"
+    selections = []
+    for scale in (1.0, 1.0e-9):
+        for vertex in data["vertices"]:
+            vertex["coordinates"] = [scale * value for value in vertex["coordinates"]]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        mesh = load_visualization_3d(path)
+        lower, upper = mesh.axis_limits[0]
+        assert scale / (upper - lower) == pytest.approx(1 / 2.36)
+        selected = select_readme_figure_geometry(mesh, [], readme_config())
+        selections.append({tuple(tuple(x / scale for x in point) for point in edge) for edge in selected.cutaway_edges})
+    assert selections[0] == selections[1]
+
+
+def test_replacement_validates_finite_points_and_refreshes_limits(tmp_path: Path) -> None:
+    path = tmp_path / "mesh.json"
+    path.write_text(json.dumps(visualization_artifact()), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    with pytest.raises(ValueError, match="finite"):
+        replace(mesh, coordinates={**mesh.coordinates, "a": (math.nan, 0.0, 0.0)})
+    moved = replace(mesh, coordinates={**mesh.coordinates, "a": (-10.0, 0.0, 0.0)})
+    assert moved.axis_limits == visualization_module.coordinate_axis_limits(list(moved.coordinates.values()))
+
+
+def test_spherical_hero_rejects_duplicate_positive_rays(tmp_path: Path) -> None:
+    data = spherical_hero_artifact()
+    path = tmp_path / "sphere.json"
+    write_spherical_hero(path, data)
+    load_spherical_hero(path, expected_vertex_count=6)
+    data["vertices"][1] = [1 - 2**-44, 0.0, 0.0]
+    write_spherical_hero(path, data)
+    with pytest.raises(ValueError, match="distinct"):
+        load_spherical_hero(path, expected_vertex_count=6)
+
+
+def test_replacement_preserves_boundary_invariants() -> None:
+    mesh = readme_visualization()
+    with pytest.raises(ValueError, match="itself"):
+        replace(mesh, neighbors={**mesh.neighbors, "left": ("left", None, None, None)})
+    with pytest.raises(ValueError, match="boundary faces"):
+        replace(mesh, boundary_faces=[])
+
+
+def test_great_circle_hero_faces_are_rejected(tmp_path: Path) -> None:
+    data = spherical_hero_artifact()
+    data["vertices"] = data["vertices"][:4]
+    data["simplices"] = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]]
+    path = tmp_path / "sphere.json"
+    write_spherical_hero(path, data)
+    with pytest.raises(ValueError, match="great circle"):
+        load_spherical_hero(path, expected_vertex_count=4)
+
+
+def test_large_offset_axes_preserve_unit_length() -> None:
+    x = float(2**53)
+    limits = visualization_module.coordinate_axis_limits([(x, 0.0, 0.0), (x + 2.0, 0.0, 0.0), (x, 1.0, 0.0), (x, 0.0, 1.0)])
+    aspect = visualization_module.display_aspect(limits)
+    units = [length / (upper - lower) for length, (lower, upper) in zip(aspect, limits, strict=True)]
+    assert units == pytest.approx([units[0]] * 3)
+
+
+def test_plot_geometry_preserves_mesh_and_hull_alignment_before_zoom() -> None:
+    """Exercise asymmetric display spans without requiring the plotting extra."""
+    x = float(2**53)
+    points = {"a": (x - 2, 0.0, 0.0), "b": (x, 0.0, 0.0), "c": (x, 1.0, 0.0), "d": (x, 0.0, 1.0), "e": (x + 2, 0.0, 0.0)}
+    window = ((x - 4, x + 4), (-2.0, 2.0), (-2.0, 2.0))
+    mesh = replace(readme_visualization(), coordinates=points, display_window=window)
+    shifted, hull = visualization_module.plot_geometry(mesh, [(points["a"], points["c"], points["d"])])
+    assert shifted.axis_limits == ((-0.5, 0.5), (-0.25, 0.25), (-0.25, 0.25))
+    assert hull == [(shifted.coordinates["a"], shifted.coordinates["c"], shifted.coordinates["d"])]
+    assert hull[0] == ((-0.25, 0.0, 0.0), (0.0, 0.125, 0.0), (0.0, 0.0, 0.125))
+    assert mesh.coordinates == points
+    assert mesh.axis_limits == window
+
+
+def test_readme_large_offset_preserves_rendered_unit_length(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inspect the limits Matplotlib actually applies to both panels."""
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "matplotlib"))
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    figure = pytest.importorskip("matplotlib.figure").Figure()
+    pytest.importorskip("matplotlib.backends.backend_agg").FigureCanvasAgg(figure)
+    mplot3d = pytest.importorskip("mpl_toolkits.mplot3d")
+    np = pytest.importorskip("numpy")
+    pyplot = visualization_module._readme_plotting_backend().pyplot
+    monkeypatch.setattr(pyplot, "figure", lambda **_kwargs: figure)
+    monkeypatch.setattr(pyplot, "show", lambda: None)
+
+    x = float(2**53)
+    data = visualization_artifact()
+    for vertex, point in zip(data["vertices"], ([x, 0, 0], [x + 2, 0, 0], [x, 1, 0], [x, 0, 1]), strict=True):
+        vertex["coordinates"] = point
+    path = tmp_path / "offset.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    a, b, c, d = (mesh.coordinates[key] for key in "abcd")
+    facets = [(a, b, c), (a, b, d), (a, c, d), (b, c, d)]
+    render_readme_figure(mesh, facets, tmp_path / "offset.png", replace(readme_config(), axis_scale=1.0))
+
+    assert len(figure.axes) == 2
+    for axis in figure.axes:
+        assert isinstance(axis, mplot3d.Axes3D)
+        limits = (axis.get_xlim(), axis.get_ylim(), axis.get_zlim())
+        aspect = np.asarray(axis.get_box_aspect())
+        units = [length / (high - low) for length, (low, high) in zip(aspect, limits, strict=True)]
+        assert units == pytest.approx([units[0]] * 3, abs=0.0)
+        # The projected sites must also stay inside the visible panel.
+        projected = np.asarray(axis.collections[-1].get_offsets())
+        assert len(projected) == 4
+        assert len({tuple(point) for point in projected}) == 4
+        assert all(axis.bbox.contains(*axis.transData.transform(point)) for point in projected)
 
 
 def test_visualization_copies_and_freezes_geometry_and_nested_metadata() -> None:
@@ -297,7 +446,7 @@ def test_readme_cutaway_preserves_geometry_at_large_finite_coordinates() -> None
 
     coordinates = {name: large_point(point) for name, point in original.coordinates.items()}
     limits = ((1.0e308, 1.1e308), (1.0e308, 1.1e308), (1.0e308, 1.1e308))
-    artifact = replace(original, coordinates=coordinates, axis_limits=limits)
+    artifact = replace(original, coordinates=coordinates, display_window=limits)
     facets = [(large_point(facet[0]), large_point(facet[1]), large_point(facet[2])) for facet in hull_facets()]
 
     selected = select_readme_figure_geometry(artifact, facets, readme_config())
@@ -363,7 +512,7 @@ def test_render_readme_figure_writes_png_and_reports_complete_counts(tmp_path: P
 
     assert output_path.read_bytes().startswith(PNG_SIGNATURE)
     assert result.output_path == output_path
-    assert (result.hull_facets, result.boundary_triangles) == (2, 2)
+    assert (result.hull_facets, result.boundary_triangles) == (2, 6)
     assert (result.internal_faces_drawn, result.total_internal_faces) == (1, 1)
     assert result.cutaway_edges_drawn <= result.total_edges == 5
     assert result.points_drawn == 5
@@ -388,6 +537,36 @@ def test_render_readme_figure_writes_png_and_reports_complete_counts(tmp_path: P
     with pytest.raises(KeyboardInterrupt):
         render_readme_figure(readme_visualization(), hull_facets(), output_path, readme_config())
     assert pyplot.closed
+
+
+def test_quickstart_retains_its_own_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Interleave two real cell sequences with equal counts, replacing only CLI generation."""
+    pytest.importorskip("matplotlib")
+    path = REPO_ROOT / "notebooks/00_quickstart.ipynb"
+    cells = {cell["id"]: "".join(cell["source"]) for cell in json.loads(path.read_bytes())["cells"]}
+    monkeypatch.chdir(tmp_path)
+    for manifest in ("Cargo.toml", "pyproject.toml"):
+        (tmp_path / manifest).touch()
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "matplotlib"))
+    monkeypatch.setenv("DELAUNAY_QUICKSTART_VERTICES", "4")
+    monkeypatch.setattr("notebook_utils.delaunay_command_prefix", lambda _root: ["test-delaunay"])
+
+    def generate(_exe: str, args: list[str], **_options: object) -> None:
+        artifact = visualization_artifact()
+        seed = int(args[args.index("--seed") + 1])
+        for site in artifact["vertices"]:
+            site["coordinates"][0] += seed
+        Path(args[args.index("--output") + 1]).write_text(json.dumps(artifact), encoding="utf-8")
+
+    monkeypatch.setattr("research_repo_tools.process.run_command_live", generate)
+    kernels: list[dict[str, Any]] = [{}, {}]
+    for seed, kernel in enumerate(kernels, 1):
+        monkeypatch.setenv("DELAUNAY_QUICKSTART_SEED", str(seed))
+        exec(compile(cells["generate-3d-code"], str(path), "exec"), kernel)  # noqa: S102 - repository cell with stubbed CLI
+    for seed, kernel in enumerate(kernels, 1):
+        exec(compile(cells["summarize-3d-code"], str(path), "exec"), kernel)  # noqa: S102 - repository summary cell
+        assert kernel["coordinates"]["a"][0] == seed
 
 
 def test_quickstart_readme_cell_is_typed_orchestration() -> None:
@@ -422,6 +601,8 @@ def test_load_visualization_3d_derives_edges_faces_and_limits(tmp_path: Path, mi
 
     assert len(artifact.coordinates) == 4
     assert len(artifact.edges) == 6
+    for edge in artifact.edges:
+        assert all(map(math.isfinite, visualization_module.edge_sort_key(edge, artifact.coordinates)))
     assert len(artifact.boundary_faces) == 4
     assert artifact.axis_limits[0] == pytest.approx(expected_x_limits)
     expected_span = expected_x_limits[1] - expected_x_limits[0]

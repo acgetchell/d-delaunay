@@ -3,23 +3,30 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    BistellarFlipKind, EdgeKey, EdgeKeyError, EntityKind, EuclideanPointCache, ExternalFacetBuffer,
-    FacetHandle, FastHashMap, FlipContext, FlipContextDyn, FlipContextError, FlipDirection,
-    FlipEdgeAdjacencyError, FlipError, FlipFeasibility, FlipInfo, FlipMutationError,
-    FlipPredicateError, FlipPredicateOperation, FlipTriangleAdjacencyError, FlipValidationScope,
-    FlipVertexAdjacencyError, GlobalTopologyModel, GlobalTopologyModelAdapter, Kernel, Key,
-    MAX_PRACTICAL_DIMENSION_SIZE, Orientation, Point, RemovedSimplexVertexSnapshot,
-    RepairAttemptConfig, RepairDiagnostics, ReplacementOrientationPolicy,
-    ReplacementPeriodicOffsets, ReplacementSimplexVertices, RidgeHandle, Simplex, SimplexKey,
-    SimplexKeyBuffer, SmallBuffer, Tds, TdsConstructionFailure, TriangleHandle, Vertex, VertexKey,
-    VertexKeyList, apply_bistellar_flip_dynamic_raw, apply_bistellar_flip_with_k_raw,
-    collect_simplices_around_ridge, env, facet_vertices_from_simplex, lift_vertex_point,
-    matching_source_simplex, missing_opposite_for_simplex, once, periodic_offsets_or_zero_frame,
-    predicate_key_from_vertices, prepare_bistellar_flip, ridge_vertices_from_simplex,
-    robust_orientation, simplex_extras_for_ridge, vertex_point, vertex_point_lifted_into_simplex,
-    vertices_to_points_with_optional_lift,
+    BistellarFlipKind, CoordinateConversionError, EdgeKey, EdgeKeyError, EntityKind,
+    EuclideanPointCache, ExternalFacetBuffer, FacetHandle, FastHashMap, FlipContext,
+    FlipContextDyn, FlipContextError, FlipDirection, FlipEdgeAdjacencyError, FlipError,
+    FlipFeasibility, FlipInfo, FlipMutationError, FlipPredicateError, FlipPredicateOperation,
+    FlipTriangleAdjacencyError, FlipValidationScope, FlipVertexAdjacencyError, GlobalTopologyModel,
+    GlobalTopologyModelAdapter, Kernel, Key, MAX_PRACTICAL_DIMENSION_SIZE, Orientation,
+    PeriodicOffsetBuffer, Point, RemovedSimplexVertexSnapshot, RepairAttemptConfig,
+    RepairDiagnostics, ReplacementOrientationPolicy, ReplacementPeriodicOffsets,
+    ReplacementSimplexVertices, RidgeHandle, Simplex, SimplexKey, SimplexKeyBuffer, SmallBuffer,
+    Tds, TdsConstructionFailure, TriangleHandle, Vertex, VertexKey, VertexKeyList,
+    apply_bistellar_flip_dynamic_raw, apply_bistellar_flip_with_k_raw,
+    collect_simplices_around_ridge, facet_vertices_from_simplex, lift_vertex_point,
+    matching_source_simplex, missing_opposite_for_simplex, once,
+    periodic_offset_lifted_into_simplex, periodic_offsets_or_zero_frame,
+    predicate_key_from_vertices, prepare_bistellar_flip, replacement_orientation,
+    ridge_vertices_from_simplex, robust_orientation, simplex_extras_for_ridge, vertex_point,
+    vertex_point_lifted_into_simplex, vertices_to_points, vertices_to_points_with_optional_lift,
 };
 use crate::core::util::facet_keys::simplex_face_key;
+use crate::geometry::matrix::BigRational;
+use crate::geometry::predicates::{
+    exact_lift_insphere, exact_lift_orientation, exact_periodic_image,
+};
+use std::array::from_fn;
 
 /// Check whether a k=3 ridge violates the local Delaunay condition.
 ///
@@ -593,6 +600,90 @@ pub(crate) fn build_k1_inverse_context<U, V, const D: usize>(
     })
 }
 
+/// Both flip arities must classify the same circuit in the same exact chart.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the source frame and diagnostic operation explicit"
+)]
+fn circuit_insphere<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    kernel: &K,
+    topology_model: &GlobalTopologyModelAdapter<D>,
+    predicate_vertices: &[VertexKey],
+    test_vertex: VertexKey,
+    source_simplices: &[SimplexKey],
+    frame_simplex: Option<SimplexKey>,
+    operation: FlipPredicateOperation,
+    diagnostics: &mut RepairDiagnostics,
+) -> Result<i32, FlipError> {
+    let on_error = |error| {
+        diagnostics.record_predicate_failure();
+        FlipError::from(FlipPredicateError::coordinate_conversion(operation, error))
+    };
+    let (points, test_point) = if matches!(topology_model, GlobalTopologyModelAdapter::Euclidean(_))
+    {
+        let mut point_cache = EuclideanPointCache::new();
+        (
+            point_cache.points_for_vertices(tds, predicate_vertices)?,
+            point_cache.point(tds, test_vertex)?,
+        )
+    } else {
+        let source =
+            matching_source_simplex(tds, predicate_vertices, source_simplices).or(frame_simplex);
+        if topology_model.supports_periodic_orientation_offsets()
+            && let (Some(domain), Some(frame)) = (topology_model.periodic_domain(), source)
+        {
+            let mut lifted = Vec::with_capacity(D + 2);
+            let mut rounded = false;
+            let mut lift = |vertex| -> Result<Point<D>, FlipError> {
+                let offset =
+                    periodic_offset_lifted_into_simplex(tds, vertex, frame, source_simplices)?;
+                let point = lift_vertex_point(tds, topology_model, vertex, Some(offset))?;
+                let exact = exact_periodic_image(
+                    vertex_point(tds, vertex)?.coords(),
+                    domain.periods(),
+                    offset.map(i64::from),
+                );
+                rounded |= point
+                    .coords()
+                    .iter()
+                    .zip(&exact)
+                    .any(|(&x, y)| BigRational::from_float(x).as_ref() != Some(y));
+                lifted.push(exact);
+                Ok(point)
+            };
+            let mut points = SmallBuffer::<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE>::with_capacity(
+                predicate_vertices.len(),
+            );
+            for &vertex in predicate_vertices {
+                points.push(lift(vertex)?);
+            }
+            let query = lift(test_vertex)?;
+            if rounded {
+                return exact_lift_insphere(&lifted, K::PERIODIC_TIE_POLICY).map_err(on_error);
+            }
+            return kernel.in_sphere(&points, &query).map_err(on_error);
+        }
+        (
+            vertices_to_points_with_optional_lift(
+                tds,
+                topology_model,
+                predicate_vertices,
+                source,
+                source_simplices,
+            )?,
+            vertex_point_lifted_into_simplex(
+                tds,
+                topology_model,
+                test_vertex,
+                source,
+                source_simplices,
+            )?,
+        )
+    };
+    kernel.in_sphere(&points, &test_point).map_err(on_error)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "local predicate evaluation threads topology, source simplices, and diagnostics explicitly"
@@ -654,40 +745,17 @@ where
         };
     let predicate_vertices = &simplex_vertices[simplex_index];
 
-    let (points, test_point) = if matches!(topology_model, GlobalTopologyModelAdapter::Euclidean(_))
-    {
-        let mut point_cache = EuclideanPointCache::new();
-        (
-            point_cache.points_for_vertices(tds, predicate_vertices)?,
-            point_cache.point(tds, test_vertex)?,
-        )
-    } else {
-        let source =
-            matching_source_simplex(tds, predicate_vertices, source_simplices).or(frame_simplex);
-        (
-            vertices_to_points_with_optional_lift(
-                tds,
-                topology_model,
-                predicate_vertices,
-                source,
-                source_simplices,
-            )?,
-            vertex_point_lifted_into_simplex(
-                tds,
-                topology_model,
-                test_vertex,
-                source,
-                source_simplices,
-            )?,
-        )
-    };
-    let classification = match kernel.in_sphere(&points, &test_point) {
-        Ok(value) => value,
-        Err(error) => {
-            diagnostics.record_predicate_failure();
-            return Err(FlipPredicateError::coordinate_conversion(operation, error).into());
-        }
-    };
+    let classification = circuit_insphere(
+        tds,
+        kernel,
+        topology_model,
+        predicate_vertices,
+        test_vertex,
+        source_simplices,
+        frame_simplex,
+        operation,
+        diagnostics,
+    )?;
 
     // Record ambiguous sites when the predicate returns boundary/uncertain.
     if classification == 0 {
@@ -696,10 +764,8 @@ where
     }
 
     let violates = classification > 0;
-    if env::var_os("DELAUNAY_REPAIR_DEBUG_PREDICATES").is_some()
-        && (violates || classification == 0)
-    {
-        tracing::debug!(
+    if violates || classification == 0 {
+        tracing::trace!(target: "delaunay::repair::predicates",
             facet_vertices = ?facet_vertices,
             opposite_a = ?opposite_a,
             opposite_b = ?opposite_b,
@@ -714,11 +780,8 @@ where
 
     Ok(violates)
 }
-/// Check whether a flip would create a degenerate (zero-volume) simplex.
-///
-/// Builds the replacement simplices from the given removed/inserted face vertices
-/// and checks each with [`robust_orientation`].  Returns `Ok(true)` if any
-/// replacement simplex is degenerate.
+
+/// Check degeneracy with the same chart and geometric sign as flip preflight.
 pub(super) fn flip_would_create_degenerate_simplex<U, V, const D: usize>(
     topology_model: &GlobalTopologyModelAdapter<D>,
     tds: &Tds<U, V, D>,
@@ -736,26 +799,29 @@ pub(super) fn flip_would_create_degenerate_simplex<U, V, const D: usize>(
             }
         }
 
-        let points = vertices_to_points_with_optional_lift(
+        let offsets = if topology_model.supports_periodic_orientation_offsets()
+            && let Some(&frame) = removed_simplices.first()
+        {
+            Some(
+                vertices
+                    .iter()
+                    .map(|&key| {
+                        periodic_offset_lifted_into_simplex(tds, key, frame, removed_simplices)
+                    })
+                    .collect::<Result<PeriodicOffsetBuffer<D>, _>>()?,
+            )
+        } else {
+            None
+        };
+        if replacement_orientation(
             tds,
             topology_model,
             &vertices,
-            removed_simplices.first().copied(),
-            removed_simplices,
-        )?;
-        // Use exact orientation (no SoS) so that truly degenerate simplices are
-        // detected even when the kernel uses SoS.  Matches the pattern in
-        // apply_bistellar_flip_with_k.
-        match robust_orientation(&points) {
-            Err(e) => {
-                return Err(FlipPredicateError::coordinate_conversion(
-                    FlipPredicateOperation::DegenerateSimplexPrecheck,
-                    e,
-                )
-                .into());
-            }
-            Ok(Orientation::DEGENERATE) => return Ok(true),
-            Ok(_) => {}
+            offsets.as_deref(),
+            FlipPredicateOperation::DegenerateSimplexPrecheck,
+        )? == Orientation::DEGENERATE
+        {
+            return Ok(true);
         }
     }
 
@@ -1137,45 +1203,17 @@ where
     simplex_vertices.extend(&triangle[..2]);
     simplex_vertices.sort_unstable_by_key(|v| v.data().as_ffi());
 
-    let (points, missing_point) =
-        if matches!(topology_model, GlobalTopologyModelAdapter::Euclidean(_)) {
-            let mut point_cache = EuclideanPointCache::new();
-            (
-                point_cache.points_for_vertices(tds, &simplex_vertices)?,
-                point_cache.point(tds, missing)?,
-            )
-        } else {
-            let source_simplex =
-                matching_source_simplex(tds, &simplex_vertices, source_simplices).or(frame_simplex);
-            (
-                vertices_to_points_with_optional_lift(
-                    tds,
-                    topology_model,
-                    &simplex_vertices,
-                    source_simplex,
-                    source_simplices,
-                )?,
-                vertex_point_lifted_into_simplex(
-                    tds,
-                    topology_model,
-                    missing,
-                    source_simplex,
-                    source_simplices,
-                )?,
-            )
-        };
-
-    let in_sphere = match kernel.in_sphere(&points, &missing_point) {
-        Ok(value) => value,
-        Err(e) => {
-            diagnostics.record_predicate_failure();
-            return Err(FlipPredicateError::coordinate_conversion(
-                FlipPredicateOperation::K3SimplexInSphere,
-                e,
-            )
-            .into());
-        }
-    };
+    let in_sphere = circuit_insphere(
+        tds,
+        kernel,
+        topology_model,
+        &simplex_vertices,
+        missing,
+        source_simplices,
+        frame_simplex,
+        FlipPredicateOperation::K3SimplexInSphere,
+        diagnostics,
+    )?;
 
     // Track ambiguous sites when the fast predicate returns boundary/uncertain.
     if in_sphere == 0 {
@@ -1244,29 +1282,59 @@ pub(super) fn validate_k1_insertion_realization<U, V, const D: usize>(
         )?);
     }
 
-    let simplex_orientation = robust_orientation(&simplex_points).map_err(|source| {
+    let orientation_error = |source| {
         FlipPredicateError::coordinate_conversion(
             FlipPredicateOperation::ReplacementSimplexOrientation,
             source,
         )
-    })?;
-    if simplex_orientation == Orientation::DEGENERATE {
-        return Err(FlipError::DegenerateSimplex);
-    }
-
+    };
     if let Some(domain) = topology_model.periodic_domain()
         && use_offsets
     {
-        return select_k1_periodic_image(
-            topology_model,
+        // Rounded lifts conservatively bound the candidate set. Both the parent
+        // and barycentric signs need the exact sums in the same periodic chart.
+        let periods = domain.periods();
+        let lifted: Vec<_> = vertices_to_points(tds, simplex.vertices())?
+            .iter()
+            .zip(offsets.iter())
+            .map(|(point, offset)| {
+                exact_periodic_image(point.coords(), periods, offset.map(i64::from))
+            })
+            .collect();
+        let orientation = exact_lift_orientation(&lifted).map_err(orientation_error)?;
+        if orientation == Orientation::DEGENERATE {
+            return Err(FlipError::DegenerateSimplex);
+        }
+        let axes = k1_periodic_axis_candidates(
             simplex_key,
-            simplex,
             &simplex_points,
-            simplex_orientation,
-            vertex,
-            domain.periods(),
-        )
+            vertex.point().coords(),
+            periods,
+        )?;
+        return select_k1_periodic_image(simplex_key, &axes, |offset| {
+            // Preserve the model's representability checks for the proposed image.
+            k1_inserted_vertex_point_in_simplex_frame(
+                topology_model,
+                simplex_key,
+                vertex,
+                Some(offset),
+            )?;
+            let point =
+                exact_periodic_image(vertex.point().coords(), periods, offset.map(i64::from));
+            validate_k1_point_containment(
+                simplex_key,
+                simplex,
+                &lifted,
+                orientation,
+                &point,
+                exact_lift_orientation,
+            )
+        })
         .map(Some);
+    }
+    let simplex_orientation = robust_orientation(&simplex_points).map_err(orientation_error)?;
+    if simplex_orientation == Orientation::DEGENERATE {
+        return Err(FlipError::DegenerateSimplex);
     }
     let inserted_point = k1_inserted_vertex_point_in_simplex_frame::<U, D>(
         topology_model,
@@ -1279,38 +1347,40 @@ pub(super) fn validate_k1_insertion_realization<U, V, const D: usize>(
         simplex,
         &simplex_points,
         simplex_orientation,
-        inserted_point,
+        &inserted_point,
+        robust_orientation,
     )?;
     Ok(None)
 }
 
 /// Exact barycentric-sign test in an already lifted, nondegenerate simplex.
-fn validate_k1_point_containment<V, const D: usize>(
+fn validate_k1_point_containment<V, P: Clone, const D: usize>(
     simplex_key: SimplexKey,
     simplex: &Simplex<V, D>,
-    simplex_points: &[Point<D>],
+    simplex_points: &[P],
     simplex_orientation: Orientation,
-    inserted_point: Point<D>,
+    inserted_point: &P,
+    orientation: impl Fn(&[P]) -> Result<Orientation, CoordinateConversionError>,
 ) -> Result<(), FlipError> {
     let mut touches_boundary = false;
     for (omit_index, &opposite_vertex) in simplex.vertices().iter().enumerate() {
-        let mut replacement_points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
+        let mut replacement_points: SmallBuffer<P, MAX_PRACTICAL_DIMENSION_SIZE> =
             SmallBuffer::with_capacity(D + 1);
-        replacement_points.push(inserted_point);
+        replacement_points.push(inserted_point.clone());
         replacement_points.extend(
             simplex_points
                 .iter()
                 .enumerate()
-                .filter_map(|(index, point)| (index != omit_index).then_some(*point)),
+                .filter_map(|(index, point)| (index != omit_index).then_some(point))
+                .cloned(),
         );
 
-        let replacement_orientation =
-            robust_orientation(&replacement_points).map_err(|source| {
-                FlipPredicateError::coordinate_conversion(
-                    FlipPredicateOperation::ReplacementSimplexOrientation,
-                    source,
-                )
-            })?;
+        let replacement_orientation = orientation(&replacement_points).map_err(|source| {
+            FlipPredicateError::coordinate_conversion(
+                FlipPredicateOperation::ReplacementSimplexOrientation,
+                source,
+            )
+        })?;
         if replacement_orientation == Orientation::DEGENERATE {
             touches_boundary = true;
             continue;
@@ -1356,7 +1426,7 @@ fn k1_periodic_axis_candidates<const D: usize>(
     coords: &[f64; D],
     periods: &[f64; D],
 ) -> Result<[Vec<i8>; D], FlipError> {
-    let mut candidates = std::array::from_fn(|_| Vec::new());
+    let mut candidates = from_fn(|_| Vec::new());
     for axis in 0..D {
         let (mut lower, mut upper) = (coords[axis], coords[axis]);
         if let Some(first) = simplex_points.first() {
@@ -1384,26 +1454,16 @@ fn k1_periodic_axis_candidates<const D: usize>(
     Ok(candidates)
 }
 
-fn select_k1_periodic_image<U, V, const D: usize>(
-    topology_model: &GlobalTopologyModelAdapter<D>,
+fn select_k1_periodic_image<const D: usize>(
     simplex_key: SimplexKey,
-    simplex: &Simplex<V, D>,
-    simplex_points: &[Point<D>],
-    simplex_orientation: Orientation,
-    vertex: &Vertex<U, D>,
-    periods: &[f64; D],
+    axes: &[Vec<i8>; D],
+    contains: impl Fn([i8; D]) -> Result<(), FlipError>,
 ) -> Result<[i8; D], FlipError> {
     const IMAGE_LIMIT: usize = 4096;
-    let axes = k1_periodic_axis_candidates(
-        simplex_key,
-        simplex_points,
-        vertex.point().coords(),
-        periods,
-    )?;
     // An empty axis makes the product empty, even if earlier axes alone would
     // exceed the budget. Preserve the exact outside diagnostic in that case.
     let mut count = usize::from(!axes.iter().any(Vec::is_empty));
-    for axis in &axes {
+    for axis in axes {
         count = count
             .checked_mul(axis.len())
             .filter(|&count| count <= IMAGE_LIMIT)
@@ -1417,24 +1477,12 @@ fn select_k1_periodic_image<U, V, const D: usize>(
     let mut boundary = false;
     for image_index in 0..count {
         let mut remainder = image_index;
-        let offset = std::array::from_fn(|axis| {
+        let offset = from_fn(|axis| {
             let offset = axes[axis][remainder % axes[axis].len()];
             remainder /= axes[axis].len();
             offset
         });
-        let point = k1_inserted_vertex_point_in_simplex_frame::<U, D>(
-            topology_model,
-            simplex_key,
-            vertex,
-            Some(offset),
-        )?;
-        match validate_k1_point_containment(
-            simplex_key,
-            simplex,
-            simplex_points,
-            simplex_orientation,
-            point,
-        ) {
+        match contains(offset) {
             Ok(()) => {
                 if selected.replace(offset).is_some() {
                     return Err(FlipPredicateError::K1PeriodicImageAmbiguous { simplex_key }.into());
@@ -1458,13 +1506,7 @@ fn select_k1_periodic_image<U, V, const D: usize>(
     }
     // No image reaches even the bounding box. The unshifted point necessarily
     // crosses a facet; use that exact sign to supply the usual outside diagnostic.
-    validate_k1_point_containment(
-        simplex_key,
-        simplex,
-        simplex_points,
-        simplex_orientation,
-        *vertex.point(),
-    )?;
+    contains([0; D])?;
     // A strict interior point would have appeared as the zero-offset candidate.
     Err(FlipPredicateError::K1PeriodicImageOffsetRange {
         simplex_key,
@@ -1634,12 +1676,12 @@ mod tests {
     use super::super::test_support::init_tracing;
     use super::super::*;
     use super::*;
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::tds::TdsError;
     use crate::core::test_support::{assert_same_vertex_simplex_topology, snapshot_topology};
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::geometry::traits::coordinate::CoordinateConversionError;
-    use crate::topology::traits::GlobalTopology;
+    use crate::topology::traits::{GlobalTopology, ToroidalConstructionMode};
     use crate::vertex;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use slotmap::KeyData;
@@ -1719,10 +1761,7 @@ mod tests {
             );
             keys[index] = tds
                 .insert_vertex_with_mapping(
-                    vertex!(std::array::from_fn::<_, D, _>(|axis| f64::from(
-                        coords[axis]
-                    )))
-                    .unwrap(),
+                    vertex!(from_fn::<_, D, _>(|axis| f64::from(coords[axis]))).unwrap(),
                 )
                 .unwrap();
         }
@@ -3102,6 +3141,71 @@ mod tests {
                 .unwrap();
 
         assert!(tds.is_valid().is_ok());
+    }
+
+    #[test]
+    fn circuit_insphere_respects_offset_mode() {
+        let mut tds = Tds::<(), (), 2>::empty();
+        let [a, b, c, d] = [[0.0, 0.0], [0.5, 0.0], [0.0, 0.5], [0.375, 0.375]]
+            .map(|p| tds.insert_vertex_with_mapping(vertex!(p).unwrap()).unwrap());
+        let first = tds
+            .insert_simplex_with_mapping(Simplex::try_new_periodic([a, b, c], [[0; 2]; 3]).unwrap())
+            .unwrap();
+        let second = tds
+            .insert_simplex_with_mapping(
+                Simplex::try_new_periodic([c, b, d], [[0, 0], [0, 0], [1, 0]]).unwrap(),
+            )
+            .unwrap();
+
+        // Center (1/4, 1/4), radius² 1/8. The raw query is inside
+        // (distance² 1/32), while its shifted image is outside (41/32).
+        for (mode, expected) in [
+            (ToroidalConstructionMode::Explicit, 1),
+            (ToroidalConstructionMode::PeriodicImagePoint, -1),
+        ] {
+            let model = GlobalTopology::try_toroidal([1.0; 2], mode)
+                .unwrap()
+                .model();
+            let sign = circuit_insphere(
+                &tds,
+                &AdaptiveKernel::new(),
+                &model,
+                &[a, b, c],
+                d,
+                &[first, second],
+                Some(first),
+                FlipPredicateOperation::K2SimplexAInSphere,
+                &mut RepairDiagnostics::default(),
+            )
+            .unwrap();
+            assert_eq!(sign, expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn periodic_degeneracy_precheck_agrees_with_k2_replacement() {
+        let topology =
+            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap();
+        let mut tds = Tds::<(), (), 2>::empty();
+        let [a, b, c, d] = [
+            [0.0, 0.0],
+            [0.5, 0.25],
+            [0.25 + 2.0_f64.powi(-50), 0.125],
+            [0.25, 0.375],
+        ]
+        .map(|p| tds.insert_vertex_with_mapping(vertex!(p).unwrap()).unwrap());
+        let [first, _] = [[a, c, d], [c, b, d]].map(|vertices| {
+            let simplex = Simplex::try_new_periodic(vertices.as_slice(), vec![[32, 0]; 3]).unwrap();
+            tds.insert_simplex_with_mapping(simplex).unwrap()
+        });
+        repair_neighbor_pointers(&mut tds).unwrap();
+        let context = build_k2_flip_context(&tds, FacetHandle::from_validated(first, 0)).unwrap();
+        assert!(
+            !k2_flip_would_create_degenerate_simplex(&topology.model(), &tds, &context).unwrap()
+        );
+        let _applied = apply_delaunay_flip_k2(&topology.model(), &mut tds, &context).unwrap();
+        tds.validate().unwrap();
     }
 
     /// Verifies that `k2_flip_would_create_degenerate_simplex` detects a degenerate

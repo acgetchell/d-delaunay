@@ -30,7 +30,9 @@ pub enum Operation {
     ContainsVertex,
     /// Entries to `simplex_keys`.
     IncidentSimplices,
-    /// Entries to `repair_trace_enabled`.
+    /// Visits to repair trace groups before subscriber filtering.
+    /// Queue seed counts and their sample count as one group. A skipped flip's
+    /// reason and its associated context likewise count together.
     RepairTrace,
     /// Entries to `hilbert_quantize_batch_in_range`.
     HilbertBatch,

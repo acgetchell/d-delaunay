@@ -33,10 +33,8 @@ pub(super) struct SimplexIncidenceRemoval {
 }
 
 /// Before-image of one vertex's canonical incidence buffer.
-pub(super) type VertexIncidenceSnapshot = (
-    VertexKey,
-    Option<SmallBuffer<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>>,
-);
+pub(super) type VertexIncidenceSnapshot =
+    Option<SmallBuffer<SimplexKey, MAX_PRACTICAL_DIMENSION_SIZE>>;
 
 /// Position of one removed simplex key inside one vertex incidence buffer.
 ///
@@ -51,12 +49,15 @@ struct RemovedVertexIncidence {
 impl VertexIncidenceIndex {
     /// Captures one incidence entry for a proportional rollback journal.
     pub(super) fn snapshot_entry(&self, vertex_key: VertexKey) -> VertexIncidenceSnapshot {
-        (vertex_key, self.map.get(&vertex_key).cloned())
+        self.map.get(&vertex_key).cloned()
     }
 
     /// Restores one incidence entry from a proportional rollback journal.
-    pub(super) fn restore_entry(&mut self, snapshot: VertexIncidenceSnapshot) {
-        let (vertex_key, incident_simplices) = snapshot;
+    pub(super) fn restore_entry(
+        &mut self,
+        vertex_key: VertexKey,
+        incident_simplices: VertexIncidenceSnapshot,
+    ) {
         if let Some(incident_simplices) = incident_simplices {
             self.map.insert(vertex_key, incident_simplices);
         } else {
@@ -178,6 +179,24 @@ impl VertexIncidenceIndex {
         simplex_key: SimplexKey,
         vertices: &[VertexKey],
     ) -> Result<(), TdsError> {
+        self.register_simplex::<true>(simplex_key, vertices)
+    }
+
+    /// Storage yields each live simplex once when rebuilding a fresh index.
+    /// Repeated vertex slots in a periodic cell still count just once.
+    pub(super) fn append_unique_simplex(
+        &mut self,
+        simplex_key: SimplexKey,
+        vertices: &[VertexKey],
+    ) -> Result<(), TdsError> {
+        self.register_simplex::<false>(simplex_key, vertices)
+    }
+
+    fn register_simplex<const CHECK_DUPLICATE: bool>(
+        &mut self,
+        simplex_key: SimplexKey,
+        vertices: &[VertexKey],
+    ) -> Result<(), TdsError> {
         let mut inserted_vertices =
             SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::with_capacity(vertices.len());
 
@@ -195,7 +214,7 @@ impl VertexIncidenceIndex {
                 });
             };
 
-            if incident_simplices.contains(&simplex_key) {
+            if CHECK_DUPLICATE && incident_simplices.contains(&simplex_key) {
                 self.rollback_inserted_simplex(simplex_key, &inserted_vertices);
                 return Err(TdsError::InconsistentDataStructure {
                     message: format!(
@@ -366,6 +385,28 @@ mod tests {
         assert_matches!(err, TdsError::InconsistentDataStructure { .. });
         assert!(index.contains_vertex(vertex));
         assert_eq!(index.number_of_simplices(vertex), 0);
+    }
+
+    #[test]
+    fn fresh_index_keeps_one_incidence_per_periodic_cell() {
+        for degree in [32, 128, 512] {
+            let mut index = VertexIncidenceIndex::default();
+            let hub = vertex_key(1);
+            index.insert_vertex(hub).unwrap();
+            for id in 1..=degree {
+                index
+                    .append_unique_simplex(simplex_key(id), &[hub, hub, hub])
+                    .unwrap();
+            }
+            let error = index
+                .append_unique_simplex(simplex_key(degree + 1), &[hub, vertex_key(2)])
+                .unwrap_err();
+            assert_matches!(error, TdsError::VertexNotFound { .. });
+            assert_eq!(
+                index.number_of_simplices(hub),
+                usize::try_from(degree).unwrap()
+            );
+        }
     }
 
     #[test]

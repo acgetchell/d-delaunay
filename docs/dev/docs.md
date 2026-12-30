@@ -27,6 +27,9 @@ repository.
 - Each release tracker owns readiness, validation on the release revision,
   publication and downstream verification. Keep repeatable procedures in the
   [release guide](../RELEASING.md) and record each run's results in its tracker.
+- Add a [migration guide](../MIGRATING.md) section only when the public API or
+  minimum supported Rust version changes. Name the previous release and the
+  new release in the heading, with the newest step first. Skip internal fixes.
 - Active guides describe current behavior, contracts and procedures. Give each
   topic one owner and link to it from other guides. Move completed investigations
   and migration history to the [archive](../archive/), preserving their context.

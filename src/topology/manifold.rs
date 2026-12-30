@@ -132,8 +132,6 @@ use crate::topology::spaces::toroidal::{
     lifted_vertex_id, ordered_lifted_edge, periodic_simplex_key,
 };
 use crate::topology::traits::topological_space::{GlobalTopology, TopologyKind};
-#[cfg(debug_assertions)]
-use std::env;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -616,7 +614,7 @@ pub(crate) fn has_boundary_facets_in_validated_facet_map<U, V, const D: usize>(
 ///     delaunay::vertex![0.0, 1.0, 0.0]?,
 ///     delaunay::vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)?;
+/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let facet_to_simplices = tds.build_facet_to_simplices_index()?;
 ///
 /// validate_closed_boundary(&facet_to_simplices, GlobalTopology::Euclidean)?;
@@ -1276,7 +1274,7 @@ fn simplex_link_simplices_from_star<U, V, const D: usize>(
 ///     delaunay::vertex![0.0, 1.0, 0.0]?,
 ///     delaunay::vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)?;
+/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
 ///
 /// validate_ridge_links(&tds)?;
 /// # Ok(())
@@ -1299,32 +1297,50 @@ pub fn validate_ridge_links<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Result<
             ridge_link_edges_from_star(tds, &star.ridge_vertices, &star.star_simplices)?;
         if let Err(err) = validate_ridge_link_graph(ridge_key, &link_edges) {
             #[cfg(debug_assertions)]
-            if env::var_os("DELAUNAY_DEBUG_RIDGE_LINK").is_some() {
-                let mut star_simplex_vertices: Vec<(SimplexKey, VertexKeyBuffer)> =
-                    Vec::with_capacity(star.star_simplices.len());
-                for &simplex_key in &star.star_simplices {
-                    match tds.simplex_vertices(simplex_key) {
-                        Ok(vertices) => {
-                            star_simplex_vertices.push((simplex_key, vertices.into()));
-                        }
-                        Err(_) => star_simplex_vertices.push((simplex_key, VertexKeyBuffer::new())),
-                    }
-                }
-
-                tracing::warn!(
-                    ridge_key = ridge_key,
-                    ridge_vertices = ?star.ridge_vertices,
-                    star_simplices = ?star.star_simplices,
-                    star_simplex_vertices = ?star_simplex_vertices,
-                    link_edges = ?link_edges,
-                    "validate_ridge_links: ridge link validation failed"
-                );
-            }
+            trace_ridge_link_failure(
+                tds,
+                ridge_key,
+                &star.ridge_vertices,
+                &star.star_simplices,
+                &link_edges,
+                "global",
+            );
             return Err(err);
         }
     }
 
     Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn trace_ridge_link_failure<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    ridge_key: u64,
+    ridge_vertices: &[LiftedVertexId],
+    star: &[SimplexKey],
+    edges: &[(LiftedVertexId, LiftedVertexId)],
+    scope: &'static str,
+) {
+    const LIMIT: usize = crate::diagnostics::RIDGE_SAMPLE_LIMIT;
+    let simplices = &star[..star.len().min(LIMIT)];
+    let link_edges = &edges[..edges.len().min(LIMIT)];
+    let vertices = std::cell::LazyCell::new(|| {
+        simplices
+            .iter()
+            .map(|&key| {
+                let vertices = tds.simplex_vertices(key).unwrap_or_default();
+                (key, vertices)
+            })
+            .collect::<Vec<_>>()
+    });
+    tracing::trace!(target: "delaunay::ridge_link",
+        scope, ridge_key, ?ridge_vertices, star_simplices = ?simplices,
+        star_simplex_vertices = ?std::fmt::from_fn(|f| std::fmt::Debug::fmt(&*vertices, f)),
+        ?link_edges,
+        star_omitted = star.len() - simplices.len(),
+        edges_omitted = edges.len() - link_edges.len(),
+        "ridge link validation failed"
+    );
 }
 
 /// Validates ridge links for a specific set of simplices.
@@ -1362,7 +1378,7 @@ pub fn validate_ridge_links<U, V, const D: usize>(tds: &Tds<U, V, D>) -> Result<
 ///     delaunay::vertex![0.0, 1.0, 0.0]?,
 ///     delaunay::vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)?;
+/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let simplices: SimplexKeyBuffer = tds.simplices().map(|(k, _)| k).collect();
 ///
 /// validate_ridge_links_for_simplices(&tds, simplices.iter().copied())?;
@@ -1386,27 +1402,14 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
             ridge_link_edges_from_star(tds, &star.ridge_vertices, &star.star_simplices)?;
         if let Err(err) = validate_ridge_link_graph(ridge_key, &link_edges) {
             #[cfg(debug_assertions)]
-            if env::var_os("DELAUNAY_DEBUG_RIDGE_LINK").is_some() {
-                let mut star_simplex_vertices: Vec<(SimplexKey, VertexKeyBuffer)> =
-                    Vec::with_capacity(star.star_simplices.len());
-                for &simplex_key in &star.star_simplices {
-                    match tds.simplex_vertices(simplex_key) {
-                        Ok(vertices) => {
-                            star_simplex_vertices.push((simplex_key, vertices.into()));
-                        }
-                        Err(_) => star_simplex_vertices.push((simplex_key, VertexKeyBuffer::new())),
-                    }
-                }
-
-                tracing::warn!(
-                    ridge_key = ridge_key,
-                    ridge_vertices = ?star.ridge_vertices,
-                    star_simplices = ?star.star_simplices,
-                    star_simplex_vertices = ?star_simplex_vertices,
-                    link_edges = ?link_edges,
-                    "validate_ridge_links_for_simplices: ridge link validation failed"
-                );
-            }
+            trace_ridge_link_failure(
+                tds,
+                ridge_key,
+                &star.ridge_vertices,
+                &star.star_simplices,
+                &link_edges,
+                "local",
+            );
             return Err(err);
         }
     }
@@ -1465,7 +1468,7 @@ pub fn validate_ridge_links_for_simplices<U, V, const D: usize>(
 ///     delaunay::vertex![0.0, 1.0, 0.0]?,
 ///     delaunay::vertex![0.0, 0.0, 1.0]?,
 /// ];
-/// let tds = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)?;
+/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
 /// let facet_to_simplices = tds.build_facet_to_simplices_index()?;
 ///
 /// validate_closed_boundary(&facet_to_simplices, GlobalTopology::Euclidean)?;
@@ -2281,9 +2284,7 @@ mod tests {
 
     use crate::core::facet::{FacetError, FacetView};
     use crate::core::simplex::Simplex;
-    use crate::geometry::kernel::FastKernel;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
-    use crate::triangulation::Triangulation;
 
     use slotmap::KeyData;
 
@@ -2426,8 +2427,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
 
         assert!(ValidatedFacetDegreeMap::try_from_facet_map(&tds, &facet_to_simplices).is_ok());
@@ -2537,8 +2538,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
@@ -2560,8 +2561,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let simplex_key = tds.simplices().next().unwrap().0;
 
         // Synthesize an invalid boundary facet handle: facet indices must be < D+1.
@@ -2939,8 +2940,8 @@ mod tests {
     fn test_validate_closed_boundary_noop_for_d_lt_2() {
         let vertices = vec![vertex!([0.0]).unwrap(), vertex!([1.0]).unwrap()];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 1>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 1>(&vertices)
+            .unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 
@@ -3083,6 +3084,20 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+
+        // All seven edge directions share the same two bare endpoint keys.
+        let tri = crate::Triangulation::new_with_tds(
+            crate::geometry::kernel::FastKernel::<f64>::new(),
+            tds,
+        );
+        let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ridges.len(), 7);
+        for ridge in ridges {
+            assert_eq!(ridge.as_slice(), &[vertex_key; 2]);
+            let images = ridge.lifted_vertices().unwrap();
+            assert_ne!(images[0], images[1]);
+            assert_eq!(tri.ridge_query(&ridge).unwrap().links().unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -3259,7 +3274,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         assert_eq!(tds.remove_simplices_by_keys(&[simplex_key]).unwrap(), 1);
 
@@ -3288,8 +3304,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
 
         assert!(validate_ridge_links(&tds).is_ok());
     }
@@ -3298,6 +3314,35 @@ mod tests {
     fn test_validate_ridge_links_noop_for_empty_tds() {
         let tds: Tds<(), (), 2> = Tds::empty();
         assert!(validate_ridge_links(&tds).is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ridge_link_trace_bounds_both_incidence_lists() {
+        let (tds, vertex, incident, _) = build_wedge_two_s2_complexes_share_vertex_tds();
+        let v = LiftedVertexId::base(vertex);
+        let edges = vec![(v.clone(), v.clone()); 21];
+        let ((), output) =
+            crate::tests::capture_trace("delaunay::ridge_link", tracing::Level::TRACE, || {
+                trace_ridge_link_failure(&tds, 1, &[v], &[incident; 20], &edges, "local");
+            });
+        assert!(output.contains("star_omitted=4"), "{output}");
+        assert!(output.contains("edges_omitted=5"), "{output}");
+        assert_eq!(output.matches(&format!("{incident:?}")).count(), 32);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ridge_link_trace_includes_witness_for_field_only_filter() {
+        let (tds, ..) = build_wedge_two_s2_complexes_share_vertex_tds();
+        let witness_only = tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() == "delaunay::ridge_link" && meta.fields().field("link_edges").is_some()
+        });
+        let ((), output) = crate::tests::capture_filtered_trace(witness_only, || {
+            assert!(validate_ridge_links(&tds).is_err());
+        });
+        assert!(output.contains("link_edges="), "{output}");
+        assert!(!output.contains("after insertion"), "{output}");
     }
 
     #[test]
@@ -3420,8 +3465,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
 
         let simplices: Vec<SimplexKey> = tds.simplices().map(|(k, _)| k).collect();
         validate_ridge_links_for_simplices(&tds, simplices.iter().copied()).unwrap();
@@ -3894,8 +3939,8 @@ mod tests {
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let facet_to_simplices = tds.build_facet_to_simplices_map().unwrap();
         let facet_to_simplices = validated_facet_map(&tds, &facet_to_simplices);
 

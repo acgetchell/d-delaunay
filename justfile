@@ -40,6 +40,11 @@ _coverage_base_args := '''--ignore-filename-regex '(^|/)(benches|examples)/|^/ca
 [private]
 _feature_unit_filter := '''test(core::util::measurement::)
   | test(call_counts::)
+  | test(facet_skip_counts_one_trace_group_before_filtering)
+  | test(cavity_trace_preserves_predicate_counts_and_facet_provenance)
+  | test(shuffled_retry_trace_keeps_nested_witnesses_out_of_debug)
+  | test(hull_patch_trace_separates_orientation_from_connectivity)
+  | test(benchmark_logging_)
   | test(bench_fixtures::)
   | test(test_verify_conflict_region_completeness_)
   | test(number_of_missed_simplices_counts_disconnected_conflict)
@@ -294,22 +299,22 @@ coverage-report *args:
 # Run the large-scale 2D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-2d n="36000" repair_every="1": _ensure-toolchain
-    DELAUNAY_BULK_PROGRESS_EVERY=2000 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_2D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_2d -- --exact --nocapture
+    DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=2000 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_2D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_2d -- --exact --nocapture
 
 # Run the large-scale 3D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-3d n="7500" repair_every="1": _ensure-toolchain
-    DELAUNAY_BULK_PROGRESS_EVERY=500 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_3D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_3d -- --exact --nocapture
+    DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=500 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_3D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_3d -- --exact --nocapture
 
 # Run the large-scale 4D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-4d n="800" repair_every="1": _ensure-toolchain
-    DELAUNAY_BULK_PROGRESS_EVERY=100 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_4D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_4d -- --exact --nocapture
+    DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=100 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_4D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_4d -- --exact --nocapture
 
 # Run the large-scale 5D diagnostic fixture with progress output.
 [group('diagnostics')]
 debug-large-scale-5d n="140" repair_every="1": _ensure-toolchain
-    DELAUNAY_BULK_PROGRESS_EVERY=20 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_5D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_5d -- --exact --nocapture
+    DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=20 DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=1800 DELAUNAY_LARGE_DEBUG_N_5D={{ quote(n) }} DELAUNAY_LARGE_DEBUG_REPAIR_EVERY={{ quote(repair_every) }} {{ managed }} cargo nextest run --release --profile slow --features slow-tests --test large_scale_debug debug_large_scale_5d -- --exact --nocapture
 
 # Preview a declared source change; pass --apply to reconcile its manifest and lock.
 [group('maintenance')]
@@ -421,10 +426,10 @@ notebook-clear-outputs notebook="notebooks/00_quickstart.ipynb": _ensure-uv
 notebook-clear-outputs-all: _ensure-uv
     uv run --locked --group dev --group notebooks research-repo-tools files run --include 'notebooks/*.ipynb' --exclude '**/.ipynb_checkpoints/**' -- uv run --locked --group dev --group notebooks research-repo-tools notebooks clear
 
-# Build the CLI used by notebooks before nbconvert starts its execution timer.
+# Match the target directory selected by notebook_utils.delaunay_command_prefix.
 [group('notebooks')]
 notebook-cli:
-    {{ managed }} cargo build --locked --profile perf --features cli --bin delaunay
+    {{ managed }} cargo build --locked --target-dir "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}" --profile perf --features cli --bin delaunay
 
 # Execute one notebook into target/notebooks without modifying its source.
 [group('notebooks')]
@@ -509,7 +514,7 @@ perf-large-scale-smoke max_secs="": _ensure-toolchain
         # Level 4 retains bounded full-scope regression coverage under
         # `just test-slow`; broader Level 4/5 work remains in #482/#483.
         if env \
-            DELAUNAY_BULK_PROGRESS_EVERY="$progress_every" \
+            DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY="$progress_every" \
             DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS="$case_secs" \
             "$n_env=$n_points" \
             DELAUNAY_LARGE_DEBUG_REPAIR_EVERY=1 \
@@ -678,8 +683,8 @@ python-lint: _ensure-uv
 
 # Synchronize development Python dependencies from the lockfile.
 [group('build and setup')]
-python-sync: _ensure-uv
-    uv sync --locked --group dev
+python-sync:
+    uv sync --locked --group dev --group notebooks
 
 # Type-check Python support code with ty.
 [group('validation')]
@@ -984,7 +989,7 @@ spell-check:
 
 # Deliberately refresh the slow notebook-backed spherical README hero.
 [group('notebooks')]
-spherical-readme-hero: _ensure-uv notebook-cli
+spherical-readme-hero: _ensure-uv _notebook-figure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     DELAUNAY_BINARY={{ quote(perf_delaunay_binary) }} DELAUNAY_SPHERICAL_HERO_FIGURE="docs/assets/readme/delaunay_spherical_readme.png" just notebook-execute notebooks/02_spherical_hero.ipynb target/docs/notebooks 1800
@@ -1050,6 +1055,7 @@ test-doc-features:
     {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench call_counts
     {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench debug_print_first_delaunay_violation
     {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench number_of_missed_simplices
+    {{ managed }} cargo test --doc --release --features diagnostics,count-allocations,count-calls,bench bench_fixtures
 
 # Run feature-only library tests, doctests, and allocation and diagnostics integrations.
 [group('tests and coverage')]
@@ -1093,8 +1099,7 @@ test-rust: test-unit test-integration test-cli test-doc test-features
 [doc('Run release correctness tests that exceed the default per-test budget.')]
 [group('tests and coverage')]
 test-slow: _ensure-toolchain
-    {{ managed }} cargo nextest run --release --profile slow --features slow-tests
-    {{ managed }} cargo test --doc --release --features slow-tests
+    {{ managed }} python tooling/python/ci/slow_tests.py
 
 # Run Rust lib unit tests in debug and release profiles.
 [group('tests and coverage')]
@@ -1102,11 +1107,11 @@ test-unit: _ensure-toolchain
     {{ managed }} cargo nextest run --cargo-profile test --profile debug --lib
     {{ managed }} cargo nextest run --release --profile ci --lib
 
-# Run feature-only lib unit tests in debug and release profiles.
+# Run instrumentation parity and feature-only tests in debug and release profiles.
 [group('tests and coverage')]
 test-unit-features: _ensure-toolchain
-    {{ managed }} cargo nextest run --cargo-profile test --profile debug --lib --features diagnostics,count-allocations,count-calls,bench -E {{ quote(_feature_unit_filter) }}
-    {{ managed }} cargo nextest run --release --profile ci --lib --features diagnostics,count-allocations,count-calls,bench -E {{ quote(_feature_unit_filter) }}
+    {{ managed }} cargo nextest run --cargo-profile test --profile debug --lib --test regressions --features diagnostics,count-allocations,count-calls,bench,bench-logging -E {{ quote(_feature_unit_filter) }}
+    {{ managed }} cargo nextest run --release --profile ci --lib --test regressions --features diagnostics,count-allocations,count-calls,bench,bench-logging -E {{ quote(_feature_unit_filter) }}
 
 # Run TOML parsing, lint, and formatting checks.
 [group('validation')]
@@ -1227,7 +1232,7 @@ validate configuration *names: _ensure-uv
 
 # Refresh reviewer-facing validation diagrams from the reproducible notebook.
 [group('notebooks')]
-validation-doc-figures: _ensure-uv notebook-cli
+validation-doc-figures: _ensure-uv _notebook-figure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p docs/assets/validation
@@ -1235,7 +1240,7 @@ validation-doc-figures: _ensure-uv notebook-cli
 
 # Regenerate validation diagrams under target/ and compare them with tracked artifacts.
 [group('notebooks')]
-validation-doc-figures-check: _ensure-uv notebook-cli
+validation-doc-figures-check: _ensure-uv _notebook-figure-cli
     #!/usr/bin/env bash
     set -euo pipefail
     check_root="target/docs/validation-figure-check"

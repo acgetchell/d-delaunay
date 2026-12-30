@@ -420,21 +420,28 @@ impl<const D: usize> EdgeKey<D> {
         let primary_edge_simplices = key.edge_simplices_in_star(tds, primary)?;
         let secondary_edge_simplices = key.edge_simplices_in_star(tds, secondary)?;
 
-        for &simplex_key in primary_edge_simplices.as_slice() {
-            if !secondary_edge_simplices.contains(&simplex_key) {
-                return Err(EdgeKeyError::MissingVertexIncidence {
-                    vertex_key: secondary,
-                    simplex_key,
-                });
-            }
-        }
-
-        for &simplex_key in secondary_edge_simplices.as_slice() {
-            if !primary_edge_simplices.contains(&simplex_key) {
-                return Err(EdgeKeyError::MissingVertexIncidence {
-                    vertex_key: primary,
-                    simplex_key,
-                });
+        // Keep the original traversal and first stale-incidence error. Only
+        // build a membership index for stars large enough to justify it.
+        for (keys, other, vertex_key) in [
+            (
+                &primary_edge_simplices,
+                &secondary_edge_simplices,
+                secondary,
+            ),
+            (&secondary_edge_simplices, &primary_edge_simplices, primary),
+        ] {
+            let index =
+                (other.len() > 16).then(|| other.iter().copied().collect::<FastHashSet<_>>());
+            for &simplex_key in keys {
+                if !index.as_ref().map_or_else(
+                    || other.contains(&simplex_key),
+                    |set| set.contains(&simplex_key),
+                ) {
+                    return Err(EdgeKeyError::MissingVertexIncidence {
+                        vertex_key,
+                        simplex_key,
+                    });
+                }
             }
         }
 
@@ -1295,6 +1302,44 @@ mod tests {
             .collect();
 
         assert_eq!(incident, HashSet::from([c0, c1]));
+    }
+
+    #[test]
+    fn large_edge_star_preserves_order_and_reports_missing_incidence() {
+        let mut tds = Tds::<(), (), 3>::empty();
+        let [lower, upper] = [-1., 1.].map(|z| {
+            tds.insert_vertex_with_mapping(vertex!([0., 0., z]).unwrap())
+                .unwrap()
+        });
+        let ring: Vec<_> = (0..24)
+            .map(|i| {
+                let (y, x) = (std::f64::consts::TAU * f64::from(i) / 24.).sin_cos();
+                tds.insert_vertex_with_mapping(vertex!([x, y, 0.]).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        for (i, &vertex) in ring.iter().enumerate() {
+            tds.insert_simplex_with_mapping(
+                Simplex::try_new(vec![lower, upper, vertex, ring[(i + 1) % ring.len()]]).unwrap(),
+            )
+            .unwrap();
+        }
+        let edge = EdgeKey::try_new(&tds, lower, upper).unwrap();
+        let (first, second) = edge.endpoints();
+        let expected: Vec<_> = tds.simplex_keys_containing_vertex(first).collect();
+        assert_eq!(expected.len(), ring.len());
+        assert_eq!(edge.view(&tds).unwrap().incident_simplices(), expected);
+        tds.clear_vertex_incidence_for_test(second);
+        for &simplex in &expected[1..] {
+            tds.add_simplex_to_vertex_incidence_for_test(second, simplex);
+        }
+        assert_eq!(
+            EdgeKey::try_new(&tds, lower, upper),
+            Err(EdgeKeyError::MissingVertexIncidence {
+                vertex_key: second,
+                simplex_key: expected[0],
+            })
+        );
     }
 
     #[test]

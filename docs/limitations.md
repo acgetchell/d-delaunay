@@ -114,9 +114,8 @@ provable f64 fast filter, exact determinant signs, and SoS
 tie-breaking. Use `RobustKernel` when you need explicit
 `BOUNDARY`/`DEGENERATE` signals instead of SoS resolving ties.
 
-`FastKernel` is the lean filtered-exact policy: it preserves explicit
-`BOUNDARY`/`DEGENERATE` results without `RobustKernel`'s opt-in diagnostic
-cross-check or higher-dimensional fallback. It implements `ExactPredicates`
+`FastKernel` preserves explicit `BOUNDARY`/`DEGENERATE` results and requires
+exact insphere support. It implements `ExactPredicates`
 through D ≤ 6 and can use the explicit public repair APIs in those dimensions.
 
 See [`numerical_robustness_guide.md`](numerical_robustness_guide.md) for kernel

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cache
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from research_repo_tools.files import publish_directory
+
+from notebook_utils import validate_png
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -87,10 +90,7 @@ def validate_validation_figure_set(directory: Path) -> tuple[Path, ...]:
         path = directory / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"validation figure is not a regular file: {path}")
-        with path.open("rb") as file:
-            signature = file.read(len(PNG_SIGNATURE))
-        if signature != PNG_SIGNATURE:
-            raise ValueError(f"validation figure is not a PNG file: {path}")
+        validate_png(path.read_bytes(), path)
     return tuple(directory / name for name in EXPECTED_VALIDATION_FIGURE_NAMES)
 
 
@@ -121,13 +121,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _copy_validation_figures(sources: tuple[Path, ...], candidate: Path) -> None:
+    """Populate and validate a private publication candidate."""
+    for source in sources:
+        shutil.copyfile(source, candidate / source.name)
+    validate_validation_figure_set(candidate)
+
+
 def publish_validation_figure_set(staged_directory: Path, destination: Path) -> tuple[Path, ...]:
     """Transactionally replace a complete validation figure directory."""
     staged_paths = validate_validation_figure_set(staged_directory)
     with publish_directory(destination) as candidate:
-        for source in staged_paths:
-            shutil.copyfile(source, candidate / source.name)
-        validate_validation_figure_set(candidate)
+        _copy_validation_figures(staged_paths, candidate)
     return tuple(destination / name for name in EXPECTED_VALIDATION_FIGURE_NAMES)
 
 
@@ -1104,15 +1109,17 @@ def render_validation_figure_set(
             msg = "validation figure destinations must be disjoint"
             raise ValueError(msg)
     scratch_directory.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".validation-render-", dir=scratch_directory.parent) as temporary_name:
+    # The tracked transaction must exit last so a staging cleanup failure aborts it.
+    with ExitStack() as publication, tempfile.TemporaryDirectory(prefix=".validation-render-", dir=scratch_directory.parent) as temporary_name:
         staged_directory = Path(temporary_name)
         render_validation_hierarchy_figure(staged_directory / VALIDATION_HIERARCHY_FIGURE_NAME)
         for case in cases:
             render_validation_case_figure(case, staged_directory / validation_level_figure_name(case))
-        validate_validation_figure_set(staged_directory)
         scratch_paths = publish_validation_figure_set(staged_directory, scratch_directory)
         if tracked_directory is not None:
-            publish_validation_figure_set(staged_directory, tracked_directory)
+            # Another run can replace scratch as soon as we publish it.
+            candidate = publication.enter_context(publish_directory(tracked_directory))
+            _copy_validation_figures(validate_validation_figure_set(staged_directory), candidate)
     return scratch_paths
 
 

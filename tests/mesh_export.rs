@@ -1146,6 +1146,41 @@ fn mesh_export_rejects_an_unpaired_third_self_link() -> Result<(), MeshExportTes
 }
 
 #[test]
+fn mesh_export_requires_same_facet_for_distinct_reciprocal_neighbors()
+-> Result<(), MeshExportTestError> {
+    let mut export = reciprocal_self_neighbor_export();
+    let first = export.simplices[0].id;
+    let second = Uuid::from_u128(2);
+    let mut other = export.simplices[0].clone();
+    other.id = second;
+    export.simplices.push(other);
+    export.metadata.simplex_count = 2;
+    for record in &mut export.adjacency {
+        record.neighbor_simplex_id = (record.facet_index == 0).then_some(second);
+    }
+    for facet_index in 0..3 {
+        export.adjacency.push(AdjacencyRecord {
+            simplex_id: second,
+            facet_index,
+            neighbor_simplex_id: (facet_index == 1).then_some(first),
+            attributes: None,
+        });
+    }
+    assert_validation_error(
+        &export,
+        VisualizationDataValidationError::AsymmetricAdjacency {
+            simplex_id: first,
+            facet_index: 0,
+            neighbor_simplex_id: second,
+        },
+    )?;
+    export.adjacency[3].neighbor_simplex_id = Some(first);
+    export.adjacency[4].neighbor_simplex_id = None;
+    export.validate()?;
+    Ok(())
+}
+
+#[test]
 fn mesh_export_validation_accepts_reciprocal_self_neighbor() -> Result<(), MeshExportTestError> {
     let export = reciprocal_self_neighbor_export();
 

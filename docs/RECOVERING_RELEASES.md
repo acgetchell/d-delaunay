@@ -560,8 +560,9 @@ Corrections to a published package require a new version.
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="225-verify-the-zenodo-record"></a>
 **Verify the Zenodo record.**
-If DOI resolution fails, open the [concept record](https://doi.org/10.5281/zenodo.16931097) directly.
-Wait for the version-specific record. Correct a metadata mismatch and keep the tracker open.
+If DOI resolution fails, search [Zenodo](https://zenodo.org/) for
+`10.5281/zenodo.16931097` and open the version-specific record. Compare
+its version and publication date with the release tag and `CITATION.cff`. Correct a metadata mismatch and keep the tracker open.
 
 <!-- markdownlint-disable-next-line MD033 -->
 <a id="226-complete-the-release-tracker"></a>

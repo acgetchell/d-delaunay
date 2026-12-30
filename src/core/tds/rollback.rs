@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::core::collections::FastHashSet;
 use crate::core::simplex::{Simplex, SimplexTopologySnapshot};
 use crate::core::tds::errors::TriangulationConstructionState;
 use crate::core::tds::incidence::VertexIncidenceSnapshot;
 use crate::core::tds::{SimplexKey, Tds, VertexKey};
 use crate::core::vertex::Vertex;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::mem::needs_drop;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use uuid::Uuid;
 /// a TDS while validation consumes and rewraps that exact owner. Callers must
 /// close it on every success and failure branch; owner identity and nesting
 /// depth checks prevent applying it to another TDS or out of order.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct TdsRollbackSavepoint {
     owner_identity: Arc<Uuid>,
     journal_depth: usize,
@@ -47,6 +49,45 @@ impl<U, V, const D: usize> TdsRollbackOwner<U, V, D> for Tds<U, V, D> {
     }
 }
 
+/// First writes stay ordered for rollback. Most journals only touch a few
+/// records, so build a membership index only when the linear scan hits its cap.
+#[derive(Debug)]
+struct JournalEntries<K, V> {
+    records: Vec<(K, V)>,
+    keys: Option<FastHashSet<K>>,
+}
+
+impl<K: Copy + Eq + Hash, V> JournalEntries<K, V> {
+    const fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            keys: None,
+        }
+    }
+
+    fn contains(&self, key: K) -> bool {
+        self.keys.as_ref().map_or_else(
+            || self.records.iter().any(|(candidate, _)| *candidate == key),
+            |keys| keys.contains(&key),
+        )
+    }
+
+    fn record(&mut self, key: K, capture: impl FnOnce() -> V) {
+        const LINEAR_LIMIT: usize = 16;
+        if let Some(keys) = &mut self.keys {
+            if !keys.insert(key) {
+                return;
+            }
+        } else if self.contains(key) {
+            return;
+        }
+        self.records.push((key, capture()));
+        if self.records.len() == LINEAR_LIMIT {
+            self.keys = Some(self.records.iter().map(|&(key, _)| key).collect());
+        }
+    }
+}
+
 /// Touched-record rollback journal for one TDS mutation window.
 ///
 /// Removed values are held beside tombstoned storage slots so rollback can
@@ -59,13 +100,13 @@ pub(in crate::core::tds) struct TdsRollbackJournal<U, V, const D: usize> {
     initial_generation: u64,
     initial_construction_state: TriangulationConstructionState,
     owner_identity: Arc<Uuid>,
-    inserted_vertices: Vec<(VertexKey, Uuid)>,
-    inserted_simplices: Vec<(SimplexKey, Uuid)>,
+    inserted_vertices: JournalEntries<VertexKey, Uuid>,
+    inserted_simplices: JournalEntries<SimplexKey, Uuid>,
     removed_vertices: Vec<(VertexKey, Vertex<U, D>)>,
     removed_simplices: Vec<(SimplexKey, Simplex<V, D>)>,
-    vertex_before_images: Vec<(VertexKey, Option<SimplexKey>)>,
-    simplex_before_images: Vec<(SimplexKey, SimplexTopologySnapshot<D>)>,
-    incidence_before_images: Vec<VertexIncidenceSnapshot>,
+    vertex_before_images: JournalEntries<VertexKey, Option<SimplexKey>>,
+    simplex_before_images: JournalEntries<SimplexKey, SimplexTopologySnapshot<D>>,
+    incidence_before_images: JournalEntries<VertexKey, VertexIncidenceSnapshot>,
 }
 
 impl<U, V, const D: usize> TdsRollbackJournal<U, V, D> {
@@ -74,26 +115,14 @@ impl<U, V, const D: usize> TdsRollbackJournal<U, V, D> {
             initial_generation: tds.generation(),
             initial_construction_state: tds.construction_state.clone(),
             owner_identity: Arc::clone(&tds.identity),
-            inserted_vertices: Vec::new(),
-            inserted_simplices: Vec::new(),
+            inserted_vertices: JournalEntries::new(),
+            inserted_simplices: JournalEntries::new(),
             removed_vertices: Vec::new(),
             removed_simplices: Vec::new(),
-            vertex_before_images: Vec::new(),
-            simplex_before_images: Vec::new(),
-            incidence_before_images: Vec::new(),
+            vertex_before_images: JournalEntries::new(),
+            simplex_before_images: JournalEntries::new(),
+            incidence_before_images: JournalEntries::new(),
         }
-    }
-
-    fn contains_inserted_vertex(&self, key: VertexKey) -> bool {
-        self.inserted_vertices
-            .iter()
-            .any(|(candidate, _)| *candidate == key)
-    }
-
-    fn contains_inserted_simplex(&self, key: SimplexKey) -> bool {
-        self.inserted_simplices
-            .iter()
-            .any(|(candidate, _)| *candidate == key)
     }
 }
 
@@ -141,61 +170,43 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     /// Records a successful vertex insertion in the active journal.
     pub(super) fn journal_inserted_vertex(&mut self, key: VertexKey, uuid: Uuid) {
         if let Some(journal) = self.rollback_journals.last_mut() {
-            journal.inserted_vertices.push((key, uuid));
+            journal.inserted_vertices.record(key, || uuid);
         }
     }
 
     /// Records a successful simplex insertion in the active journal.
     pub(super) fn journal_inserted_simplex(&mut self, key: SimplexKey, uuid: Uuid) {
         if let Some(journal) = self.rollback_journals.last_mut() {
-            journal.inserted_simplices.push((key, uuid));
+            journal.inserted_simplices.record(key, || uuid);
         }
     }
 
     /// Captures one vertex before its first write in the active journal.
     pub(super) fn journal_vertex_before_write(&mut self, key: VertexKey) {
-        let Some(journal) = self.rollback_journals.last() else {
+        let Some(journal) = self.rollback_journals.last_mut() else {
             return;
         };
-        if journal.contains_inserted_vertex(key)
-            || journal
-                .vertex_before_images
-                .iter()
-                .any(|(candidate, _)| *candidate == key)
+        if !journal.inserted_vertices.contains(key)
+            && let Some(vertex) = self.vertices.get(key)
         {
-            return;
+            journal
+                .vertex_before_images
+                .record(key, || vertex.incident_simplex());
         }
-        let Some(before_image) = self.vertices.get(key).map(Vertex::incident_simplex) else {
-            return;
-        };
-        self.rollback_journals
-            .last_mut()
-            .expect("journal presence was checked")
-            .vertex_before_images
-            .push((key, before_image));
     }
 
     /// Captures one simplex before its first write in the active journal.
     pub(super) fn journal_simplex_before_write(&mut self, key: SimplexKey) {
-        let Some(journal) = self.rollback_journals.last() else {
+        let Some(journal) = self.rollback_journals.last_mut() else {
             return;
         };
-        if journal.contains_inserted_simplex(key)
-            || journal
-                .simplex_before_images
-                .iter()
-                .any(|(candidate, _)| *candidate == key)
+        if !journal.inserted_simplices.contains(key)
+            && let Some(simplex) = self.simplices.get(key)
         {
-            return;
+            journal
+                .simplex_before_images
+                .record(key, || simplex.topology_snapshot());
         }
-        let Some(before_image) = self.simplices.get(key).map(Simplex::topology_snapshot) else {
-            return;
-        };
-        self.rollback_journals
-            .last_mut()
-            .expect("journal presence was checked")
-            .simplex_before_images
-            .push((key, before_image));
     }
 
     /// Captures canonical incidence buffers before their first mutation.
@@ -203,31 +214,16 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         &mut self,
         vertex_keys: impl IntoIterator<Item = VertexKey>,
     ) {
-        let Some(journal) = self.rollback_journals.last() else {
+        let Some(journal) = self.rollback_journals.last_mut() else {
             return;
         };
-        let mut new_snapshots = Vec::new();
         for vertex_key in vertex_keys {
-            if journal
-                .incidence_before_images
-                .iter()
-                .any(|(candidate, _)| *candidate == vertex_key)
-                || new_snapshots
-                    .iter()
-                    .any(|(candidate, _): &VertexIncidenceSnapshot| *candidate == vertex_key)
-            {
-                continue;
-            }
-            new_snapshots.push(self.vertex_to_simplices.snapshot_entry(vertex_key));
+            journal.incidence_before_images.record(vertex_key, || {
+                self.vertex_to_simplices.snapshot_entry(vertex_key)
+            });
         }
-        self.rollback_journals
-            .last_mut()
-            .expect("journal presence was checked")
-            .incidence_before_images
-            .extend(new_snapshots);
     }
 
-    /// Removes one simplex while preserving its exact key for rollback.
     pub(super) fn remove_simplex_storage_transactionally(
         &mut self,
         key: SimplexKey,
@@ -236,7 +232,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         if self
             .rollback_journals
             .last()
-            .is_none_or(|journal| journal.contains_inserted_simplex(key))
+            .is_none_or(|journal| journal.inserted_simplices.contains(key))
         {
             let removed = self.simplices.remove(key)?;
             let uuid = removed.uuid();
@@ -258,22 +254,26 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         Some(uuid)
     }
 
-    /// Removes one vertex while preserving its exact key for rollback.
-    pub(super) fn remove_vertex_storage_transactionally(&mut self, key: VertexKey) -> Option<Uuid> {
-        let Some(journal) = self.rollback_journals.last() else {
-            return self.vertices.remove(key).map(|vertex| vertex.uuid());
-        };
-        if journal.contains_inserted_vertex(key) {
-            return self.vertices.remove(key).map(|vertex| vertex.uuid());
+    /// Return detached storage so the caller can publish metadata before drop.
+    /// Journaled originals stay in their tombstones until commit or rollback.
+    pub(super) fn remove_vertex_storage_transactionally(
+        &mut self,
+        key: VertexKey,
+    ) -> Option<Vertex<U, D>> {
+        if self
+            .rollback_journals
+            .last()
+            .is_none_or(|journal| journal.inserted_vertices.contains(key))
+        {
+            return self.vertices.remove(key);
         }
         let removed = self.vertices.tombstone(key)?;
-        let uuid = removed.uuid();
         self.rollback_journals
             .last_mut()
             .expect("journal presence was checked")
             .removed_vertices
             .push((key, removed));
-        Some(uuid)
+        None
     }
 
     /// Restores and closes the active journal.
@@ -287,12 +287,24 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             "rollback transaction must retain the canonical TDS owner identity"
         );
 
-        for (key, uuid) in journal.inserted_simplices.iter().rev() {
-            self.simplices.remove(*key);
+        // A payload destructor can unwind. Finish all structural restoration
+        // before returning control to user code, even for nested transactions.
+        let mut discarded_simplices = Vec::new();
+        let mut discarded_vertices = Vec::new();
+        for (key, uuid) in journal.inserted_simplices.records.iter().rev() {
+            if let Some(simplex) = self.simplices.remove(*key)
+                && needs_drop::<V>()
+            {
+                discarded_simplices.push(simplex);
+            }
             self.uuid_to_simplex_key.remove(uuid);
         }
-        for (key, uuid) in journal.inserted_vertices.iter().rev() {
-            self.vertices.remove(*key);
+        for (key, uuid) in journal.inserted_vertices.records.iter().rev() {
+            if let Some(vertex) = self.vertices.remove(*key)
+                && needs_drop::<U>()
+            {
+                discarded_vertices.push(vertex);
+            }
             self.uuid_to_vertex_key.remove(uuid);
         }
 
@@ -315,27 +327,28 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             self.uuid_to_vertex_key.insert(uuid, key);
         }
 
-        for (key, before_image) in journal.simplex_before_images {
+        for (key, before_image) in journal.simplex_before_images.records {
             let slot = self
                 .simplices
                 .get_mut(key)
                 .expect("private rollback journal retains every simplex before-image target");
             slot.restore_topology(before_image);
         }
-        for (key, before_image) in journal.vertex_before_images {
+        for (key, before_image) in journal.vertex_before_images.records {
             let slot = self
                 .vertices
                 .get_mut(key)
                 .expect("private rollback journal retains every vertex before-image target");
             slot.set_incident_simplex(before_image);
         }
-        for snapshot in journal.incidence_before_images {
-            self.vertex_to_simplices.restore_entry(snapshot);
+        for (key, snapshot) in journal.incidence_before_images.records {
+            self.vertex_to_simplices.restore_entry(key, snapshot);
         }
 
         self.construction_state = journal.initial_construction_state;
         self.generation
             .store(journal.initial_generation, Ordering::Relaxed);
+        drop((discarded_simplices, discarded_vertices));
     }
 
     /// Commits and closes the active journal. Retain removed records until
@@ -363,11 +376,11 @@ impl<U, V, const D: usize> Tds<U, V, D> {
 
         let removed_parent_inserted_simplices: Vec<_> = journal
             .removed_simplices
-            .extract_if(.., |(key, _)| parent.contains_inserted_simplex(*key))
+            .extract_if(.., |(key, _)| parent.inserted_simplices.contains(*key))
             .collect();
         let removed_parent_inserted_vertices: Vec<_> = journal
             .removed_vertices
-            .extract_if(.., |(key, _)| parent.contains_inserted_vertex(*key))
+            .extract_if(.., |(key, _)| parent.inserted_vertices.contains(*key))
             .collect();
         for &(key, _) in &removed_parent_inserted_simplices {
             self.simplices.finalize_tombstone(key);
@@ -380,46 +393,26 @@ impl<U, V, const D: usize> Tds<U, V, D> {
             .rollback_journals
             .last_mut()
             .expect("nested journal parent was checked");
-        for inserted in journal.inserted_vertices {
-            if !parent.contains_inserted_vertex(inserted.0) {
-                parent.inserted_vertices.push(inserted);
-            }
+        for (key, uuid) in journal.inserted_vertices.records {
+            parent.inserted_vertices.record(key, || uuid);
         }
-        for inserted in journal.inserted_simplices {
-            if !parent.contains_inserted_simplex(inserted.0) {
-                parent.inserted_simplices.push(inserted);
-            }
+        for (key, uuid) in journal.inserted_simplices.records {
+            parent.inserted_simplices.record(key, || uuid);
         }
         parent.removed_vertices.extend(journal.removed_vertices);
         parent.removed_simplices.extend(journal.removed_simplices);
-        for before_image in journal.vertex_before_images {
-            if !parent.contains_inserted_vertex(before_image.0)
-                && !parent
-                    .vertex_before_images
-                    .iter()
-                    .any(|(key, _)| *key == before_image.0)
-            {
-                parent.vertex_before_images.push(before_image);
+        for (key, image) in journal.vertex_before_images.records {
+            if !parent.inserted_vertices.contains(key) {
+                parent.vertex_before_images.record(key, || image);
             }
         }
-        for before_image in journal.simplex_before_images {
-            if !parent.contains_inserted_simplex(before_image.0)
-                && !parent
-                    .simplex_before_images
-                    .iter()
-                    .any(|(key, _)| *key == before_image.0)
-            {
-                parent.simplex_before_images.push(before_image);
+        for (key, image) in journal.simplex_before_images.records {
+            if !parent.inserted_simplices.contains(key) {
+                parent.simplex_before_images.record(key, || image);
             }
         }
-        for before_image in journal.incidence_before_images {
-            if !parent
-                .incidence_before_images
-                .iter()
-                .any(|(key, _)| *key == before_image.0)
-            {
-                parent.incidence_before_images.push(before_image);
-            }
+        for (key, image) in journal.incidence_before_images.records {
+            parent.incidence_before_images.record(key, || image);
         }
     }
 }
@@ -535,20 +528,79 @@ mod tests {
     use crate::core::collections::FastHashMap;
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::core::tds::{TdsBuilder, TdsSnapshot};
+    use crate::geometry::point::Point;
     use crate::vertex;
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Debug)]
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("payload destructor");
+        }
+    }
+
+    #[test]
+    fn journal_keeps_first_writes_in_order_across_index_promotion() {
+        let mut entries = JournalEntries::new();
+        for key in (0..128).rev() {
+            entries.record(key, || key * 2);
+            entries.record(key, || panic!("duplicated snapshot"));
+        }
+        for key in 0..128 {
+            entries.record(key, || panic!("lost a first write"));
+            assert!(entries.contains(key));
+        }
+        assert!(entries.keys.is_some());
+        assert_eq!(
+            entries.records,
+            (0..128).rev().map(|key| (key, key * 2)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn rollback_restores_metadata_before_dropping_inserted_payloads() {
+        for retry in [false, true] {
+            let mut tds = Tds::<PanicsOnDrop, (), 2>::empty();
+            let initial = tds.generation();
+            let vertex = vertex![0.0, 0.0; data = PanicsOnDrop].unwrap();
+            let uuid = vertex.uuid();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut transaction = TdsRollbackTransaction::begin(&mut tds);
+                transaction
+                    .tds_mut()
+                    .insert_vertex_with_mapping(vertex)
+                    .unwrap();
+                if retry {
+                    transaction.restore();
+                } else {
+                    transaction.rollback();
+                }
+            }));
+            assert!(result.is_err());
+            assert!(tds.rollback_journals.is_empty());
+            assert_eq!(tds.vertex_key_from_uuid(&uuid), None);
+            assert_eq!(tds.number_of_vertices(), 0);
+            assert_eq!(tds.generation(), initial);
+            tds.validate().unwrap();
+            // The same UUID must be available for an immediate retry.
+            let replacement =
+                Vertex::try_new_with_uuid(Point::try_new([1.0, 2.0]).unwrap(), uuid, None).unwrap();
+            let mut next = TdsRollbackTransaction::begin(&mut tds);
+            let key = next
+                .tds_mut()
+                .insert_vertex_with_mapping(replacement)
+                .unwrap();
+            assert_eq!(next.tds_mut().vertex_key_from_uuid(&uuid), Some(key));
+            next.rollback();
+            assert_eq!(tds.vertex_key_from_uuid(&uuid), None);
+            tds.validate().unwrap();
+        }
+    }
+
     #[test]
     fn commit_disarms_guard_before_dropping_removed_payloads() {
-        #[derive(Debug)]
-        struct PanicsOnDrop;
-
-        impl Drop for PanicsOnDrop {
-            fn drop(&mut self) {
-                panic!("payload destructor");
-            }
-        }
-
         let mut tds = Tds::<PanicsOnDrop, (), 2>::empty();
         let key = tds
             .insert_vertex_with_mapping(vertex![0.0, 0.0; data = PanicsOnDrop].unwrap())
@@ -875,13 +927,15 @@ mod tests {
             )
             .unwrap();
 
-        let topology_before_image_count = transaction
-            .tds_mut()
-            .rollback_journals
-            .last()
-            .map_or(0, |journal| {
-                journal.vertex_before_images.len() + journal.simplex_before_images.len()
-            });
+        let topology_before_image_count =
+            transaction
+                .tds_mut()
+                .rollback_journals
+                .last()
+                .map_or(0, |journal| {
+                    journal.vertex_before_images.records.len()
+                        + journal.simplex_before_images.records.len()
+                });
         assert_eq!(topology_before_image_count, 0);
         assert_eq!(clone_count.load(Ordering::Relaxed), 0);
         transaction.rollback();

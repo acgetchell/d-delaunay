@@ -76,6 +76,9 @@ fn spherical_buffer(vertices: usize) -> Result<Vec<[f64; 3]>, CliError> {
 }
 
 /// Build and emit a deterministic `S^2` Delaunay triangulation in `R^3`.
+///
+/// Use the [spherical Fibonacci grid](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#minimum-distance-and-spherical-sampling)
+/// with midpoint heights and a golden-angle step (reflected longitude).
 pub fn run(config: &SphericalHeroConfig) -> Result<(), CliError> {
     let vertex_count = config.vertices.get();
     let count = f64::from(vertex_count);

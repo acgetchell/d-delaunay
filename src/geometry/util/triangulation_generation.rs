@@ -344,9 +344,9 @@ where
     // valid fixture. Retain the actual count and the caller's acceptance floor.
     let actual = dt.number_of_vertices();
     if actual < min_vertices {
-        return Err(RandomPointCountError::InsufficientPoints {
+        return Err(DelaunayConstructionFailure::InsufficientRetainedVertices {
             actual,
-            expected: min_vertices,
+            minimum: min_vertices,
             dimension: D,
         }
         .into());
@@ -591,14 +591,12 @@ where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     #[cfg(debug_assertions)]
-    if std::env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
-        tracing::debug!(
-            n_points = n_points.get(),
-            dimension = D,
-            seed = ?seed,
-            "triangulation_generation::try_generate_random_triangulation called"
-        );
-    }
+    tracing::trace!(target: "delaunay::generation",
+        n_points = n_points.get(),
+        dimension = D,
+        seed = ?seed,
+        "triangulation_generation::try_generate_random_triangulation called"
+    );
     let bounds = CoordinateRange::try_from(bounds)
         .map_err(RandomPointGenerationError::from)
         .map_err(random_point_generation_error)?;
@@ -855,13 +853,11 @@ where
     let mut attempt = 0;
     loop {
         #[cfg(debug_assertions)]
-        if std::env::var_os("DELAUNAY_DEBUG_RANDOM_POINTSET_RETRIES").is_some() {
-            tracing::debug!(
-                attempt,
-                max_attempts = RANDOM_TRIANGULATION_MAX_POINTSET_ATTEMPTS,
-                "random_triangulation: pointset attempt"
-            );
-        }
+        tracing::debug!(target: "delaunay::generation",
+            attempt,
+            max_attempts = RANDOM_TRIANGULATION_MAX_POINTSET_ATTEMPTS,
+            "random_triangulation: pointset attempt"
+        );
         let point_seed = seed.map(|base| {
             if attempt > 0 {
                 base ^ RANDOM_TRIANGULATION_POINTSET_SEED_MIX.wrapping_mul(attempt as u64)
@@ -1325,13 +1321,15 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if:
-    /// - Triangulation construction fails (geometric degeneracy, etc.)
-    /// - Construction fails after the configured retry policy (no robust-kernel fallback here)
+    /// [`RandomPointCount`] checks the requested count and [`CoordinateRange`]
+    /// checks finite, ordered endpoints. Sampling may still fail if the width
+    /// overflows or the point buffer cannot be reserved. The
+    /// [`DelaunayTriangulationConstructionError::Triangulation`] source then
+    /// contains [`DelaunayConstructionFailure::RandomPointGeneration`].
     ///
-    /// Invalid coordinate bounds and dimension-insufficient point counts cannot
-    /// occur here because builder construction has already parsed them into a
-    /// [`CoordinateRange`] and [`RandomPointCount`].
+    /// Construction can also fail if too few distinct points remain after
+    /// deduplication, the retained points are degenerate, or the configured
+    /// retry policy is exhausted.
     ///
     /// # Examples
     ///
@@ -1375,16 +1373,14 @@ impl<const D: usize, U, V> RandomTriangulationBuilder<D, U, V> {
 
         // Build triangulation with configured options
         #[cfg(debug_assertions)]
-        if std::env::var_os("DELAUNAY_DEBUG_RANDOM_BUILDER").is_some() {
-            tracing::debug!(
-                n_points,
-                topology_guarantee = ?self.topology_guarantee,
-                insertion_order = ?self.construction_options.insertion_order(),
-                dedup_policy = ?self.construction_options.dedup_policy(),
-                retry_policy = ?self.construction_options.retry_policy(),
-                "random_triangulation_builder: single call through DelaunayTriangulationBuilder"
-            );
-        }
+        tracing::debug!(target: "delaunay::generation",
+            n_points,
+            topology_guarantee = ?self.topology_guarantee,
+            insertion_order = ?self.construction_options.insertion_order(),
+            dedup_policy = ?self.construction_options.dedup_policy(),
+            retry_policy = ?self.construction_options.retry_policy(),
+            "random_triangulation_builder: single call through DelaunayTriangulationBuilder"
+        );
         let kernel = make_adaptive_kernel();
         let dt = DelaunayTriangulationBuilder::new(&vertices)
             .simplex_data_type::<V>()
@@ -1889,13 +1885,10 @@ mod tests {
         assert_matches!(
             result,
             Err(DelaunayTriangulationConstructionError::Triangulation {
-                source: DelaunayConstructionFailure::InsufficientVertices {
+                source: DelaunayConstructionFailure::InsufficientRetainedVertices {
                     dimension: 2,
-                    source: SimplexValidationError::VertexCountMismatch {
-                        actual: 3,
-                        expected: 4,
-                        dimension: 2,
-                    },
+                    actual: 3,
+                    minimum: 4,
                 },
             })
         );

@@ -44,7 +44,10 @@ class ValidationVisual:
 
 @dataclass(frozen=True, slots=True)
 class ValidationCase:
-    """A validated failure case consumed by the validation notebook."""
+    """Parsed validation example for the notebook.
+
+    Level 0 is the passing baseline. Levels 1 through 5 are expected failures.
+    Parsing validates fields. The renderer checks the geometric witnesses."""
 
     level: int
     layer: str

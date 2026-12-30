@@ -145,6 +145,20 @@ decompositions used in topology, numerical methods, and periodic triangulations 
 - Munkres, J. R. *Elements of Algebraic Topology*. Addison–Wesley, 1984.
   (Simplicial complexes and triangulations of product spaces.)
 
+### Minimum-distance and spherical sampling
+
+- Bridson, R. [Fast Poisson Disk Sampling in Arbitrary Dimensions](https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf).
+  SIGGRAPH 2007. The point generator uses the introductory dart-throwing
+  rejection rule with a finite attempt budget.
+- Marques, R., Bouville, C., Bouatouch, K., and Blat, J.
+  [Extensible Spherical Fibonacci Grids](https://diposit.ub.edu/server/api/core/bitstreams/c187fc65-9708-420d-803d-e0defca07203/content#page=3).
+  *IEEE Transactions on Visualization and Computer Graphics* 27(4), 2341–2354
+  (2021). [Published article](https://doi.org/10.1109/TVCG.2019.2952131).
+  The title links to page 3 of the University of Barcelona repository copy.
+  The spherical figure uses the base grid with midpoint heights and successive
+  golden-angle azimuths. The [empty-cap criterion](#spherical-delaunay-facets)
+  governs triangulation after sampling.
+
 ### Grid Generation and Mixed-Radix Counters
 
 - Knuth, D. E. "The Art of Computer Programming, Vol. 4A: Combinatorial Algorithms." Boston: Addison-Wesley, 2011.

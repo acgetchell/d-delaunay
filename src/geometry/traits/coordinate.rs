@@ -1527,54 +1527,33 @@ mod tests {
             let result = Point::<3>::try_new(coords);
             assert!(result.is_err(), "Invalid case should fail: {description}");
 
-            if let Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index,
-                dimension,
-                ..
-            }) = result
-            {
-                assert_eq!(
-                    coordinate_index, expected_index,
-                    "Wrong index for: {description}"
-                );
-                assert_eq!(
-                    dimension, expected_dim,
-                    "Wrong dimension for: {description}"
-                );
-            }
+            std::assert_matches!(result,Err(CoordinateValidationError::InvalidCoordinate { coordinate_index,dimension,.. })
+                if coordinate_index == expected_index && dimension == expected_dim);
         }
-
-        // Test first invalid coordinate is reported when multiple are invalid
-        let multi_invalid = Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NAN, 1.0]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            dimension,
-            ..
-        }) = multi_invalid
-        {
-            assert_eq!(
-                coordinate_index, 0,
-                "Should report first invalid coordinate"
-            );
-            assert_eq!(dimension, 4);
-        }
-
-        // Test different dimensions
-        let invalid_1d = Point::<1>::try_new([f64::NAN]);
-        if let Err(CoordinateValidationError::InvalidCoordinate { dimension, .. }) = invalid_1d {
-            assert_eq!(dimension, 1);
-        }
-
-        let invalid_5d = Point::<5>::try_new([1.0, 2.0, f64::INFINITY, 4.0, 5.0]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            dimension,
-            ..
-        }) = invalid_5d
-        {
-            assert_eq!(coordinate_index, 2);
-            assert_eq!(dimension, 5);
-        }
+        std::assert_matches!(
+            Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NAN, 1.0]),
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 0,
+                dimension: 4,
+                coordinate_value: InvalidCoordinateValue::Nan
+            })
+        );
+        std::assert_matches!(
+            Point::<1>::try_new([f64::NAN]),
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 0,
+                dimension: 1,
+                coordinate_value: InvalidCoordinateValue::Nan
+            })
+        );
+        std::assert_matches!(
+            Point::<5>::try_new([1.0, 2.0, f64::INFINITY, 4.0, 5.0]),
+            Err(CoordinateValidationError::InvalidCoordinate {
+                coordinate_index: 2,
+                dimension: 5,
+                coordinate_value: InvalidCoordinateValue::PositiveInfinity
+            })
+        );
     }
 
     #[test]

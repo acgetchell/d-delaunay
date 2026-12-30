@@ -13,11 +13,13 @@ use la_stack::rational_dot;
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
 use crate::core::simplex::SimplexValidationError;
+use crate::geometry::kernel::PeriodicTiePolicy;
 use crate::geometry::matrix::{
     BigRational, DeterminantSign, Interval, IntervalDeterminantSign, IntervalMatrix, LaError,
     LaVector, Matrix, RationalMatrix, StackMatrixDispatchError, matrix_set,
 };
 use crate::geometry::point::Point;
+use crate::geometry::sos::{exact_sos_insphere, exact_sos_orientation};
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, DEFAULT_TOLERANCE_F64, DegenerateSimplexReason,
     InvalidCoordinateValue,
@@ -257,6 +259,24 @@ pub(crate) fn relative_insphere_signs<const D: usize>(
     })
 }
 
+/// Exact policy shared by kernels for an already positively oriented simplex.
+/// The parity factor converts homogeneous to first-vertex-relative orientation.
+pub(crate) fn positive_insphere<const D: usize>(
+    simplex_points: &[Point<D>],
+    test_point: &Point<D>,
+) -> Result<InSphere, CoordinateConversionError> {
+    let determinant_sign = relative_insphere_determinant_sign(simplex_points, test_point)?;
+    let relative_orientation = if D.is_multiple_of(2) {
+        DeterminantSign::Positive
+    } else {
+        DeterminantSign::Negative
+    };
+    Ok(relative_insphere_classification(RelativeInsphereSigns {
+        relative_orientation,
+        insphere_determinant: determinant_sign,
+    }))
+}
+
 /// Compute only the lifted insphere determinant sign for a relative-coordinate matrix.
 ///
 /// Callers that already know the simplex orientation can combine this determinant
@@ -296,6 +316,221 @@ pub(crate) fn relative_insphere_determinant_sign<const D: usize>(
             Ok(matrix.det_sign())
         }
     )
+}
+
+/// Lift a finite canonical point by whole periods without rounding the sum.
+/// Both the period and point have already passed their finite-value checks.
+pub(crate) fn exact_periodic_image<const D: usize>(
+    point: &[f64; D],
+    periods: &[f64; D],
+    offset: [i64; D],
+) -> [BigRational; D] {
+    from_fn(|axis| {
+        let coordinate = BigRational::from_float(point[axis]).expect("validated finite coordinate");
+        let period = BigRational::from_float(periods[axis]).expect("validated finite period");
+        coordinate + period * BigRational::from_integer(offset[axis].into())
+    })
+}
+
+/// Homogeneous orientation when rounding lifted coordinates could change a sign.
+pub(crate) fn exact_lift_orientation<const D: usize>(
+    points: &[[BigRational; D]],
+) -> Result<Orientation, CoordinateConversionError> {
+    if points.len() != D + 1 {
+        return Err(CoordinateConversionError::InvalidSimplexPointCount {
+            actual: points.len(),
+            expected: D + 1,
+            dimension: D,
+        });
+    }
+    la_stack::try_with_rational_matrix!(
+        D + 1,
+        |mut matrix| -> Result<_, CoordinateConversionError> {
+            for (row, point) in points.iter().enumerate() {
+                for (axis, coordinate) in point.iter().enumerate() {
+                    matrix.set(row, axis, coordinate.clone())?;
+                }
+                matrix.set(row, D, BigRational::ONE)?;
+            }
+            Ok(sign_to_orientation(matrix.det_sign()))
+        }
+    )
+}
+
+/// Evaluate the homogeneous determinants before rounding a periodic image.
+/// Subtracting the query row leaves [p - q, |p - q|²] after column operations.
+/// Its sign times the homogeneous simplex orientation is positive inside.
+pub(crate) fn exact_lift_insphere<const D: usize>(
+    points: &[[BigRational; D]],
+    policy: PeriodicTiePolicy,
+) -> Result<i32, CoordinateConversionError> {
+    let Some((query, simplex)) = points.split_last() else {
+        return Err(CoordinateConversionError::InvalidSimplexPointCount {
+            actual: 0,
+            expected: D + 1,
+            dimension: D,
+        });
+    };
+    let parity = if D.is_multiple_of(2) { -1 } else { 1 };
+    let orientation = match exact_lift_orientation(simplex)? {
+        Orientation::POSITIVE => 1,
+        Orientation::NEGATIVE => -1,
+        Orientation::DEGENERATE => match policy {
+            PeriodicTiePolicy::Boundary => return Ok(0),
+            PeriodicTiePolicy::RejectFlat => {
+                return Err(CoordinateConversionError::DegenerateSimplex {
+                    dimension: D,
+                    reason: DegenerateSimplexReason::ZeroOrientation,
+                });
+            }
+            PeriodicTiePolicy::Symbolic => exact_sos_orientation(simplex)?,
+        },
+    };
+    let sign = la_stack::try_with_rational_matrix!(D + 1, |mut matrix| -> Result<
+        _,
+        CoordinateConversionError,
+    > {
+        for (row, point) in simplex.iter().enumerate() {
+            let mut norm = BigRational::ZERO;
+            for (axis, (x, q)) in point.iter().zip(query).enumerate() {
+                let delta = x - q;
+                norm += &delta * &delta;
+                matrix.set(row, axis, delta)?;
+            }
+            matrix.set(row, D, norm)?;
+        }
+        Ok(i32::from(matrix.det_sign().as_i8()))
+    })?;
+    if sign == 0 && policy == PeriodicTiePolicy::Symbolic {
+        // The symbolic helper returns the relative sign, not the homogeneous one.
+        return Ok(orientation * parity * exact_sos_insphere(points)?);
+    }
+    Ok(orientation * sign)
+}
+
+/// Compare spherical directions without rounding a second normalization.
+/// Multiplying each homogeneous unit row by its positive norm gives [x, |x|].
+/// Only strict interval signs certify the result. For the supported spheres
+/// the fallback has at most five square roots.
+pub(crate) fn spherical_cap_orientation<const A: usize>(
+    points: &[Point<A>],
+) -> Result<Orientation, CoordinateConversionError> {
+    if points.len() != A + 1 {
+        return Err(CoordinateConversionError::InvalidSimplexPointCount {
+            actual: points.len(),
+            expected: A + 1,
+            dimension: A,
+        });
+    }
+    let filtered = la_stack::try_with_interval_matrix!(A + 1, |mut matrix| -> Result<_, LaError> {
+        for (row, point) in points.iter().enumerate() {
+            let mut squared = Interval::ZERO;
+            for (axis, &x) in point.coords().iter().enumerate() {
+                let value = Interval::point(x)?;
+                matrix.set(row, axis, value)?;
+                squared = squared.try_add(&value.try_square()?)?;
+            }
+            // sqrt is correctly rounded. Widen both endpoints outwards.
+            matrix.set(
+                row,
+                A,
+                Interval::try_new(
+                    squared.lower().max(0.0).sqrt().next_down().max(0.0),
+                    squared.upper().sqrt().next_up(),
+                )?,
+            )?;
+        }
+        matrix.det_sign()
+    });
+    match filtered {
+        Ok(IntervalDeterminantSign::Positive) => return Ok(Orientation::POSITIVE),
+        Ok(IntervalDeterminantSign::Negative) => return Ok(Orientation::NEGATIVE),
+        _ => {}
+    }
+
+    // Expand the norm column. Bit i denotes a factor sqrt(radicands[i]).
+    let rows: Vec<_> = points
+        .iter()
+        .map(|p| {
+            p.coords()
+                .map(|x| BigRational::from_float(x).expect("finite spherical point"))
+        })
+        .collect();
+    let mut coefficients = vec![BigRational::ZERO; 1 << rows.len()];
+    let mut radicands = Vec::with_capacity(rows.len());
+    for (skip, row) in rows.iter().enumerate() {
+        radicands.push(row.iter().map(|x| x * x).sum());
+        let minor = la_stack::try_with_rational_matrix!(A, |mut matrix| -> Result<
+            _,
+            CoordinateConversionError,
+        > {
+            for (i, r) in rows[..skip].iter().chain(&rows[skip + 1..]).enumerate() {
+                for (j, x) in r.iter().enumerate() {
+                    matrix.set(i, j, x.clone())?;
+                }
+            }
+            Ok(matrix.det())
+        })?;
+        coefficients[1 << skip] = if (skip + A).is_multiple_of(2) {
+            minor
+        } else {
+            -minor
+        };
+    }
+    Ok(match radical_sign(&coefficients, &radicands) {
+        std::cmp::Ordering::Less => Orientation::NEGATIVE,
+        std::cmp::Ordering::Equal => Orientation::DEGENERATE,
+        std::cmp::Ordering::Greater => Orientation::POSITIVE,
+    })
+}
+
+/// Sign of P + Q sqrt(r). Only square opposite signs, so even dependent
+/// radicals and exact ties are decided without extraneous roots.
+fn radical_sign(coefficients: &[BigRational], roots: &[BigRational]) -> std::cmp::Ordering {
+    let Some((r, rest)) = roots.split_last() else {
+        return coefficients[0].cmp(&BigRational::ZERO);
+    };
+    let (p, q) = coefficients.split_at(coefficients.len() / 2);
+    let left = radical_sign(p, rest);
+    if *r == BigRational::ZERO || q.iter().all(|x| *x == BigRational::ZERO) {
+        return left;
+    }
+    let right = radical_sign(q, rest);
+    if left.is_eq() || left == right {
+        return right;
+    }
+    if right.is_eq() {
+        return left;
+    }
+    let mut difference = vec![BigRational::ZERO; p.len()];
+    for (terms, factor) in [(p, BigRational::ONE), (q, -r)] {
+        for (i, a) in terms
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x != BigRational::ZERO)
+        {
+            for (j, b) in terms
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x != BigRational::ZERO)
+            {
+                let mut product = a * b * &factor;
+                // A shared radical occurs twice and becomes rational.
+                for (k, root) in rest.iter().enumerate() {
+                    if i & j & (1 << k) != 0 {
+                        product *= root;
+                    }
+                }
+                difference[i ^ j] += product;
+            }
+        }
+    }
+    let magnitude = radical_sign(&difference, rest);
+    if left.is_lt() {
+        magnitude.reverse()
+    } else {
+        magnitude
+    }
 }
 
 /// Compute orientation from a pre-populated orientation matrix.
@@ -509,7 +744,9 @@ pub fn simplex_orientation<const D: usize>(
 /// # Numerical Stability
 ///
 /// This method can accumulate floating-point errors through multiple steps:
-/// - Matrix inversion for circumcenter calculation
+/// - Rounding edge differences and squared norms, then solving the relative
+///   center system with LU. See [`circumcenter`](crate::geometry::util::circumcenter)
+///   for the exact fallback policy.
 /// - Distance computation in potentially high-dimensional space
 /// - Multiple coordinate transformations
 ///
@@ -879,6 +1116,35 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use std::assert_matches;
     use std::collections::HashMap;
+
+    #[test]
+    fn exact_periodic_ties_preserve_kernel_policy_across_charts() {
+        use crate::geometry::kernel::{AdaptiveKernel, Kernel};
+        // A rectangle across a seam. The short side involves an increment
+        // that is lost on translating the right pair to its lifted chart.
+        let delta = 2.0_f64.powi(-55);
+        let original = [[0.75, 0.], [delta, 0.], [0.75, 0.5], [delta, 0.5]];
+        let adaptive = AdaptiveKernel::<f64>::new();
+        // In the reference chart every coordinate is representable.
+        let reference = [[-0.25, 0.], [delta, 0.], [-0.25, 0.5], [delta, 0.5]]
+            .map(|point| Point::try_new(point).unwrap());
+        let expected = adaptive.in_sphere(&reference[..3], &reference[3]).unwrap();
+        assert_ne!(expected, 0);
+        for shift in [-1, 0, 1] {
+            let lifted = original.map(|point| {
+                let offset = shift + i64::from(point[0] < 0.5);
+                exact_periodic_image(&point, &[1.; 2], [offset, 0])
+            });
+            assert_eq!(
+                exact_lift_insphere(&lifted, PeriodicTiePolicy::Boundary),
+                Ok(0)
+            );
+            assert_eq!(
+                exact_lift_insphere(&lifted, PeriodicTiePolicy::Symbolic),
+                Ok(expected)
+            );
+        }
+    }
 
     /// Uses an absolute augmented matrix, independent of the production relative
     /// lifting and interval arithmetic. Bareiss is shared, coefficient assembly is not.

@@ -26,7 +26,7 @@ use crate::core::collections::{
     SimplexVertexKeyBuffer, SmallBuffer, spatial_hash_grid::HashGridIndex,
 };
 use crate::core::operations::{
-    DelaunayInsertionState, InsertionOutcome, InsertionResult, InsertionStatistics,
+    DelaunayInsertionState, InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics,
 };
 use crate::core::tds::{
     TdsDraft, TdsDraftError, TdsDraftInsertionError, TdsError, TdsRollbackSavepoint, VertexKey,
@@ -824,6 +824,12 @@ where
 {
     /// Incrementally inserts a vertex through the builder.
     ///
+    /// After bootstrap, a successful perturbation retry can change the stored
+    /// point while preserving its UUID and payload. For exact fidelity compare
+    /// the coordinates returned by [`Self::vertex`] at the inserted key with
+    /// the original coordinates. Statistics report retries via
+    /// [`InsertionStatistics::used_perturbation`].
+    ///
     /// # Errors
     ///
     /// Returns:
@@ -852,7 +858,13 @@ where
         }
     }
 
-    /// Inserts a vertex and returns the public insertion outcome and statistics.
+    /// Inserts a vertex and returns its key, hint and statistics.
+    ///
+    /// After bootstrap, a successful perturbation retry can change the stored
+    /// point while preserving its UUID and payload. For exact fidelity compare
+    /// the coordinates returned by [`Self::vertex`] at the inserted key with
+    /// the original coordinates. Statistics report retries via
+    /// [`InsertionStatistics::used_perturbation`].
     ///
     /// # Errors
     ///
@@ -875,7 +887,7 @@ where
     /// use delaunay::prelude::construction::{
     ///     DelaunayResult, DelaunayIncrementalBuilder, DelaunayIncrementalBuilderError,
     /// };
-    /// use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
+    /// use delaunay::prelude::insertion::InsertionError;
     ///
     /// # fn main() -> DelaunayResult<()> {
     /// let mut dt: DelaunayIncrementalBuilder<_, (), (), 3> =
@@ -885,7 +897,7 @@ where
     /// let (outcome, stats) = dt.insert_with_statistics(vertex)?;
     ///
     /// assert!(stats.success());
-    /// std::assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    /// assert_eq!(dt.vertex(outcome.vertex_key).map(|v| v.point()), Some(vertex.point()));
     ///
     /// let duplicate_vertex = delaunay::vertex![0.0, 0.0, 0.0]?;
     /// let duplicate = dt.insert_with_statistics(duplicate_vertex);
@@ -900,14 +912,22 @@ where
     pub fn insert_with_statistics(
         &mut self,
         vertex: Vertex<U, D>,
-    ) -> Result<(InsertionOutcome, InsertionStatistics), DelaunayIncrementalBuilderError> {
+    ) -> Result<(InsertedVertex, InsertionStatistics), DelaunayIncrementalBuilderError> {
         match self.insert_best_effort_with_statistics(vertex)? {
-            (outcome @ InsertionOutcome::Inserted { .. }, statistics) => Ok((outcome, statistics)),
+            (InsertionOutcome::Inserted { vertex_key, hint }, statistics) => {
+                Ok((InsertedVertex { vertex_key, hint }, statistics))
+            }
             (InsertionOutcome::Skipped { error }, _) => Err(error.into()),
         }
     }
 
     /// Inserts a vertex and reports skipped inputs in the returned outcome.
+    ///
+    /// After bootstrap, a successful perturbation retry can change the stored
+    /// point while preserving its UUID and payload. For exact fidelity compare
+    /// the coordinates returned by [`Self::vertex`] at the inserted key with
+    /// the original coordinates. Statistics report retries via
+    /// [`InsertionStatistics::used_perturbation`].
     ///
     /// A duplicate coordinate with a fresh UUID returns `Ok` with
     /// [`InsertionOutcome::Skipped`] and [`InsertionStatistics::skipped_duplicate`]

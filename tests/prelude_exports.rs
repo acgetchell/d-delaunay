@@ -2667,7 +2667,7 @@ fn triangulation_prelude_covers_generic_layer() -> Result<(), PreludeExportTestE
     assert_eq!(tds.number_of_vertices(), 3);
     assert_eq!(tds.number_of_simplices(), 1);
 
-    let mut tri: GenericTriangulation<TriangulationFastKernel<f64>, (), (), 2> =
+    let tri: GenericTriangulation<TriangulationFastKernel<f64>, (), (), 2> =
         GenericTriangulationBuilder::new(tds, TriangulationFastKernel::new())
             .topology_guarantee(TriangulationTopologyGuarantee::Pseudomanifold)
             .validation_policy(TriangulationValidationPolicy::Never)
@@ -2678,7 +2678,7 @@ fn triangulation_prelude_covers_generic_layer() -> Result<(), PreludeExportTestE
         tri.boundary_facets()?;
 
     let simplex_keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
-    assert!(tri.local_facet_repair(&simplex_keys)?.is_none());
+    assert!(!tri.has_local_facet_issues(&simplex_keys)?);
     let boundary_facet_count = tri
         .boundary_facets()?
         .try_fold(0_usize, |count, facet| facet.map(|_| count + 1))?;

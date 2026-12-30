@@ -2044,9 +2044,8 @@ impl<U, V, const D: usize> Tds<U, V, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::algorithms::insertion::{
-        repair_neighbor_pointers, repair_neighbor_pointers_local,
-    };
+    use crate::core::algorithms::insertion::repair_neighbor_pointers_local;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::tds::TdsBuilder;
     use crate::core::vertex::Vertex;
     use crate::vertex;

@@ -1140,51 +1140,70 @@ a public `ToroidalModel::try_new` alias.
 
 ## Logging and Diagnostics
 
-Use `tracing` for committed diagnostics across production code, tests,
-and benchmarks. This includes library/runtime code, non-trivial test
-diagnostics, and debugging of numerical instability or topological
-invariants. Prefer `tracing::debug!`, `tracing::trace!`, etc. over
-ad-hoc printing.
+Keep library diagnostics observational. With fixed inputs and policy, changes
+to the subscriber, filter or build profile must preserve the algorithm, predicate
+calls, validation coverage, typed failures, rollback and final state. Select
+retries, global rebuilds and validation strength through explicit policy.
+A debug build may add events. It must preserve the release failure path.
 
-This ensures all diagnostic output is:
+- Emit facts already known at the decision. Use stable `tracing` targets,
+  structured fields and an operation span or identifier. Applications and
+  harnesses own subscribers, filters, destinations and `RUST_LOG`.
+- Keep errors useful with no subscriber. Preserve the original keys, witnesses
+  and typed source chain through conversions. Carry actionable coordinates in
+  the error when appropriate. At DEBUG record the decision, category and keys.
+  Check `Display`, derived `Debug`, spans and nested sources for accidental
+  geometry. Reserve bounded geometry for TRACE. Exclude sensitive inputs.
+- Put fallible comparisons, exhaustive scans and replays behind explicit
+  queries or reports. For example, callers can request a conflict comparison
+  with `ConflictRegion::number_of_missed_simplices`. A filter must never
+  perform extra kernel calls. Reuse the original witness in a report and
+  distinguish an incomplete probe from agreement or an operation failure.
+  Preserve periodic face identity and the lattice image that witnessed a
+  violation. A quotient vertex key alone cannot identify either one.
+- Defer expensive fields until formatting. Cached callsite interest can
+  evaluate macro arguments on an unobserved thread. Memoize each value per
+  event so multiple recording layers share the work. For separate event
+  preparation, match the actual target, level, kind and fields, including
+  `message`, with `tracing::event_enabled!` or `tracing::span_enabled!`.
+  Check feature unification and any `log` fallback before relying on a guard.
+- Bound both event counts and entries per event. Report totals, omissions
+  or truncation. Keep algorithm inputs intact. Spend a sample only for an
+  eligible event and carry the remaining budget through all phases of its
+  operation, including postcondition verification. Treat counts from a
+  capped traversal as lower bounds when testing a sample threshold.
+- Keep telemetry local unless the caller explicitly shares it. Document
+  reset, overflow, nesting, worker ownership and unwind behavior. Skip
+  clocks and expensive snapshots when collection is disabled. Account for
+  failures and early returns when timing is requested. Update the
+  [target reference](../debug_env_vars.md) when a control changes.
 
-- filterable via `RUST_LOG` / `tracing-subscriber`
-- structured and machine-parseable
-- suppressible in production builds
-
-`eprintln!` is acceptable for short-lived local debugging and the shared fatal
-benchmark adapter, which must report the underlying error even without an
-optional subscriber or with `RUST_LOG=off`. Other committed diagnostics use
-`tracing` or typed error propagation.
-
-Debug hooks gated on environment variables should still use `tracing`:
+For a field that multiple subscribers may format, borrow the input and
+defer the collection until the first formatting request.
 
 ```rust
-#[cfg(debug_assertions)]
-if std::env::var_os("DELAUNAY_DEBUG_FOO").is_some() {
-    tracing::debug!("diagnostic message: {value}");
+use std::cell::LazyCell;
+use std::fmt::{self, Debug};
+
+fn deferred_debug<T: Debug>(collect: impl FnOnce() -> T) -> impl Debug {
+    let value = LazyCell::new(collect);
+    fmt::from_fn(move |formatter| Debug::fmt(&*value, formatter))
 }
 ```
 
 ### Tests and Benchmarks
 
-- Use `tracing` for non-trivial test diagnostics rather than
-  `eprintln!`, especially when diagnosing geometric predicate behavior,
-  invariant failures, or shrink/reproduction context.
-- Never log inside hot benchmark loops or Criterion-measured closures.
-  Emit diagnostics before or after the measured path so measurements stay
-  meaningful.
-- Gate non-essential test and benchmark diagnostics behind feature flags.
-  In this repository, use `diagnostics` for test diagnostics and
-  `bench-logging` for benchmark diagnostics:
-
-```rust
-#[cfg(feature = "diagnostics")]
-tracing::debug!("test diagnostic");
-
-#[cfg(feature = "bench-logging")]
-tracing::debug!("benchmark diagnostic");
-```
+- Compare OFF, DEBUG and TRACE with the same successful and failing fixtures.
+  Count ordinary work and payload construction separately. Check exact errors,
+  witnesses, adjacency and rollback. Overlap callers with different filters,
+  exercise multiple recording layers, and verify restoration after unwind.
+  Test retired environment switches in subprocesses.
+- Use the `diagnostics` feature for optional reports. Keep failure evidence
+  in assertions even when all events are filtered.
+- Scope `bench-logging` subscribers to setup. Drop them before timing or
+  counting allocations, including library work inside measured closures.
+  The shared fatal adapter must still print the underlying error with
+  `eprintln!` without a subscriber or with `RUST_LOG=off`.
 
 ---
 

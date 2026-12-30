@@ -101,6 +101,7 @@ manuscript and its production tools live in [Papers](https://github.com/acgetche
 | `benchmark_models`, `benchmark_utils` | Workload eligibility, per-case counts, construction diagnostics, public API coverage and circumsphere rankings |
 | `performance_artifacts` | Historical schema, complete confidence intervals, coverage and comparability across measurement sessions |
 | `benchmark_history` | Interpret released Delaunay archives and check their release identities |
+| `ci/slow_tests.py` | Select the extra Delaunay release tests registered by `slow-tests` |
 | `ci/normalize_codacy.py` | Repair Codacy's [legacy rule indices](#workflow-checks) before shared SARIF validation |
 | `profiling_metadata` | Select the scientific target, instrumentation, mode and filter for shared provenance capture |
 | `notebook_utils`, `notebook_validation` | Delaunay CLI inputs, environment bounds, mesh and validation witnesses |

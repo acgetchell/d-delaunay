@@ -11,7 +11,7 @@ they exercise.
 | Construct/configure Euclidean, toroidal, or spherical Delaunay triangulations | `use delaunay::prelude::construction::*` |
 | Decode, migrate, inspect, and verify versioned Delaunay checkpoints | `use delaunay::prelude::checkpoint::*` |
 | Build, validate, query, or repair generic triangulations | `use delaunay::prelude::triangulation::*` |
-| Construction telemetry diagnostics | `use delaunay::prelude::diagnostics::*` |
+| Construction telemetry, duplicate detection and trace sampling | `use delaunay::prelude::diagnostics::*` |
 | Export stable simplicial-complex primitives | `use delaunay::prelude::export::*` |
 | Validation policies, errors, reports, PL-manifold link errors, and Level 5 diagnostics | `use delaunay::prelude::validation::*` |
 | Raw-TDS PL-manifold repair and restoration context | `use delaunay::prelude::repair::{repair_pl_manifold_tds, GlobalTopology, PlManifoldRepairConfig}` |

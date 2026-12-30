@@ -1366,7 +1366,19 @@ fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
         .map(|simplex| (simplex.id, simplex))
         .collect();
     let mut adjacency_slots = HashSet::with_capacity(adjacency.len());
-    let mut neighbor_edge_counts = HashMap::with_capacity(adjacency.len());
+    // A reciprocal neighbor ID alone does not identify the opposite facet.
+    let mut directed_facets = HashMap::with_capacity(adjacency.len());
+    let facet = |id: Uuid, neighbor: Uuid, omitted: usize| {
+        // Self-links pair different slots. Periodic records have a separate
+        // lifted facet check after reciprocal multiplicities are established.
+        if periodic.is_some() || id == neighbor {
+            return None;
+        }
+        let mut vertices = simplex_by_id[&id].vertex_ids.clone();
+        vertices.swap_remove(omitted);
+        vertices.sort_unstable();
+        Some(vertices)
+    };
 
     for record in adjacency {
         let Some(source_simplex) = simplex_by_id.get(&record.simplex_id) else {
@@ -1403,9 +1415,11 @@ fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
                     },
                 );
             }
-            *neighbor_edge_counts
-                .entry((record.simplex_id, neighbor_simplex_id))
-                .or_insert(0) += 1;
+            let source = record.simplex_id;
+            let signature = facet(source, neighbor_simplex_id, record.facet_index);
+            *directed_facets
+                .entry((source, neighbor_simplex_id, signature))
+                .or_insert(0_usize) += 1;
         }
         if !adjacency_slots.insert((record.simplex_id, record.facet_index)) {
             return Err(VisualizationDataValidationError::DuplicateAdjacency {
@@ -1427,13 +1441,18 @@ fn validate_adjacency<const D: usize, SimplexAttributes, AdjacencyAttributes>(
     }
 
     for record in adjacency {
-        if let Some(neighbor_simplex_id) = record.neighbor_simplex_id
-            && !has_reciprocal_adjacency(
-                &neighbor_edge_counts,
-                record.simplex_id,
-                neighbor_simplex_id,
-            )
-        {
+        let Some(neighbor_simplex_id) = record.neighbor_simplex_id else {
+            continue;
+        };
+        let source = record.simplex_id;
+        let signature = facet(source, neighbor_simplex_id, record.facet_index);
+        let count = directed_facets[&(source, neighbor_simplex_id, signature.clone())];
+        let paired = if source == neighbor_simplex_id {
+            count.is_multiple_of(2)
+        } else {
+            directed_facets.get(&(neighbor_simplex_id, source, signature)) == Some(&count)
+        };
+        if !paired {
             return Err(VisualizationDataValidationError::AsymmetricAdjacency {
                 simplex_id: record.simplex_id,
                 facet_index: record.facet_index,
@@ -1535,27 +1554,6 @@ fn periodic_facet_signature<Attributes>(
         }
     }
     vertices
-}
-
-/// Enforces the exported adjacency reciprocity contract.
-///
-/// Every facet needs its own reverse record. Self-links pair within a
-/// single bucket, so their count must be positive and even.
-fn has_reciprocal_adjacency(
-    neighbor_edge_counts: &HashMap<(Uuid, Uuid), usize>,
-    simplex_id: Uuid,
-    neighbor_simplex_id: Uuid,
-) -> bool {
-    let reciprocal_count = neighbor_edge_counts
-        .get(&(neighbor_simplex_id, simplex_id))
-        .copied()
-        .unwrap_or(0);
-
-    if neighbor_simplex_id == simplex_id {
-        reciprocal_count > 0 && reciprocal_count.is_multiple_of(2)
-    } else {
-        neighbor_edge_counts.get(&(simplex_id, neighbor_simplex_id)) == Some(&reciprocal_count)
-    }
 }
 
 /// Finds the first source-facet vertex absent from the candidate neighbor simplex.

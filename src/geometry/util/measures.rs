@@ -22,12 +22,15 @@ use super::circumsphere::{
 use super::conversions::{ValueConversionError, safe_usize_to_scalar};
 #[cfg(feature = "count-calls")]
 use crate::call_counts::Operation;
-use crate::core::facet::FacetView;
+use crate::core::collections::SimplexVertexBuffer;
+use crate::core::facet::{FacetHandle, FacetView};
 use crate::geometry::matrix::{
     BigRational, ExactF64Conversion, LaError, LaVector, Matrix, RationalMatrix, RationalVector,
     Tolerance, gram_matrix,
 };
+use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::Point;
+use crate::geometry::predicates::exact_periodic_image;
 use crate::geometry::traits::coordinate::{CoordinateConversionValue, InvalidCoordinateValue};
 use crate::tds::FacetError;
 
@@ -44,6 +47,34 @@ use crate::tds::FacetError;
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[non_exhaustive]
 pub enum SurfaceMeasureError {
+    /// Measuring different periodic images requires the periods of the domain.
+    #[error("Facet crosses a periodic seam and requires a toroidal domain")]
+    MissingPeriodicDomain,
+    /// An exact periodic displacement is outside the scalar range.
+    #[error("Periodic displacement on facet {facet:?}, axis {axis}: {source}")]
+    PeriodicDisplacement {
+        /// Source facet.
+        facet: FacetHandle,
+        /// Coordinate axis.
+        axis: usize,
+        /// Failed numerical conversion.
+        #[source]
+        source: Box<LaError>,
+    },
+    /// Constructing the local point failed validation.
+    #[error("Periodic point on facet {facet:?}, axis {axis}: {source}")]
+    PeriodicPoint {
+        /// Source facet.
+        facet: FacetHandle,
+        /// Coordinate axis.
+        axis: usize,
+        /// Failed coordinate validation.
+        #[source]
+        source: crate::geometry::traits::coordinate::CoordinateValidationError,
+    },
+    /// The facet offset slots are malformed.
+    #[error("Invalid periodic facet coordinates or offsets")]
+    InvalidPeriodicFacet,
     /// Error retrieving vertices from a facet.
     #[error("Failed to retrieve facet vertices: {source}")]
     FacetVertices {
@@ -150,12 +181,24 @@ fn triangle_area<const D: usize, const N: usize>(
     points: &[Point<D>],
     planes: [[usize; 2]; N],
 ) -> Result<f64, CircumcenterError> {
+    // The expansion scale depends on the origin. Order finite coordinates
+    // once so the filter and its exact fallback use the same two edges.
+    let mut ordered = [&points[0], &points[1], &points[2]];
+    ordered.sort_unstable_by(|a, b| {
+        a.coords()
+            .partial_cmp(b.coords())
+            .expect("finite triangle coordinates")
+    });
+    let points = &ordered;
     let edge =
         |i: usize| -> [f64; D] { from_fn(|j| points[i].coords()[j] - points[0].coords()[j]) };
     let a = edge(1);
     let b = edge(2);
-    ensure_finite_measure_values(&a, DegenerateMeasure::Area)?;
-    ensure_finite_measure_values(&b, DegenerateMeasure::Area)?;
+    // A finite area can have an edge longer than f64::MAX. Reconstruct
+    // the differences from the finite endpoints before taking any products.
+    if a.iter().chain(&b).any(|x| !x.is_finite()) {
+        return recover_triangle_area(points, planes);
+    }
 
     let mut projections = [0.0; N];
     let mut scale = 0.0;
@@ -173,9 +216,11 @@ fn triangle_area<const D: usize, const N: usize>(
     } else {
         LaVector::try_new(projections)?.norm()
     };
+    // Resolve values near the cutoff from the original coordinates.
     match magnitude {
         Ok(magnitude)
-            if magnitude >= 2.0 * f64::MIN_POSITIVE && magnitude > degeneracy_tolerance(scale) =>
+            if magnitude >= 2.0 * f64::MIN_POSITIVE
+                && magnitude > 2.0 * degeneracy_tolerance(scale) =>
         {
             Ok(magnitude / 2.0)
         }
@@ -189,16 +234,25 @@ fn triangle_area<const D: usize, const N: usize>(
 /// survives even when the expansion scale exceeds binary64 range.
 #[cold]
 fn recover_triangle_area<const D: usize, const N: usize>(
-    points: &[Point<D>],
+    points: &[&Point<D>; 3],
     planes: [[usize; 2]; N],
+) -> Result<f64, CircumcenterError> {
+    exact_triangle_area::<D, N>(planes, |k, axis| {
+        let exact = |value| BigRational::from_float(value).expect("finite triangle input");
+        exact(points[k].coords()[axis]) - exact(points[0].coords()[axis])
+    })
+}
+
+/// Test collinearity and combine projected areas before rounding the exact edges.
+fn exact_triangle_area<const D: usize, const N: usize>(
+    planes: [[usize; 2]; N],
+    displacement: impl Fn(usize, usize) -> BigRational,
 ) -> Result<f64, CircumcenterError> {
     let exact = |value| BigRational::from_float(value).expect("finite triangle input");
     let mut scale = BigRational::ZERO;
     let mut projections = [const { BigRational::ZERO }; N];
     for (component, [i, j]) in projections.iter_mut().zip(planes) {
-        let edge = |k: usize| {
-            [i, j].map(|axis| exact(points[k].coords()[axis]) - exact(points[0].coords()[axis]))
-        };
+        let edge = |k| [i, j].map(|axis| displacement(k, axis));
         let minor = RationalMatrix::try_from_rows([edge(1), edge(2)])?;
         let [a, b] = minor.as_rows();
         scale += (&a[0] * &b[1]).abs() + (&a[1] * &b[0]).abs();
@@ -206,7 +260,18 @@ fn recover_triangle_area<const D: usize, const N: usize>(
     }
     let tolerance = scale * exact(degeneracy_tolerance(1.0));
     let squared = rational_dot(&projections, &projections)?;
-    if squared <= &tolerance * &tolerance {
+    if !squared.is_zero() && squared <= &tolerance * &tolerance {
+        return Err(CircumcenterError::InvalidMeasure {
+            reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                measure: if D == 2 {
+                    DegenerateMeasure::Volume
+                } else {
+                    DegenerateMeasure::Area
+                },
+            },
+        });
+    }
+    if squared.is_zero() {
         let degeneracy = DegenerateGeometry::CollinearPoints;
         let reason = if D == 2 {
             CircumcenterFailureReason::DegenerateSimplex {
@@ -235,23 +300,19 @@ fn recover_triangle_area<const D: usize, const N: usize>(
     let areas = projections.map(|det| det / &divisor);
     let area = match areas.to_rounded_f64() {
         Ok(vector) => vector.norm()?,
-        // Preserve the public diagnostics for an unrepresentable area.
+        // Only the scalar 2D area has a separate public range diagnostic.
         Err(LaError::Unrepresentable {
-            index: Some(index),
             reason: UnrepresentableReason::NotFinite,
             ..
-        }) => {
-            if D == 2 {
-                return Err(CircumcenterError::InvalidMeasure {
-                    reason: CircumcenterFailureReason::NonFiniteMeasure {
-                        measure: DegenerateMeasure::Area,
-                        value: CoordinateConversionValue::NonFinite(
-                            InvalidCoordinateValue::PositiveInfinity,
-                        ),
-                    },
-                });
-            }
-            return Err(LaError::non_finite_input_vector(index).into());
+        }) if D == 2 => {
+            return Err(CircumcenterError::InvalidMeasure {
+                reason: CircumcenterFailureReason::NonFiniteMeasure {
+                    measure: DegenerateMeasure::Area,
+                    value: CoordinateConversionValue::NonFinite(
+                        InvalidCoordinateValue::PositiveInfinity,
+                    ),
+                },
+            });
         }
         Err(source) => return Err(source.into()),
     };
@@ -313,8 +374,10 @@ fn homogeneous_volume<const N: usize, const D: usize>(
 ///
 /// This function computes the D-dimensional volume of a simplex formed by D+1 points.
 /// Dimension 1 uses length. Dimension 2 uses a planar determinant and dimension
-/// 3 uses a homogeneous determinant, both with exact fallback. Higher dimensions
-/// use a rounded Gram matrix and LDLT. Forming a Gram matrix squares the edge matrix's spectral
+/// 3 uses a homogeneous determinant, both with exact fallback. For triangles,
+/// the collinearity cutoff uses the lexicographically first point as origin.
+/// Higher dimensions use lexicographic vertex order for the rounded Gram matrix and LDLT.
+/// Forming a Gram matrix squares the edge matrix's spectral
 /// condition number, so nearly dependent edges can lose numerical rank.
 /// For `D >= 4`, LDLT rejects pivots at or below `1e-12` times the largest Gram
 /// diagonal entry (the largest squared edge length from the chosen origin).
@@ -346,7 +409,7 @@ fn homogeneous_volume<const N: usize, const D: usize>(
 ///
 /// - [`CircumcenterError::InvalidSimplex`] if `points.len() != D + 1`.
 /// - [`CircumcenterError::InvalidMeasure`] for degeneracy detected by a
-///   direct formula, non-finite edge differences or measure intermediates, a
+///   direct formula, unrecoverable non-finite measure intermediates, a
 ///   non-positive Gram determinant after any recovery, or normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] identifies the geometric failure.
 /// - [`CircumcenterError::LinearAlgebraFailure`] if the exact 3D or 4D volume
@@ -428,13 +491,11 @@ pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
     #[cfg(feature = "count-calls")]
     Operation::SimplexVolume.record(Some(D));
     #[cfg(debug_assertions)]
-    if std::env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
-        tracing::debug!(
-            points_len = points.len(),
-            dimension = D,
-            "measures::simplex_volume called"
-        );
-    }
+    tracing::trace!(target: "delaunay::measures",
+        points_len = points.len(),
+        dimension = D,
+        "measures::simplex_volume called"
+    );
     if points.len() != D + 1 {
         return Err(CircumcenterError::InvalidSimplex {
             actual: points.len(),
@@ -470,7 +531,7 @@ pub fn simplex_volume<const D: usize>(points: &[Point<D>]) -> Result<f64, Circum
         3 => homogeneous_volume::<4, D>(points, 6, DegenerateGeometry::CoplanarPoints),
         4 => {
             // The rank test must succeed before the range fallback is eligible.
-            let factors = factor_gram(simplex_gram_matrix::<4, D>(points)?)?;
+            let factors = factor_gram(canonical_gram::<4, D>(points)?)?;
             match factors.det() {
                 Ok(det) if det >= f64::MIN_POSITIVE => Ok(det.sqrt() / 24.0),
                 Ok(_) | Err(LaError::NonFinite { .. }) => recover_four_volume(points),
@@ -586,7 +647,7 @@ fn gram_edge_error<const D: usize>(
 /// bit-for-bit symmetric, but rank and positive definiteness are left to LDLT.
 #[inline]
 fn simplex_gram_matrix<const N: usize, const D: usize>(
-    points: &[Point<D>],
+    points: &[&Point<D>],
 ) -> Result<Matrix<N>, CircumcenterError> {
     if points.len() != N + 1 {
         return Err(CircumcenterError::InvalidSimplex {
@@ -608,13 +669,56 @@ fn simplex_gram_matrix<const N: usize, const D: usize>(
     gram_matrix(&edges).map_err(CircumcenterError::from)
 }
 
+/// Fix the origin and pivot order independently of the calling permutation.
+/// The underlying ordered matrix helper still represents the supplied basis.
+fn canonical_gram<const N: usize, const D: usize>(
+    points: &[Point<D>],
+) -> Result<Matrix<N>, CircumcenterError> {
+    let mut ordered: SimplexVertexBuffer<_> = points.iter().collect();
+    ordered.sort_unstable_by(|a, b| {
+        a.coords()
+            .partial_cmp(b.coords())
+            .expect("finite point coordinates")
+    });
+    let result = simplex_gram_matrix(&ordered);
+    if matches!(
+        result,
+        Err(CircumcenterError::InvalidMeasure {
+            reason: CircumcenterFailureReason::NonFiniteMeasure { .. }
+        })
+    ) {
+        // Preserve the original caller-facing direction for an overflowing
+        // edge when the input basis also exhibits the range failure.
+        for point in &points[1..] {
+            let edge = from_fn::<_, D, _>(|axis| point.coords()[axis] - points[0].coords()[axis]);
+            ensure_finite_measure_values(&edge, DegenerateMeasure::Volume)?;
+        }
+    }
+    result
+}
+
 /// Use the dispatched matrix order for the intrinsic dimension of a volume or facet.
-fn simplex_gram_determinant<const N: usize, const D: usize>(
+fn simplex_gram_root<const N: usize, const D: usize>(
     _shape: Matrix<N>,
     points: &[Point<D>],
 ) -> Result<f64, CircumcenterError> {
-    let gram = simplex_gram_matrix::<N, D>(points)?;
-    validate_gram_determinant(gram_determinant_ldlt(gram)?)
+    let gram = canonical_gram::<N, D>(points)?;
+    let det = validate_gram_determinant(gram_determinant_ldlt(gram)?)?;
+    if !det.is_subnormal() {
+        return Ok(det.sqrt());
+    }
+    // A subnormal pivot product may have only one significant bit. Scaling
+    // the entries by factor² scales the determinant by factor^(2N).
+    // Spread 64 exponent bits across the pivots to lift even the smallest
+    // subnormal into the normal range without overflowing at higher orders.
+    let shift = 32_usize.div_ceil(N.max(1));
+    let factor = (0..shift).fold(1.0_f64, |value, _| value * 2.0);
+    let scaled = Matrix::try_from_rows(
+        gram.into_rows()
+            .map(|row| row.map(|x| x * (factor * factor))),
+    )?;
+    let root = validate_gram_determinant(gram_determinant_ldlt(scaled)?)?.sqrt();
+    Ok((0..N).fold(root, |value, _| value / factor))
 }
 
 /// Calculate the volume of a D-dimensional simplex using the Gram matrix method.
@@ -632,13 +736,7 @@ fn simplex_gram_determinant<const N: usize, const D: usize>(
 fn simplex_volume_gram_matrix<const D: usize>(
     points: &[Point<D>],
 ) -> Result<f64, CircumcenterError> {
-    let det = simplex_gram_determinant(Matrix::<D>::zero(), points)?;
-
-    let volume_f64 = {
-        let sqrt_det = det.sqrt();
-        let d_fact = factorial_f64(D)?;
-        sqrt_det / d_fact
-    };
+    let volume_f64 = simplex_gram_root(Matrix::<D>::zero(), points)? / factorial_f64(D)?;
 
     ensure_positive_measure_value(volume_f64, DegenerateMeasure::Volume)?;
     Ok(volume_f64)
@@ -829,7 +927,12 @@ fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
 /// - 3D: Area from three projected determinants with rational fallback (2-dimensional)
 /// - 4D+: Generalized volume using Gram matrix method
 ///
-/// For dimensions 4 and higher, this function uses a rounded Gram matrix and LDLT
+/// For triangles, the collinearity cutoff uses the lexicographically first
+/// point as origin, independent of vertex order.
+///
+/// For dimensions 4 and higher, lexicographic vertex order fixes the Gram origin and LDLT
+/// pivot order. A nonrepresentable projected area in 3D retains the component index in
+/// [`LaError::Unrepresentable`]. Higher dimensions use a rounded Gram matrix and LDLT
 /// determinant. Forming a Gram matrix squares the edge matrix's spectral condition
 /// number, so nearly dependent edges can lose numerical rank.
 /// The relative LDLT pivot cutoff matches [`simplex_volume`]. Facets require a
@@ -855,8 +958,7 @@ fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
 /// - [`CircumcenterError::UnsupportedMatrixDimension`] if the Gram dimension
 ///   `D - 1` exceeds [`crate::geometry::matrix::MAX_STACK_MATRIX_DIM`].
 /// - [`CircumcenterError::InvalidMeasure`] for geometric degeneracy,
-///   non-finite 3D edge differences, non-finite
-///   Gram edge differences, a non-positive/non-finite Gram determinant, or
+///   non-finite Gram edge differences, a non-positive/non-finite Gram determinant, or
 ///   normalization underflow to zero.
 ///   The [`CircumcenterFailureReason`] is preserved.
 /// - [`CircumcenterError::LinearAlgebraFailure`] for checked vector construction
@@ -868,7 +970,8 @@ fn round_reciprocal_root_sum(squared: &[BigRational]) -> Result<f64, LaError> {
 ///
 /// As with [`simplex_volume`], finite [`Point`] coordinates do not guarantee
 /// representable edge differences or dot products. The 3D fallback recovers
-/// the projected determinants exactly. The Gram path for `D >= 4` has no
+/// overflowing edge differences and the projected determinants exactly.
+/// The Gram path for `D >= 4` has no
 /// exact fallback or certified error bound for the measure.
 ///
 /// # Examples
@@ -1018,15 +1121,10 @@ fn facet_measure_gram_matrix<const D: usize>(
     // For a (D-1)-simplex realized in D dimensions, there are (D-1) edge vectors from
     // one vertex to the remaining vertices, so the Gram matrix is (D-1)×(D-1).
     let gram_dim = D - 1;
-    let det = la_stack::try_with_stack_matrix!(gram_dim, |shape| -> _ {
-        simplex_gram_determinant(shape, points)
+    let root = la_stack::try_with_stack_matrix!(gram_dim, |shape| -> _ {
+        simplex_gram_root(shape, points)
     })?;
-
-    let volume_f64 = {
-        let sqrt_det = det.sqrt();
-        let d_fact = factorial_f64(D - 1)?;
-        sqrt_det / d_fact
-    };
+    let volume_f64 = root / factorial_f64(D - 1)?;
 
     ensure_positive_measure_value(volume_f64, DegenerateMeasure::Volume)?;
     Ok(volume_f64)
@@ -1048,6 +1146,8 @@ fn facet_measure_gram_matrix<const D: usize>(
 ///
 /// # Errors
 ///
+/// Returns [`SurfaceMeasureError::MissingPeriodicDomain`] when facet vertices
+/// occupy different images. Use [`periodic_surface_measure`] in that case.
 /// Propagates individual facet failures through [`SurfaceMeasureError::GeometryError`].
 /// If summing finite facets overflows, returns the same variant with
 /// [`CircumcenterFailureReason::NonFiniteMeasure`] for [`DegenerateMeasure::SurfaceArea`].
@@ -1095,15 +1195,127 @@ fn facet_measure_gram_matrix<const D: usize>(
 pub fn surface_measure<U, V, const D: usize>(
     facets: &[FacetView<'_, U, V, D>],
 ) -> Result<f64, SurfaceMeasureError> {
-    let mut total_measure = 0.0;
+    measure_facets(facets, None)
+}
 
+/// Sum facet measures in the toroidal domain used to construct the mesh.
+///
+/// Triangles crossing a seam retain exact image displacements through the
+/// projected area calculation and choose their origin in lexicographic order
+/// after lifting. Other facets round each seam displacement
+/// once after applying the relative lattice shift. A common image shift
+/// has no effect.
+///
+/// # Errors
+///
+/// Returns [`SurfaceMeasureError`] for invalid offsets, non-finite local
+/// coordinates, or a failed individual or total measure.
+///
+/// # Examples
+///
+/// ```
+/// use delaunay::prelude::geometry::{periodic_surface_measure, ToroidalDomain};
+/// let empty = periodic_surface_measure::<(), (), 2>(&[], &ToroidalDomain::unit())?;
+/// assert_eq!(empty, 0.0);
+/// # Ok::<(), delaunay::geometry::util::SurfaceMeasureError>(())
+/// ```
+pub fn periodic_surface_measure<U, V, const D: usize>(
+    facets: &[FacetView<'_, U, V, D>],
+    domain: &ToroidalDomain<D>,
+) -> Result<f64, SurfaceMeasureError> {
+    measure_facets(facets, Some(domain))
+}
+
+/// Rounding even a single seam displacement can change the collinearity test.
+fn periodic_triangle_area<const D: usize>(
+    points: &[Point<D>],
+    offsets: [[i8; D]; 3],
+    facet: FacetHandle,
+    domain: &ToroidalDomain<D>,
+) -> Result<f64, SurfaceMeasureError> {
+    let mut lifted = [0, 1, 2].map(|i| {
+        exact_periodic_image(
+            points[i].coords(),
+            domain.periods(),
+            offsets[i].map(i64::from),
+        )
+    });
+    // Canonical coordinates can sort differently on opposite sides of a seam.
+    lifted.sort_unstable();
+    // Preserve the finite local chart requirement without using rounded
+    // differences as input to the exact area calculation.
+    let displacement = |k: usize, axis: usize| &lifted[k][axis] - &lifted[0][axis];
+    for axis in 0..D {
+        if offsets[1][axis] != offsets[0][axis] || offsets[2][axis] != offsets[0][axis] {
+            for k in 1..=2 {
+                displacement(k, axis).to_rounded_f64().map_err(|source| {
+                    SurfaceMeasureError::PeriodicDisplacement {
+                        facet,
+                        axis,
+                        source: Box::new(source),
+                    }
+                })?;
+            }
+        }
+    }
+    exact_triangle_area::<D, 3>([[1, 2], [2, 0], [0, 1]], displacement).map_err(Into::into)
+}
+
+fn measure_facets<U, V, const D: usize>(
+    facets: &[FacetView<'_, U, V, D>],
+    domain: Option<&ToroidalDomain<D>>,
+) -> Result<f64, SurfaceMeasureError> {
+    let mut total_measure = 0.0;
     for facet in facets {
-        // FacetView proves that its containing D-simplex has exactly D facet vertices.
         let mut points = [Point::default(); D];
         for (point, vertex) in points.iter_mut().zip(facet.vertices()) {
             *point = *vertex.point();
         }
-
+        if let Some(offsets) = facet.simplex().periodic_vertex_offsets() {
+            let omitted = usize::from(facet.facet_index());
+            if offsets.len() != D + 1 || omitted > D {
+                return Err(SurfaceMeasureError::InvalidPeriodicFacet);
+            }
+            let offset = |i: usize| offsets[i + usize::from(i >= omitted)];
+            if D == 3 && (1..D).any(|i| offset(i) != offset(0)) {
+                let domain = domain.ok_or(SurfaceMeasureError::MissingPeriodicDomain)?;
+                total_measure +=
+                    periodic_triangle_area(&points, from_fn(offset), facet.handle(), domain)?;
+                continue;
+            }
+            let exact = |x| BigRational::from_float(x).expect("finite facet coordinate or period");
+            for axis in 0..D {
+                let base = offset(0)[axis];
+                if (1..D).all(|i| offset(i)[axis] == base) {
+                    continue;
+                }
+                let domain = domain.ok_or(SurfaceMeasureError::MissingPeriodicDomain)?;
+                let origin = exact(points[0].coords()[axis]);
+                let period = exact(domain.periods()[axis]);
+                // Rounding x + shift * period before subtracting the origin
+                // can discard most of a short edge across a seam.
+                for (i, point) in points.iter_mut().enumerate() {
+                    let shift = i16::from(offset(i)[axis]) - i16::from(base);
+                    let mut local = *point.coords();
+                    let delta = exact(local[axis]) - &origin
+                        + &period * BigRational::from_integer(shift.into());
+                    local[axis] = delta.to_rounded_f64().map_err(|source| {
+                        SurfaceMeasureError::PeriodicDisplacement {
+                            facet: facet.handle(),
+                            axis,
+                            source: Box::new(source),
+                        }
+                    })?;
+                    *point = Point::try_new(local).map_err(|source| {
+                        SurfaceMeasureError::PeriodicPoint {
+                            facet: facet.handle(),
+                            axis,
+                            source,
+                        }
+                    })?;
+                }
+            }
+        }
         let measure = facet_measure(&points).map_err(SurfaceMeasureError::from)?;
         total_measure += measure;
     }
@@ -1377,7 +1589,7 @@ mod tests {
             Point::try_new([3.0, 2.0, 4.5, 7.0]).unwrap(),
             Point::try_new([4.0, 3.0, 2.0, 1.0]).unwrap(),
         ];
-        let gram = simplex_gram_matrix::<3, 4>(&points[..4]).unwrap();
+        let gram = simplex_gram_matrix::<3, 4>(&points.each_ref()[..4]).unwrap();
         let expected = [
             [1.875, 4.875, 2.125],
             [4.875, 14.25, 5.5],
@@ -1391,7 +1603,7 @@ mod tests {
         }
         for count in [0, 3, 5] {
             assert_eq!(
-                simplex_gram_matrix::<3, 4>(&points[..count]).unwrap_err(),
+                simplex_gram_matrix::<3, 4>(&points.each_ref()[..count]).unwrap_err(),
                 CircumcenterError::InvalidSimplex {
                     actual: count,
                     expected: 4,
@@ -1851,9 +2063,8 @@ mod tests {
         assert_matches!(
             simplex_volume(&triangle),
             Err(CircumcenterError::InvalidMeasure {
-                reason: CircumcenterFailureReason::DegenerateSimplex {
-                    degeneracy: DegenerateGeometry::CollinearPoints,
-                    ..
+                reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                    measure: DegenerateMeasure::Volume
                 },
             })
         );
@@ -1932,9 +2143,8 @@ mod tests {
         assert_matches!(
             simplex_volume(&triangle),
             Err(CircumcenterError::InvalidMeasure {
-                reason: CircumcenterFailureReason::DegenerateSimplex {
-                    measure: DegenerateMeasure::Volume,
-                    degeneracy: DegenerateGeometry::CollinearPoints,
+                reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                    measure: DegenerateMeasure::Volume
                 },
             })
         );
@@ -1945,9 +2155,8 @@ mod tests {
         assert_matches!(
             facet_measure(&embedded),
             Err(CircumcenterError::InvalidMeasure {
-                reason: CircumcenterFailureReason::DegenerateFacet {
-                    measure: DegenerateMeasure::Area,
-                    degeneracy: DegenerateGeometry::CollinearPoints,
+                reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                    measure: DegenerateMeasure::Area
                 },
             })
         );
@@ -2557,10 +2766,14 @@ mod tests {
             Point::try_new([0.0, f64::MAX, 0.0]).expect("finite point coordinates"),
         ];
 
-        assert_eq!(
+        assert_matches!(
             facet_measure(&points),
             Err(CircumcenterError::LinearAlgebraFailure {
-                source: LaError::non_finite_input_vector(2),
+                source: LaError::Unrepresentable {
+                    index: Some(2),
+                    reason: UnrepresentableReason::NotFinite,
+                    ..
+                },
             })
         );
     }
@@ -3158,6 +3371,264 @@ mod tests {
     // =============================================================================
     // 2D AND 4D+ SURFACE MEASURE TESTS
     // =============================================================================
+
+    #[test]
+    fn surface_measure_lifts_only_facet_slots_at_a_seam() {
+        let (tds, keys) = crate::tds::Tds::periodic_grid_t2_for_test(false);
+        let (key, _) = tds
+            .simplices()
+            .find(|(_, s)| s.vertices() == [keys[2], keys[3], keys[0]])
+            .unwrap();
+        let facets = tds
+            .try_simplex_facets(key)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let domain = ToroidalDomain::unit();
+        let seam = &facets[1..2];
+        assert_eq!(
+            surface_measure(seam),
+            Err(SurfaceMeasureError::MissingPeriodicDomain)
+        );
+        assert_relative_eq!(periodic_surface_measure(seam, &domain).unwrap(), 0.25);
+        assert_relative_eq!(
+            periodic_surface_measure(&facets, &domain).unwrap(),
+            0.75 + 0.5_f64.hypot(0.25)
+        );
+        assert_relative_eq!(surface_measure(&facets[..1]).unwrap(), 0.5);
+    }
+
+    #[test]
+    fn periodic_surface_measure_retains_seam_overflow() {
+        let mut tds = crate::tds::Tds::<(), (), 2>::empty();
+        let vertices = [[0., 0.], [0.5, 0.], [0., 0.5]].map(|coords| {
+            tds.insert_vertex_with_mapping(vertex!(coords).unwrap())
+                .unwrap()
+        });
+        let key = tds
+            .insert_simplex_with_mapping(
+                crate::core::simplex::Simplex::try_new_periodic(vertices, [[0, 0], [2, 0], [0, 0]])
+                    .unwrap(),
+            )
+            .unwrap();
+        let facet = tds
+            .try_simplex_facets(key)
+            .unwrap()
+            .nth(2)
+            .unwrap()
+            .unwrap();
+        let expected = facet.handle();
+        let domain = ToroidalDomain::try_new([f64::MAX, 1.]).unwrap();
+        assert!(matches!(periodic_surface_measure(&[facet],&domain),
+            Err(SurfaceMeasureError::PeriodicDisplacement{facet,axis:0,..}) if facet == expected));
+    }
+
+    #[test]
+    fn periodic_surface_measure_preserves_a_sub_ulp_seam_displacement() {
+        // The upper endpoint is one half-ulp past the period. Rounding
+        // that endpoint first changes the edge from 1.5 ulps to 2 ulps.
+        let half_ulp = 2.0_f64.powi(-54);
+        let (tds, keys) = crate::tds::Tds::periodic_grid_t2_with_displacement_for_test(Some((
+            0,
+            [0.0, half_ulp],
+        )));
+        let (key, _) = tds
+            .simplices()
+            .find(|(_, s)| s.vertices() == [keys[2], keys[3], keys[0]])
+            .unwrap();
+        let seam = tds
+            .try_simplex_facets(key)
+            .unwrap()
+            .nth(1)
+            .unwrap()
+            .unwrap();
+        let domain = ToroidalDomain::try_new([1.0, 0.75_f64.next_up()]).unwrap();
+        assert_relative_eq!(
+            periodic_surface_measure(&[seam], &domain).unwrap(),
+            3.0 * half_ulp,
+            epsilon = 0.0,
+            max_relative = f64::EPSILON
+        );
+    }
+
+    const TRIANGLE_ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    fn seam_triangle_areas(dx: f64) -> [Result<f64, SurfaceMeasureError>; 6] {
+        use crate::core::simplex::Simplex;
+        use crate::tds::Tds;
+
+        // In the lifted chart AB = (1/4, 1/4, 0) and AC = (1/2 + dx, 1/2, 0).
+        let coords = [
+            [0.75, 0.0, 0.0],
+            [0.0, 0.25, 0.0],
+            [0.25 + dx, 0.5, 0.0],
+            [0.75, 0.0, 0.5],
+        ];
+        let shifts = [0, 1, 1, 0];
+        TRIANGLE_ORDERS.map(|[a, b, c]| {
+            let mut tds = Tds::<(), (), 3>::empty();
+            let slots = [a, b, c, 3];
+            let vertices = slots.map(|i| {
+                tds.insert_vertex_with_mapping(vertex!(coords[i]).unwrap())
+                    .unwrap()
+            });
+            let offsets = slots.map(|i| [shifts[i], 0, 0]);
+            let key = tds
+                .insert_simplex_with_mapping(Simplex::try_new_periodic(vertices, offsets).unwrap())
+                .unwrap();
+            let facet = tds
+                .try_simplex_facets(key)
+                .unwrap()
+                .nth(3)
+                .unwrap()
+                .unwrap();
+            periodic_surface_measure(&[facet], &ToroidalDomain::unit())
+        })
+    }
+
+    #[test]
+    fn periodic_triangle_area_retains_seam_residual_in_every_slot_order() {
+        // Rounding AC before the cross product loses the low bit of dx and
+        // moves this nondegenerate triangle below the collinearity threshold.
+        let dx = 2.0_f64.powi(-46) + 2.0_f64.powi(-54);
+        for result in seam_triangle_areas(dx) {
+            assert_relative_eq!(
+                result.unwrap(),
+                dx / 8.0,
+                epsilon = 0.0,
+                max_relative = f64::EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_area_recovers_an_overflowing_edge_in_every_slot_order() {
+        // The base 2^1024 overflows, but multiplying by half the height
+        // gives an exactly representable area of 2^1021.
+        let m = 2.0_f64.powi(1023);
+        let coordinates = [[0.0, 0.25], [-m, 0.0], [m, 0.0]];
+        let expected = 2.0_f64.powi(1021);
+        for order in TRIANGLE_ORDERS {
+            let planar = order.map(|i| Point::try_new(coordinates[i]).unwrap());
+            let embedded = order.map(|i| {
+                let [x, y] = coordinates[i];
+                Point::try_new([x, y, 0.0]).unwrap()
+            });
+            assert_eq!(
+                simplex_volume(&planar).unwrap().to_bits(),
+                expected.to_bits()
+            );
+            assert_eq!(
+                facet_measure(&embedded).unwrap().to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn gram_rank_cutoff_is_independent_of_vertex_order() {
+        fn verify(points: &mut [Point<4>; 5], first: usize, expected: f64) {
+            if first == points.len() {
+                assert_eq!(simplex_volume(points).unwrap(), expected);
+                let facet = points.map(|p| {
+                    let [a, b, c, d] = *p.coords();
+                    Point::try_new([a, b, c, d, 0.0]).unwrap()
+                });
+                assert_eq!(facet_measure(&facet).unwrap(), expected);
+                return;
+            }
+            for index in first..points.len() {
+                points.swap(index, first);
+                verify(points, first + 1, expected);
+                points.swap(index, first);
+            }
+        }
+        // The thin edge's squared length is strictly between the old cutoffs
+        // at the origin and the opposite end of the first unit edge.
+        let h = 5.0 * 2.0_f64.powi(-22);
+        let mut points = [
+            [0.0; 4],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, h],
+        ]
+        .map(|p| Point::try_new(p).unwrap());
+        verify(&mut points, 0, h / 24.0);
+    }
+
+    #[test]
+    fn triangle_collinearity_cutoff_is_independent_of_vertex_order() {
+        // Twice the area is dx/4, between the cutoffs obtained at A and B.
+        // A is lexicographically first and must supply the cutoff in every order.
+        let dx = 3.0 * 2.0_f64.powi(-48);
+        let facet_error = CircumcenterError::InvalidMeasure {
+            reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                measure: DegenerateMeasure::Area,
+            },
+        };
+        for result in seam_triangle_areas(dx) {
+            assert_eq!(result, Err(SurfaceMeasureError::from(facet_error.clone())));
+        }
+        let coordinates = [[0.0, 0.0], [0.25, 0.25], [0.5 + dx, 0.5]];
+        for order in TRIANGLE_ORDERS {
+            let planar = order.map(|i| Point::try_new(coordinates[i]).unwrap());
+            let embedded = order.map(|i| {
+                let [x, y] = coordinates[i];
+                Point::try_new([x, y, 0.0]).unwrap()
+            });
+            assert_eq!(facet_measure(&embedded), Err(facet_error.clone()));
+            assert_matches!(
+                simplex_volume(&planar),
+                Err(CircumcenterError::InvalidMeasure {
+                    reason: CircumcenterFailureReason::BelowCollinearityThreshold {
+                        measure: DegenerateMeasure::Volume
+                    }
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn subnormal_gram_recovery_preserves_32d_volume() {
+        // The Gram matrix is 2^-32 I. Its determinant 2^-1024 fits in f64,
+        // but multiplying every entry by 2^64 would give a determinant of 2^1024.
+        let simplex = scaled_axis_simplex([2.0_f64.powi(-16); 32]);
+        let factorial = (1..=32).map(f64::from).product::<f64>();
+        assert_relative_eq!(
+            simplex_volume(&simplex).unwrap(),
+            2.0_f64.powi(-512) / factorial,
+            epsilon = 0.0,
+            max_relative = 1e-12
+        );
+    }
+
+    #[test]
+    fn subnormal_gram_products_preserve_ordinary_measures() {
+        let s = 2.0_f64.powi(-179);
+        let facet = scaled_axis_simplex([s, s, 1.25 * s, s]);
+        assert_relative_eq!(
+            facet_measure(&facet[..4]).unwrap(),
+            1.25 * 2.0_f64.powi(-537) / 6.0,
+            epsilon = 0.0,
+            max_relative = 1e-12
+        );
+        let s = 2.0_f64.powi(-107);
+        let simplex = scaled_axis_simplex([s, s, s, s, 1.25 * s / 4.0]);
+        assert_relative_eq!(
+            simplex_volume(&simplex).unwrap(),
+            1.25 * 2.0_f64.powi(-537) / 120.0,
+            epsilon = 0.0,
+            max_relative = 1e-12
+        );
+    }
 
     #[test]
     fn test_surface_measure_2d_perimeter() {

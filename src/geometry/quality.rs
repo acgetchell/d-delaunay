@@ -52,8 +52,9 @@ use crate::core::{
     tds::{SimplexKey, TdsError, VertexKey},
 };
 use crate::geometry::{
-    matrix::{LaError, LaVector},
+    matrix::{ExactF64Conversion, LaError, LaVector},
     point::{Point, ValidatedCoordinates},
+    predicates::exact_periodic_image,
     traits::coordinate::CoordinateConversionValue,
     util::{CircumcenterError, circumradius, inradius as simplex_inradius, simplex_volume},
 };
@@ -343,6 +344,7 @@ fn simplex_points<K, U, V, const D: usize>(
 
     // Use SmallBuffer to avoid heap allocation (simplices have D+1 vertices, D ≤ MAX_PRACTICAL_DIMENSION_SIZE)
     let mut points = SmallBuffer::new();
+    let mut anchor = None;
     for (index, &vkey) in vertex_keys.iter().enumerate() {
         let mut point = tri
             .tds
@@ -357,7 +359,26 @@ fn simplex_points<K, U, V, const D: usize>(
                     vertex_key: vkey,
                     source,
                 })?;
-            // The checked periodic model rejects every non-finite lifted value.
+            // Preserve the model's lift validation, but form displacements
+            // exactly before rounding. A common period can dwarf every edge.
+            let mut lifted = lifted;
+            if let Some(domain) = model.periodic_domain() {
+                let exact = exact_periodic_image(
+                    point.coords(),
+                    domain.periods(),
+                    offsets[index].map(i64::from),
+                );
+                let origin = anchor.get_or_insert_with(|| exact.clone());
+                for axis in 0..D {
+                    lifted[axis] =
+                        (&exact[axis] - &origin[axis])
+                            .to_rounded_f64()
+                            .map_err(|source| QualityError::EdgeLength {
+                                vertex_indices: [0, index],
+                                source: Box::new(source),
+                            })?;
+                }
+            }
             point = Point::from_validated_coordinates(
                 ValidatedCoordinates::from_prevalidated_finite_values(lifted),
             );
@@ -794,6 +815,46 @@ mod tests {
         let mut tri = Triangulation::new_with_tds(FastKernel::new(), tds);
         tri.global_topology = topology;
         (tri, key)
+    }
+
+    #[test]
+    fn periodic_shape_and_barycenter_survive_large_common_shift() {
+        let period = 2.0_f64.powi(53);
+        let topology = GlobalTopology::try_toroidal(
+            [period, 8.],
+            ToroidalConstructionMode::PeriodicImagePoint,
+        )
+        .unwrap();
+        for shift in [0, 1] {
+            let offsets = [[shift, 0]; 3];
+            let (tri, key) =
+                quality_fixture(&[[1., 0.], [2., 0.], [1., 1.]], Some(&offsets), topology);
+            assert_relative_eq!(
+                tri.simplex_barycenter(key).unwrap().coords().as_slice(),
+                [4. / 3., 1. / 3.].as_slice()
+            );
+            for seam in [false, true] {
+                let x = if seam { period - 2. } else { 0. };
+                let mut offsets = offsets;
+                offsets[1][0] += i8::from(seam);
+                let (tri, key) = quality_fixture(
+                    &[[x, 0.], [if seam { 1. } else { 3. }, 0.], [x, 3.]],
+                    Some(&offsets),
+                    topology,
+                );
+                let mean = (2. + 2.0_f64.sqrt()) / 3.;
+                assert_relative_eq!(
+                    radius_ratio(&tri, key).unwrap(),
+                    1. + 2.0_f64.sqrt(),
+                    epsilon = 1e-12
+                );
+                assert_relative_eq!(
+                    normalized_volume(&tri, key).unwrap(),
+                    0.5 / (mean * mean),
+                    epsilon = 1e-12
+                );
+            }
+        }
     }
 
     fn assert_periodic_quality_matches_lifted_simplex<const D: usize>() {

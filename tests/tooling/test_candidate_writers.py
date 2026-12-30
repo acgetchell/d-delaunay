@@ -245,5 +245,22 @@ def test_cargo_signer_authenticates_original_producer(handoff: dict[str, Any], t
         "HANDOFF_PREFIX": "cargo-producer",
         "HANDOFF_ATTEMPT": "2" if failure == "attempt" else "1",
     }
+    steps = signer["steps"]
+    before_download = next(i for i, step in enumerate(steps) if step.get("name") == "Require the verified package producer")
+    download = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/download-artifact@"))
+    assert before_download < download
+    assert steps[download]["with"]["artifact-ids"] == "${{ env.HANDOFF_ID }}"
+    assert steps[download]["with"]["digest-mismatch"] == "error"
+    preflight = run_command("bash", ["-euc", provider + steps[before_download]["run"]], cwd=tmp_path, env=environment, check=False)
+    if failure in {"none", "replaced-crate"}:
+        assert preflight.returncode == 0, preflight.stderr
+    else:
+        assert preflight.returncode != 0
+        assert {
+            "attempt": "Producer attempt changed",
+            "digest": "Producer artifact digest changed",
+            "commit": "Producer artifact belongs to a different run",
+            "event": "Producer workflow, event or ref changed",
+        }[failure] in preflight.stderr
     result = run_command("bash", ["-euc", provider + script], cwd=tmp_path, env=environment, check=False)
     assert (result.returncode == 0) is (failure == "none"), result.stderr

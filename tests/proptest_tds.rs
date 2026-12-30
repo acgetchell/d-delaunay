@@ -30,6 +30,9 @@
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_tracing.rs"]
+mod proptest_tracing;
+use proptest_tracing::{init_tracing, report_cases};
 
 use delaunay::prelude::collections::{SimplexVertexBuffer, SimplexVertexKeyBuffer};
 use delaunay::prelude::construction::{DelaunayTriangulation, Vertex};
@@ -542,6 +545,7 @@ macro_rules! gen_high_dim_tds_smoke {
                     max_shrink_iters: 16,
                     ..with_default_cases(6)
                 };
+                init_tracing();
                 let target_cases = config.cases;
                 let mut runner = TestRunner::new(config);
                 let stats = RefCell::new(SmokeStats::default());
@@ -626,30 +630,14 @@ macro_rules! gen_high_dim_tds_smoke {
                 });
 
                 let stats = stats.into_inner();
-                let generated = stats.generated.max(1);
-                let acceptance_rate_percent_x100: u128 =
-                    (stats.accepted as u128 * 10_000u128) / (generated as u128);
-                let acceptance_rate_whole = acceptance_rate_percent_x100 / 100;
-                let acceptance_rate_frac = acceptance_rate_percent_x100 % 100;
-                let print_stats =
-                    std::env::var_os("DELAUNAY_PROPTEST_REJECT_STATS").is_some() || run_result.is_err();
-
-                if print_stats {
-                    let rejected_total = stats.generated.saturating_sub(stats.accepted);
-                    tracing::warn!(
-                        "prop_high_dim_tds_active_smoke_{}d stats: target_cases={target_cases} generated={} accepted={} acceptance_rate={}.{:02}% rejected_total={} too_few_unique={} construction_failures={}",
-                        $dim,
-                        stats.generated,
-                        stats.accepted,
-                        acceptance_rate_whole,
-                        acceptance_rate_frac,
-                        rejected_total,
-                        stats.rejected_too_few_unique,
-                        stats.construction_failures
-                    );
-                }
-
-                run_result.unwrap();
+                report_cases(
+                    concat!("prop_high_dim_tds_active_smoke_", stringify!($dim), "d"),
+                    target_cases,
+                    stats.generated,
+                    stats.accepted,
+                    &stats,
+                    run_result,
+                );
                 let expected_accepted = usize::try_from(target_cases)
                     .expect("configured proptest case count should fit usize");
                 assert_eq!(

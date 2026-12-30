@@ -26,6 +26,17 @@ impl ArtifactPath {
             return Err(ArtifactOutputError::EmptyPath);
         }
 
+        // Path components normalize a trailing separator or "/.". Check
+        // the original spelling before opening any companion artifact.
+        let bytes = requested.as_os_str().as_encoded_bytes();
+        let prefix = bytes.strip_suffix(b".").unwrap_or(bytes);
+        if requested.file_name().is_none()
+            || prefix
+                .last()
+                .is_some_and(|&byte| std::path::is_separator(char::from(byte)))
+        {
+            return Err(ArtifactOutputError::UnsupportedDestination { path: requested });
+        }
         Ok(Self { requested })
     }
 
@@ -191,9 +202,7 @@ pub enum ArtifactOutputError {
         source: io::Error,
     },
     /// JSON publication requires a missing destination or an ordinary file.
-    #[error(
-        "JSON artifact {path:?} must be a regular file or a new path; symlinks are not allowed"
-    )]
+    #[error("Artifact {path:?} must be a regular file or a new path; symlinks are not allowed")]
     UnsupportedDestination {
         /// Requested artifact path.
         path: PathBuf,

@@ -1006,19 +1006,20 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
         self.is_valid_delaunay()
     }
 
-    /// Generate a comprehensive validation report for the full validation hierarchy.
+    /// Collect diagnostics across Levels 1–5 for debugging and repair.
     ///
-    /// This is intended for debugging/telemetry (e.g. `insert_with_statistics`) where
-    /// you want to see *all* violated invariants, not just the first one.
+    /// Topology can report connectedness and one additional failure. A failure
+    /// setting up realization checks can stop later checks. Run validation again
+    /// after each repair to uncover remaining violations.
     ///
     /// # Notes
-    /// - If UUID↔key mappings are inconsistent, this returns only mapping failures (other
-    ///   checks may produce misleading secondary errors).
+    /// - If UUID-to-key mappings are inconsistent, the report retains the
+    ///   diagnostics collected at Levels 1–2 and skips Levels 3–5.
     /// - This report is **cumulative** across Levels 1–5.
     ///
     /// # Errors
     ///
-    /// Returns `Err(TriangulationValidationReport)` containing all violated invariants.
+    /// Returns `Err(TriangulationValidationReport)` containing the violations detected before any early exit.
     ///
     /// # Examples
     ///
@@ -1034,9 +1035,7 @@ impl<K: Kernel<D, Scalar = f64>, U, V, const D: usize> DelaunayTriangulation<K, 
     /// ];
     /// let dt = DelaunayTriangulationBuilder::new(&vertices).build()?;
     ///
-    /// // Returns Ok(()) on success; otherwise returns a report listing all violations.
-    /// let report = dt.validation_report();
-    /// assert!(report.is_ok());
+    /// assert!(dt.validation_report().is_ok());
     /// # Ok(())
     /// # }
     /// ```

@@ -89,10 +89,17 @@ concrete `CircumcenterError` as its primary `source`.
 
 The crate includes robust orientation and insphere predicates (e.g.
 `robust_orientation`, `robust_insphere`) for near-degenerate configurations.
-These functions preserve exact degeneracy signals. `robust_insphere` adds
-opt-in consistency checking against `insphere_distance` and a geometric fallback
-when the exact insphere matrix is outside the supported range. Symbolic
+These functions preserve exact degeneracy signals. `robust_insphere` uses
+a geometric fallback outside the supported exact insphere range. Symbolic
 tie-breaking belongs to the `AdaptiveKernel` policy layered over exact predicates.
+
+For D ≤ 6, `robust_insphere_checked` compares a successful `robust_insphere`
+result with `insphere_distance`. Only opposite `INSIDE` and `OUTSIDE` results
+produce `CoordinateConversionError::InsphereInconsistency`, which includes
+both classifications and the input coordinates. If either result is
+`BOUNDARY` or the distance calculation fails, the robust result stands.
+For D > 6, the robust predicate already uses the distance method, so the
+checked function skips the comparison.
 
 Most users won't call these functions directly; instead, select a kernel.
 
@@ -108,13 +115,12 @@ Kernels control which predicate implementations are used by the triangulation al
   coordinate values. Best choice for Delaunay triangulation. Implements
   `ExactPredicates` through D ≤ 6.
 - `RobustKernel<T>`: exact-arithmetic predicates that preserve explicit
-  `BOUNDARY`/`DEGENERATE` signals and can run opt-in diagnostic consistency checks.
+  `BOUNDARY`/`DEGENERATE` signals and offer a higher-dimensional distance fallback.
   Prefer this when your application needs to detect cospherical/coplanar/collinear
   configurations directly (SoS would mask these). Implements `ExactPredicates`
   through D ≤ 6.
 - `FastKernel<T>`: lean filtered-exact predicates that preserve explicit
-  `BOUNDARY`/`DEGENERATE` signals without `RobustKernel`'s opt-in diagnostic
-  consistency check or higher-dimensional fallback. Implements
+  `BOUNDARY`/`DEGENERATE` signals and require exact insphere support. Implements
   `ExactPredicates` through D ≤ 6.
 
 ### `ExactPredicates` marker trait (v0.7.3+)
@@ -459,6 +465,15 @@ cell size covers the tolerance and whose neighboring cells cover all candidates
 even after rounding. If either check fails or the index is unavailable, insertion
 scans every existing vertex.
 
+On a torus, the Euclidean grid can miss a neighbor across a seam. Insertion
+scans all sites and compares the exact squared minimum-image distance with
+the squared tolerance. Translating a site by whole periods therefore cannot
+turn a duplicate into a new vertex.
+An admitted site keeps its UUID and payload. Insertion stores its equivalent
+point in the fundamental domain when possible. If adding a period to a
+negative remainder would round away information, it keeps the exact signed
+remainder instead.
+
 Insertion rejects distances at or below the tolerance. Epsilon preprocessing
 uses the strict comparison `distance < epsilon`. For `f64`, the relative factor
 for insertion is `1e-10`.
@@ -482,13 +497,14 @@ See `duplicate_coordinates_error` in
 ### Layer 3: Simplex-level coordinate uniqueness validation
 
 As a post-hoc safety net, cumulative `Tds::validate()` (Levels 1–2) includes a Level 1
-`SimplexCoordinateUniqueness` check that scans every simplex for pairs of vertices with
-identical coordinates. This uses exact `OrderedFloat`-based comparison (NaN-aware,
-+0.0 == -0.0) via `coords_equal_exact`.
+`SimplexCoordinateUniqueness` check. Distinct canonical vertex keys in one
+simplex must have distinct stored coordinates. The check uses
+`coords_equal_exact` with `OrderedFloat` (NaN-aware, +0.0 == -0.0).
+The insertion check also detects near duplicates using a distance tolerance.
 
-Unlike the per-insertion check (which uses a distance tolerance), this validation
-detects only exact floating-point matches — it is a strict invariant that should
-never be violated if Layers 1 and 2 are working correctly.
+In a periodic quotient, a simplex can contain several images of one
+canonical vertex. Those slots share stored coordinates. Each pair of
+vertex key and lattice offset must be unique.
 
 If violated, the error is
 `TdsError::DuplicateCoordinatesInSimplex { simplex_id, vertex_keys,
@@ -540,9 +556,8 @@ if only the selected exact or epsilon equivalence should apply before insertion.
 - Use finite, reasonably scaled coordinates. Extreme magnitudes and tiny local
   feature sizes are supported better than before, but they still increase exact
   arithmetic and duplicate-detection costs.
-- Use `FastKernel` when explicit degeneracy signals are useful but the
-  diagnostic consistency check and higher-dimensional fallbacks are not. For
-  unpublished batch construction, `ConstructionOptions::with_batch_repair_policy(...)`
+- Use `FastKernel` for explicit degeneracy signals within the exact range.
+- For unpublished batch construction, `ConstructionOptions::with_batch_repair_policy(...)`
   can schedule `DelaunayRepairPolicy::EveryN` with a nonzero insertion interval
   instead of the default `EveryInsertion` policy. Final repair and Level 5
   certification remain mandatory before publishing the owner. Direct insertion

@@ -13,14 +13,15 @@
 //! In dimension zero the lifted polynomial vanishes, yielding a typed error.
 //!
 //! **`RobustKernel`** — exact-arithmetic predicates that preserve explicit
-//! `BOUNDARY`/`DEGENERATE` signals and can run opt-in diagnostic consistency
-//! checks. Prefer this when your application needs to detect cospherical or
+//! `BOUNDARY`/`DEGENERATE` signals. Prefer this when you need to detect cospherical or
 //! coplanar configurations directly. Use the explicit-kernel constructors
 //! (`with_kernel`, `build_with_kernel`, etc.) to opt in.
 //!
 //! **`FastKernel`** — the lean filtered-exact policy. It preserves explicit
-//! `BOUNDARY`/`DEGENERATE` signals without the opt-in diagnostic consistency
-//! checks or higher-dimensional fallback supplied by `RobustKernel`.
+//! `BOUNDARY`/`DEGENERATE` signals and requires exact insphere support.
+//!
+//! For an explicit distance comparison, use
+//! [`robust_insphere_checked`](crate::geometry::robust_predicates::robust_insphere_checked).
 //!
 //! Kernels remain generic over `T` to compose with the crate's combinatorial
 //! storage types, but the only currently supported caller-visible coordinate
@@ -36,7 +37,7 @@ use crate::core::simplex::SimplexValidationError;
 use crate::geometry::matrix::DeterminantSign;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::{
-    InSphere, Orientation, insphere_lifted, relative_insphere_determinant_sign,
+    InSphere, Orientation, insphere_lifted, positive_insphere, relative_insphere_determinant_sign,
     relative_insphere_effective_sign, relative_insphere_signs, simplex_orientation,
 };
 use crate::geometry::robust_predicates::{
@@ -93,6 +94,11 @@ pub trait Kernel<const D: usize>: Clone {
     ///
     /// The currently supported caller-visible scalar is `f64`.
     type Scalar;
+
+    /// How flip predicates resolve an exact tie when a periodic lift cannot
+    /// be represented by ordinary point coordinates. Custom kernels preserve
+    /// boundary by default.
+    const PERIODIC_TIE_POLICY: PeriodicTiePolicy = PeriodicTiePolicy::Boundary;
 
     /// Compute the orientation of a simplex.
     ///
@@ -221,8 +227,9 @@ pub trait Kernel<const D: usize>: Clone {
     /// Callers must only use this when `simplex_points` are ordered with positive
     /// geometric orientation under the same coordinate frame used for the predicate.
     /// If that precondition is not true, optimized implementations can return an
-    /// inverted classification. Check [`Kernel::orientation`] first unless the
-    /// ordering was canonicalized by the triangulation.
+    /// inverted classification. Require a positive unperturbed [`simplex_orientation`]
+    /// in that chart. An adaptive kernel can give a positive symbolic sign even
+    /// to three collinear points.
     ///
     /// Returns:
     /// - `-1`: Point is outside the circumsphere
@@ -239,7 +246,7 @@ pub trait Kernel<const D: usize>: Clone {
     ///
     /// ```
     /// use delaunay::prelude::geometry::{Coordinate, CoordinateConversionError, FastKernel};
-    /// use delaunay::prelude::geometry::{Kernel, Point};
+    /// use delaunay::prelude::geometry::{Kernel, Orientation, Point, simplex_orientation};
     ///
     /// # fn main() -> Result<(), CoordinateConversionError> {
     /// let kernel = FastKernel::<f64>::new();
@@ -249,7 +256,9 @@ pub trait Kernel<const D: usize>: Clone {
     ///     Point::try_from([0.0, 1.0])?,
     /// ];
     ///
-    /// assert_eq!(kernel.orientation(&simplex)?, 1);
+    /// let flat = [simplex[0], simplex[1], Point::try_from([2.0, 0.0])?];
+    /// assert_eq!(simplex_orientation(&flat)?, Orientation::DEGENERATE);
+    /// assert_eq!(simplex_orientation(&simplex)?, Orientation::POSITIVE);
     ///
     /// let inside = Point::try_from([0.25, 0.25])?;
     /// assert_eq!(kernel.in_sphere_positive_oriented(&simplex, &inside)?, 1);
@@ -265,11 +274,24 @@ pub trait Kernel<const D: usize>: Clone {
     }
 }
 
+/// Tie handling for exact periodic in-sphere determinants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PeriodicTiePolicy {
+    /// Report zero for a flat simplex or cospherical query.
+    Boundary,
+    /// Report an error for a flat simplex and zero for cospherical points.
+    RejectFlat,
+    /// Perturb exact coordinates using the kernel's row order.
+    Symbolic,
+}
+
 /// Marker trait for kernels that provide exact geometric predicates.
 ///
 /// Exact-predicate kernels guarantee that [`Kernel::orientation`] and
-/// [`Kernel::in_sphere`] return the mathematically correct sign for all
-/// inputs in the supported dimension `D`, including near-degenerate configurations.
+/// [`Kernel::in_sphere`] preserve strict signs in the supported dimension `D`.
+/// On exact zeros the adaptive kernel applies symbolic perturbation, the robust
+/// kernel preserves zero, and the fast kernel can reject a flat simplex.
 ///
 /// The exact relative-coordinate path currently supports insphere predicates through `D <= 6`.
 /// Higher dimensions can still use deterministic robust fallbacks, but they do not implement this
@@ -280,9 +302,9 @@ pub trait Kernel<const D: usize>: Clone {
 /// - [`AdaptiveKernel`] — exact arithmetic + Simulation of Simplicity
 ///   (never returns `0` for distinct points)
 /// - [`RobustKernel`] — filtered-exact arithmetic (may return `0` for
-///   boundary/degenerate), diagnostic checks, and higher-dimensional fallbacks
+///   boundary/degenerate) and a higher-dimensional distance fallback
 /// - [`FastKernel`] — filtered-exact arithmetic with explicit
-///   boundary/degenerate results and no diagnostic cross-check
+///   boundary/degenerate results
 ///
 /// # Usage
 ///
@@ -339,15 +361,13 @@ impl_exact_predicates_for_supported_dims!(0, 1, 2, 3, 4, 5, 6);
 ///
 /// Use [`AdaptiveKernel`] (the default) when cospherical and coplanar ties should
 /// be resolved deterministically with Simulation of Simplicity. Use
-/// [`RobustKernel`] when opt-in diagnostic consistency checks or the
-/// higher-dimensional fallback behavior are required.
+/// [`RobustKernel`] for the higher-dimensional distance fallback.
 ///
 /// # Performance
 ///
 /// `FastKernel` wraps the standard filtered-exact predicates from
-/// [`crate::geometry::predicates`] without the diagnostic cross-check performed
-/// by [`RobustKernel`]. Predicate cost depends on dimension and degeneracy; use
-/// the repository benchmarks for workload-specific decisions.
+/// [`crate::geometry::predicates`]. Predicate cost depends on dimension and
+/// degeneracy. Use the repository benchmarks for workload-specific decisions.
 ///
 /// # Examples
 ///
@@ -402,6 +422,7 @@ impl<T> FastKernel<T> {
 
 impl<const D: usize> Kernel<D> for FastKernel<f64> {
     type Scalar = f64;
+    const PERIODIC_TIE_POLICY: PeriodicTiePolicy = PeriodicTiePolicy::RejectFlat;
 
     fn orientation(&self, points: &[Point<D>]) -> Result<i32, CoordinateConversionError> {
         let result = simplex_orientation(points)?;
@@ -454,25 +475,23 @@ impl<const D: usize> Kernel<D> for FastKernel<f64> {
         simplex_points: &[Point<D>],
         test_point: &Point<D>,
     ) -> Result<i32, CoordinateConversionError> {
-        let result = robust_insphere_positive_oriented(simplex_points, test_point)?;
+        let result = positive_insphere(simplex_points, test_point)?;
         Ok(insphere_to_i32(result))
     }
 }
 
 /// Robust exact-arithmetic kernel.
 ///
-/// Uses the same filtered-exact core as [`FastKernel`], with opt-in diagnostic
-/// consistency checks and higher-dimensional fallbacks.
+/// Uses the same filtered-exact core as [`FastKernel`] and a distance fallback
+/// for insphere queries above the exact dimension range.
 ///
 /// # When to use `RobustKernel` over [`AdaptiveKernel`]
 ///
-/// Prefer `RobustKernel` when you need:
-/// - **Explicit degeneracy signals** — returns `DEGENERATE`/`BOUNDARY` (`0`)
-///   instead of forcing a decision, useful when your application needs to
-///   detect and handle cospherical or coplanar configurations directly
-/// - **Opt-in diagnostic consistency checks** — cross-validates insphere results
-///   against a distance-based check when the process-wide
-///   `DELAUNAY_STRICT_INSPHERE_CONSISTENCY` snapshot is set
+/// Choose `RobustKernel` for explicit `DEGENERATE` or `BOUNDARY` results
+/// when detecting coplanar or cospherical configurations directly.
+///
+/// Use [`robust_insphere_checked`](crate::geometry::robust_predicates::robust_insphere_checked)
+/// to compare a specific query with the distance method.
 ///
 /// For standard Delaunay triangulation, [`AdaptiveKernel`] is the better
 /// default: zero configuration, provable error bounds, and `SoS`
@@ -639,6 +658,7 @@ impl<T> AdaptiveKernel<T> {
 
 impl<const D: usize> Kernel<D> for AdaptiveKernel<f64> {
     type Scalar = f64;
+    const PERIODIC_TIE_POLICY: PeriodicTiePolicy = PeriodicTiePolicy::Symbolic;
 
     fn orientation(&self, points: &[Point<D>]) -> Result<i32, CoordinateConversionError> {
         if points.len() != D + 1 {
@@ -897,10 +917,10 @@ mod tests {
             Point::try_new([2.0, 1e-10]).expect("finite point coordinates"), // Tiny deviation from collinearity
         ];
 
-        let orientation = kernel.orientation(&nearly_collinear).unwrap();
-        // Robust predicates should detect this as non-degenerate
-        // (though it may be very close to zero, it should return definite answer)
-        assert!(orientation == -1 || orientation == 0 || orientation == 1);
+        // The determinant is exactly the stored positive height.
+        assert_eq!(kernel.orientation(&nearly_collinear).unwrap(), 1);
+        let [a, b, c] = nearly_collinear;
+        assert_eq!(kernel.orientation(&[b, a, c]).unwrap(), -1);
     }
 
     #[test]
@@ -985,6 +1005,39 @@ mod tests {
                 reason: DegenerateSimplexReason::ZeroOrientation,
             })
         );
+    }
+
+    #[test]
+    fn fast_positive_oriented_uses_only_the_supported_determinant() {
+        let kernel = FastKernel::<f64>::new();
+        let mut simplex = [Point::<7>::default(); 8];
+        for (axis, vertex) in simplex[1..].iter_mut().enumerate() {
+            let mut coords = [0.0; 7];
+            coords[axis] = 1.0;
+            *vertex = Point::try_new(coords).unwrap();
+        }
+        simplex.swap(1, 2); // The original homogeneous determinant is (-1)^7.
+        let test = Point::try_new([0.125; 7]).unwrap();
+        assert!(matches!(
+            kernel.in_sphere_positive_oriented(&simplex, &test),
+            Err(CoordinateConversionError::UnsupportedMatrixDimension {
+                requested: 8,
+                max: 7
+            })
+        ));
+        let triangle = [[0., 0.], [1., 0.], [0., 1.]].map(|p| Point::try_new(p).unwrap());
+        for (query, sign) in [
+            ([0., 0.], 0),
+            ([0.5, 0.5], 1),
+            ([1., 1.0_f64.next_up()], -1),
+        ] {
+            assert_eq!(
+                kernel
+                    .in_sphere_positive_oriented(&triangle, &Point::try_new(query).unwrap())
+                    .unwrap(),
+                sign
+            );
+        }
     }
 
     #[test]

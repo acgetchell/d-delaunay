@@ -6,6 +6,10 @@ research-repo-tools (RRT) and Delaunay, [Python tooling](python/README.md) for c
 and the [command guide](../docs/dev/commands.md#justfile-usage) for setup
 and maintenance.
 
+Keep configuration filenames stable across schema changes. Each TOML file
+declares its format in the `schema` field. For example,
+[`performance-report.toml`](performance-report.toml) declares `schema = 2`.
+
 ## Examples
 
 [`examples.toml`](examples.toml) sets the required features, timeouts and

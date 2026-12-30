@@ -89,6 +89,11 @@ pub enum CircumcenterFailureReason {
         /// Geometric degeneracy category.
         degeneracy: DegenerateGeometry,
     },
+    /// The exact triangle measure is nonzero but within the relative cutoff.
+    BelowCollinearityThreshold {
+        /// Rejected measure.
+        measure: DegenerateMeasure,
+    },
     /// A Gram determinant was NaN or infinite.
     NonFiniteGramDeterminant,
     /// A Gram determinant was negative.
@@ -120,6 +125,10 @@ impl fmt::Display for CircumcenterFailureReason {
                 measure,
                 degeneracy,
             } => write!(f, "degenerate facet with zero {measure} ({degeneracy})"),
+            Self::BelowCollinearityThreshold { measure } => write!(
+                f,
+                "nonzero {measure} within the relative collinearity threshold"
+            ),
             Self::NonFiniteGramDeterminant => f.write_str("Gram determinant is non-finite"),
             Self::NegativeGramDeterminant => {
                 f.write_str("Gram matrix has negative determinant (degenerate simplex)")
@@ -391,13 +400,11 @@ pub(crate) fn solve_circumsphere<const D: usize>(
 ) -> Result<CircumsphereSolution<D>, CircumcenterError> {
     // LCOV_EXCL_START
     #[cfg(debug_assertions)]
-    if std::env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
-        tracing::debug!(
-            "circumsphere::circumcenter called (points_len={}, D={})",
-            points.len(),
-            D
-        );
-    }
+    tracing::trace!(target: "delaunay::circumsphere",
+        "circumsphere::circumcenter called (points_len={}, D={})",
+        points.len(),
+        D
+    );
     // LCOV_EXCL_STOP
     if points.is_empty() {
         return Err(CircumcenterError::EmptyPointSet);
@@ -502,11 +509,9 @@ pub(crate) fn solve_circumsphere<const D: usize>(
             cold_path();
             // LCOV_EXCL_START
             #[cfg(debug_assertions)]
-            if std::env::var_os("DELAUNAY_DEBUG_LU_FALLBACK").is_some() {
-                tracing::debug!(
-                    "circumcenter<{D}>: LU could not resolve the system, retrying rationally"
-                );
-            }
+            tracing::debug!(target: "delaunay::circumsphere",
+                "circumcenter<{D}>: LU could not resolve the system, retrying rationally"
+            );
             // LCOV_EXCL_STOP
             exact_circumcenter_from_points(points)
         }

@@ -15,7 +15,16 @@
 
 #![forbid(unsafe_code)]
 
+use crate::geometry::matrix::BigRational;
+use crate::geometry::point::{Point, ValidatedCoordinates};
+use std::array::from_fn;
 use thiserror::Error;
+
+/// Signed separation from the nearest image on one periodic axis. Convert
+/// before subtracting so cancellation and large translations remain exact.
+pub(crate) fn minimum_image_delta(delta: &BigRational, period: &BigRational) -> BigRational {
+    delta - period * (delta / period).round()
+}
 
 /// Errors that can occur while parsing a toroidal fundamental domain.
 ///
@@ -72,6 +81,47 @@ pub struct ToroidalDomain<const D: usize> {
 impl<const D: usize> Eq for ToroidalDomain<D> {}
 
 impl<const D: usize> ToroidalDomain<D> {
+    /// Store an equivalent site close to the origin so relative lattice
+    /// offsets fit in the quotient. A negative remainder can be too small
+    /// for the positive chart to represent, e.g. -2^-60 at period 1.
+    pub(crate) fn insertion_representative(&self, point: &Point<D>) -> Point<D> {
+        let coordinates = from_fn(|axis| {
+            let period = self.periods[axis];
+            let remainder = point.coords()[axis] % period;
+            if remainder >= 0.0 {
+                return remainder;
+            }
+            let positive = period + remainder;
+            // If |remainder| >= period/2 the sum is exact. Otherwise
+            // Sterbenz's lemma makes the reverse subtraction exact.
+            if (positive - period).to_bits() == remainder.to_bits() {
+                positive
+            } else {
+                remainder
+            }
+        });
+        // Finite input and positive finite periods bound the magnitude
+        // of both representatives by the corresponding period.
+        Point::from_validated_coordinates(ValidatedCoordinates::from_prevalidated_finite_values(
+            coordinates,
+        ))
+    }
+
+    /// Compare in the quotient, including across a seam or several full periods.
+    /// The input coordinates and the scale-aware tolerance are finite by construction.
+    pub(crate) fn within_distance(&self, a: &[f64; D], b: &[f64; D], tolerance: f64) -> bool {
+        let exact = |x| BigRational::from_float(x).expect("finite coordinate or length");
+        let mut remaining = exact(tolerance) * exact(tolerance);
+        for ((&x, &y), &period) in a.iter().zip(b).zip(self.periods()) {
+            let residual = minimum_image_delta(&(exact(x) - exact(y)), &exact(period));
+            remaining -= &residual * &residual;
+            if remaining < BigRational::ZERO {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Creates a validated toroidal domain from raw periods.
     ///
     /// # Errors
@@ -200,6 +250,17 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn insertion_representative_preserves_sub_ulp_separation_across_the_seam() {
+        let domain = ToroidalDomain::unit();
+        let tiny = -2.0_f64.powi(-60);
+        let point = Point::try_new([tiny, -130.25]).unwrap();
+        let stored = domain.insertion_representative(&point);
+        assert_eq!(stored, Point::try_new([tiny, 0.75]).unwrap());
+        assert!(domain.within_distance(stored.coords(), point.coords(), 0.0));
+        assert!(!domain.within_distance(stored.coords(), &[0.0, 0.75], 0.0));
+    }
 
     #[test]
     fn test_toroidal_domain_try_new_rejects_invalid_periods() {

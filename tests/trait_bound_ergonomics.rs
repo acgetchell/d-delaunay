@@ -67,8 +67,9 @@ fn kernel_independent_build_and_queries() {
         delaunay::vertex![1.0, 0.0; data = 2.0].unwrap(),
         delaunay::vertex![0.0, 1.0; data = 3.0].unwrap(),
     ];
-    let tds = Triangulation::<NotAKernel, f64, OpaquePayload, 2>::build_initial_simplex(&vertices)
-        .unwrap();
+    let tds =
+        delaunay::prelude::triangulation::build_initial_simplex::<f64, OpaquePayload, 2>(&vertices)
+            .unwrap();
     assert_eq!(tds.number_of_vertices(), 3);
     let _ = NotAKernelTriangulation::duplicate_detection_metrics();
     let _ = NotAKernelDelaunay::try_set_topology_guarantee;

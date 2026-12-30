@@ -752,6 +752,14 @@ fn assert_flip_and_pachner_feasibility_match<const D: usize>(
     primitive: &FlipFeasibility<D>,
     pachner: &PachnerMoveFeasibility<D>,
 ) {
+    let external = FlipFeasibility::<D>::new(
+        pachner.kind,
+        pachner.direction,
+        pachner.removed_simplices.clone(),
+        pachner.removed_face_vertices.clone(),
+        pachner.inserted_face_vertices.clone(),
+    );
+    assert_eq!(&external, primitive);
     assert_eq!(primitive.kind, pachner.kind);
     assert_eq!(primitive.direction, pachner.direction);
     assert_eq!(primitive.removed_simplices, pachner.removed_simplices);
@@ -812,10 +820,21 @@ fn assert_pachner_rejection_preserves_topology<const D: usize>(
     assert_eq!(snapshot_topology_generic(&tri), before);
     assert_valid_realized_topology(&tri, "state after Pachner feasibility rejection");
 
-    let trial = tri;
-    let attempted = trial
-        .propose_pachner(pachner_move)
-        .expect_err("Pachner proposal parsing should reject invalid request");
+    // No proposal exists after rejection. Exercise its mutating primitive directly.
+    let mut trial = tri;
+    let attempted = match pachner_move {
+        PachnerMove::K1Insert {
+            simplex_key,
+            vertex,
+        } => trial.flip_k1_insert(simplex_key, vertex),
+        PachnerMove::K1Remove { vertex_key } => trial.flip_k1_remove(vertex_key),
+        PachnerMove::K2 { facet } => trial.flip_k2(facet),
+        PachnerMove::K2Inverse { edge } => trial.flip_k2_inverse_from_edge(edge),
+        PachnerMove::K3 { ridge } => trial.flip_k3(ridge),
+        PachnerMove::K3Inverse { triangle } => trial.flip_k3_inverse_from_triangle(triangle),
+        _ => panic!("unhandled rejection fixture"),
+    }
+    .expect_err("mutating primitive must also reject the invalid request");
     assert_error(&attempted);
     assert_eq!(snapshot_topology_generic(&trial), before);
     assert_valid_realized_topology(&trial, "state after rejected Pachner attempt");

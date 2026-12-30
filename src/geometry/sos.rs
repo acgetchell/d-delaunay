@@ -46,6 +46,16 @@ use num_traits::Zero;
 // PUBLIC API
 // =============================================================================
 
+fn check_sos_orientation_dimension<const D: usize>() -> Result<(), CoordinateConversionError> {
+    if D > 6 {
+        return Err(CoordinateConversionError::UnsupportedMatrixDimension {
+            requested: D.saturating_add(1),
+            max: 7,
+        });
+    }
+    Ok(())
+}
+
 /// Compute the `SoS` orientation sign for a degenerate simplex.
 ///
 /// Given `D+1` points whose orientation determinant is exactly zero, this
@@ -107,12 +117,7 @@ use num_traits::Zero;
 pub fn sos_orientation_sign<const D: usize>(
     points: &[Point<D>],
 ) -> Result<i32, CoordinateConversionError> {
-    if D > 6 {
-        return Err(CoordinateConversionError::UnsupportedMatrixDimension {
-            requested: D.saturating_add(1),
-            max: 7,
-        });
-    }
+    check_sos_orientation_dimension::<D>()?;
     if points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: points.len(),
@@ -145,15 +150,29 @@ pub fn sos_orientation_sign<const D: usize>(
         Orientation::DEGENERATE => {}
     }
 
+    let exact: Vec<_> = points.iter().map(exact_point).collect();
+    exact_sos_orientation(&exact)
+}
+
+fn exact_point<const D: usize>(point: &Point<D>) -> [BigRational; D] {
+    point
+        .coords()
+        .map(|value| BigRational::from_float(value).expect("validated finite coordinate"))
+}
+
+/// Perturb the original exact chart without quantizing periodic coordinates.
+pub(crate) fn exact_sos_orientation<const D: usize>(
+    points: &[[BigRational; D]],
+) -> Result<i32, CoordinateConversionError> {
+    check_sos_orientation_dimension::<D>()?;
     let one = constant_polynomial(1.0)?;
     let matrix: Vec<Vec<_>> = points
         .iter()
         .enumerate()
         .map(|(row, point)| {
             let mut values: Vec<_> = point
-                .coords()
                 .iter()
-                .copied()
+                .cloned()
                 .enumerate()
                 .map(|(column, value)| coordinate_polynomial(value, row * D + column))
                 .collect::<Result<_, _>>()?;
@@ -168,6 +187,16 @@ pub fn sos_orientation_sign<const D: usize>(
             reason: DegenerateSimplexReason::VanishingSosPolynomial,
         },
     )
+}
+
+fn check_sos_insphere_dimension<const D: usize>() -> Result<(), CoordinateConversionError> {
+    if D > 6 {
+        return Err(CoordinateConversionError::UnsupportedMatrixDimension {
+            requested: D.saturating_add(2),
+            max: 8,
+        });
+    }
+    Ok(())
 }
 
 /// Compute the `SoS` in-sphere sign for a degenerate configuration.
@@ -249,12 +278,7 @@ pub fn sos_insphere_sign<const D: usize>(
     simplex: &[Point<D>],
     test: &Point<D>,
 ) -> Result<i32, CoordinateConversionError> {
-    if D > 6 {
-        return Err(CoordinateConversionError::UnsupportedMatrixDimension {
-            requested: D.saturating_add(2),
-            max: 8,
-        });
-    }
+    check_sos_insphere_dimension::<D>()?;
     if simplex.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex.len(),
@@ -291,15 +315,27 @@ pub fn sos_insphere_sign<const D: usize>(
         return Ok(i32::from(ordinary_sign.as_i8()));
     }
 
-    let points = simplex.iter().chain(core::iter::once(test));
+    let points: Vec<_> = simplex
+        .iter()
+        .chain(core::iter::once(test))
+        .map(exact_point)
+        .collect();
+    exact_sos_insphere(&points)
+}
+
+/// The last row is the query. Return the relative determinant sign.
+pub(crate) fn exact_sos_insphere<const D: usize>(
+    points: &[[BigRational; D]],
+) -> Result<i32, CoordinateConversionError> {
+    check_sos_insphere_dimension::<D>()?;
+    let points = points.iter();
     let one = constant_polynomial(1.0)?;
     let matrix: Vec<Vec<_>> = points
         .enumerate()
         .map(|(row, point)| {
             let coordinates: Vec<_> = point
-                .coords()
                 .iter()
-                .copied()
+                .cloned()
                 .enumerate()
                 .map(|(column, value)| coordinate_polynomial(value, row * D + column))
                 .collect::<Result<_, CoordinateConversionError>>()?;
@@ -369,11 +405,11 @@ fn coordinate_exponent(variable: usize) -> Result<u128, CoordinateConversionErro
 
 /// Assigns the caller's row/coordinate perturbation priority to one entry.
 fn coordinate_polynomial(
-    value: f64,
+    value: BigRational,
     variable: usize,
 ) -> Result<SparsePolynomial, CoordinateConversionError> {
     SparsePolynomial::try_from_terms([
-        (0, exact_coordinate(value)?),
+        (0, value),
         (
             coordinate_exponent(variable)?,
             BigRational::from_integer(1.into()),
@@ -386,13 +422,12 @@ fn coordinate_polynomial(
 /// Only this geometric assembly stays local; polynomial reduction and the
 /// complete determinant are owned by la-stack.
 fn squared_norm_polynomial<const D: usize>(
-    point: &Point<D>,
+    point: &[BigRational; D],
     row: usize,
 ) -> Result<SparsePolynomial, CoordinateConversionError> {
     let mut terms = Vec::with_capacity(2 * D + 1);
     let mut constant = BigRational::zero();
-    for (column, &value) in point.coords().iter().enumerate() {
-        let coefficient = exact_coordinate(value)?;
+    for (column, coefficient) in point.iter().enumerate() {
         let exponent = coordinate_exponent(row * D + column)?;
         let squared_exponent = exponent.checked_mul(2).ok_or(
             CoordinateConversionError::UnsupportedMatrixDimension {
@@ -400,7 +435,7 @@ fn squared_norm_polynomial<const D: usize>(
                 max: 48,
             },
         )?;
-        constant += &coefficient * &coefficient;
+        constant += coefficient * coefficient;
         terms.push((exponent, coefficient * BigRational::from_integer(2.into())));
         terms.push((squared_exponent, BigRational::from_integer(1.into())));
     }
@@ -661,7 +696,7 @@ mod tests {
         let mut matrix: Vec<Vec<_>> = (0..3)
             .map(|row| {
                 (0..3)
-                    .map(|col| coordinate_polynomial(1.0, row * 3 + col).unwrap())
+                    .map(|col| coordinate_polynomial(BigRational::ONE, row * 3 + col).unwrap())
                     .collect()
             })
             .collect();

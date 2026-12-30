@@ -594,10 +594,48 @@ pub enum NeighborValidationError {
     },
 }
 
+/// Edit that created a replacement patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplacementOperation {
+    /// Insert a vertex.
+    Insertion,
+    /// Remove a vertex.
+    Removal,
+}
+
+/// Failed connectivity condition on surviving replacement simplices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplacementConnectivity {
+    /// No new simplex survived in a nonempty triangulation.
+    Empty,
+    /// More than one replacement component survived.
+    Split,
+    /// No reciprocal neighbor connects the patch to the retained mesh.
+    Detached,
+}
+
 /// Errors that can occur during triangulation validation (post-construction).
 #[derive(Clone, Debug, Error, PartialEq)]
 #[non_exhaustive]
 pub enum TdsError {
+    /// A local replacement failed its connectedness check.
+    #[error(
+        "{operation:?} replacement is disconnected ({reason:?}), visited {visited} of {surviving} surviving simplices, {total} total"
+    )]
+    DisconnectedReplacement {
+        /// Edit being checked.
+        operation: ReplacementOperation,
+        /// Local condition that failed.
+        reason: ReplacementConnectivity,
+        /// Number reached from one surviving simplex.
+        visited: usize,
+        /// Number of live, distinct replacement simplices.
+        surviving: usize,
+        /// Current owner simplex count.
+        total: usize,
+    },
     /// A lifted facet cannot be represented by the periodic facet-key encoding.
     #[error("periodic facet key failed for simplex {simplex_uuid}, facet {facet_index}: {source}")]
     PeriodicFacetKey {
@@ -919,6 +957,8 @@ pub enum TdsError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TdsErrorKind {
+    /// A replacement patch failed a local connectivity check.
+    DisconnectedReplacement,
     /// A periodic facet identity could not be represented.
     PeriodicFacetKey,
     /// A vertex failed validation.
@@ -999,6 +1039,7 @@ impl From<&TdsError> for TdsErrorKind {
             TdsError::ContradictoryOrientationConstraints { .. } => {
                 Self::ContradictoryOrientationConstraints
             }
+            TdsError::DisconnectedReplacement { .. } => Self::DisconnectedReplacement,
             TdsError::InconsistentDataStructure { .. } => Self::InconsistentDataStructure,
             TdsError::Geometric { source: _ } => Self::Geometric,
             TdsError::FacetError { source: _ } => Self::FacetError,

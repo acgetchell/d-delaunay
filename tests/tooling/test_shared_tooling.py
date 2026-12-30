@@ -21,7 +21,10 @@ from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import run_command as run_safe_command
 from research_repo_tools.toolchain_config import shared_rust_channel
 
+import notebook_utils
 import notebook_validation_rendering as validation_rendering
+
+from .fixture_png import fixture_png
 
 if TYPE_CHECKING:
     import subprocess
@@ -32,16 +35,25 @@ UPDATE_PREFIX = ["run", "--locked", "--only-group", "tooling", "--inexact", "res
 FIXTURE_MANIFEST = "tests/fixtures/checkpoint_no_float_roundtrip/Cargo.toml"
 
 
-def write_stub(directory: Path, name: str, source: str) -> None:
+@pytest.fixture(autouse=True)
+def fixture_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let cmd expand the interpreter once, independently of the launcher's encoding."""
+    monkeypatch.setenv("DELAUNAY_FIXTURE_PYTHON", sys.executable)
+
+
+def write_stub(directory: Path, name: str, mode: str, **settings: str | bool | int) -> None:
     """Make a portable executable backed by this test environment's interpreter."""
     program = directory / f"{name}_stub.py"
-    program.write_text(source, encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("fixture_commands.py"), program)
+    program.with_suffix(".json").write_text(json.dumps({"mode": mode, **settings}), encoding="utf-8")
     executable = directory / name
     content = f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(program.as_posix())} "$@"\n'
     executable.write_text(content, encoding="utf-8", newline="\n")
     executable.chmod(0o755)
     if os.name == "nt":
-        (directory / f"{name}.cmd").write_text(f'@echo off\n"{sys.executable}" "{program}" %*\n', encoding="utf-8")
+        (directory / f"{name}.cmd").write_text(
+            f'@echo off\nsetlocal DisableDelayedExpansion\n"%DELAUNAY_FIXTURE_PYTHON%" "%~dp0{name}_stub.py" %*\n', encoding="utf-8"
+        )
 
 
 def test_published_pin_configuration_and_inventory() -> None:
@@ -111,15 +123,7 @@ def recording_recipes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     fixture.with_name("Cargo.lock").write_bytes((ROOT / FIXTURE_MANIFEST).with_name("Cargo.lock").read_bytes())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    write_stub(
-        bin_dir,
-        "uv",
-        "import json, os, sys\nfrom pathlib import Path\n"
-        "log = Path('calls.jsonl')\n"
-        "with log.open('a', encoding='utf-8') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "with Path('profiles.txt').open('a', encoding='utf-8') as stream: print(os.environ.get('CARGO_BUILD_PROFILE', ''), file=stream)\n"
-        "sys.exit(23 if len(log.read_text(encoding='utf-8').splitlines()) == int(os.environ.get('FAIL_STEP', '0')) else 0)\n",
-    )
+    write_stub(bin_dir, "uv", "update")
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
     monkeypatch.delenv("FAIL_STEP", raising=False)
     return tmp_path
@@ -273,22 +277,41 @@ def test_interrupted_release_reuses_the_checkpoint_and_report_inputs(recording_r
     ]
 
 
+@pytest.mark.parametrize("override", ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])
+def test_standalone_notebook_cli_build_matches_lookup(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
+    root = recording_recipes
+    for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "DELAUNAY_BINARY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(override, "alternate build")
+    result, calls = invoke_recipe(root, "notebook-cli")
+    assert result.returncode == 0, result.stderr
+    command = next(call for call in calls if "cargo" in call and "build" in call)
+    target = command[command.index("--target-dir") + 1] if "--target-dir" in command else os.environ[override]
+    binary = root / target / command[command.index("--profile") + 1] / ("delaunay.exe" if os.name == "nt" else "delaunay")
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    assert notebook_utils.delaunay_command_prefix(root, require_built_binary=True) == [str(binary)]
+
+
+@pytest.mark.parametrize("recipe", ["validation-doc-figures", "validation-doc-figures-check", "spherical-readme-hero"])
+def test_notebook_cli_pins_its_output_directory(recording_recipes: Path, monkeypatch: pytest.MonkeyPatch, recipe: str) -> None:
+    root = recording_recipes
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(root / "alternate build"))
+    result, calls = invoke_recipe(root, recipe)
+    assert result.returncode == 0, result.stderr
+    command = next(call for call in calls if "cargo" in call and "build" in call)
+    assert command[command.index("--target-dir") + 1] == "target"
+    assert command[command.index("--profile") + 1] == "perf"
+
+
 def test_figure_check_requires_new_renders(recording_recipes: Path) -> None:
     """A successful notebook command can skip its render cell."""
     root = recording_recipes
     for directory in (root / "docs/assets/validation", root / "target/notebooks/01_validation/validation_figures"):
         directory.mkdir(parents=True)
         for name in validation_rendering.EXPECTED_VALIDATION_FIGURE_NAMES:
-            (directory / name).write_bytes(validation_rendering.PNG_SIGNATURE + name.encode())
-    write_stub(
-        root / "bin",
-        "uv",
-        "import sys\n"
-        f"sys.path.insert(0, {str(Path(validation_rendering.__file__).parent)!r})\n"
-        "import notebook_validation_rendering as rendering\n"
-        "if 'notebook_validation_rendering' in sys.argv:\n"
-        "    sys.exit(rendering.main(sys.argv[sys.argv.index('notebook_validation_rendering') + 1:]))\n",
-    )
+            (directory / name).write_bytes(fixture_png(name.encode()))
+    write_stub(root / "bin", "uv", "render", source=str(Path(validation_rendering.__file__).parent))
     result, _ = invoke_recipe(root, "validation-doc-figures-check")
     assert result.returncode == 1
     assert "unable to compare validation figures" in result.stderr
@@ -300,30 +323,11 @@ def test_figure_check_ignores_ambient_publish_destination(recording_recipes: Pat
     root = recording_recipes
     tracked = root / "docs/assets/validation"
     tracked.mkdir(parents=True)
-    expected = {name: validation_rendering.PNG_SIGNATURE + name.encode() for name in validation_rendering.EXPECTED_VALIDATION_FIGURE_NAMES}
+    expected = {name: fixture_png(name.encode()) for name in validation_rendering.EXPECTED_VALIDATION_FIGURE_NAMES}
     for name, content in expected.items():
         (tracked / name).write_bytes(content)
     monkeypatch.setenv("DELAUNAY_VALIDATION_DOC_FIGURE_DIR", "docs/assets/validation")
-    write_stub(
-        root / "bin",
-        "uv",
-        "import os, shutil, sys\nfrom pathlib import Path\n"
-        f"sys.path.insert(0, {str(Path(validation_rendering.__file__).parent)!r})\n"
-        "import notebook_validation_rendering as rendering\n"
-        "if 'execute' in sys.argv:\n"
-        "    generated = Path('target/notebooks/01_validation/validation_figures')\n"
-        "    generated.mkdir(parents=True)\n"
-        "    for name in rendering.EXPECTED_VALIDATION_FIGURE_NAMES:\n"
-        "        shutil.copyfile(Path('docs/assets/validation') / name, generated / name)\n"
-        f"    if {stale!r}:\n"
-        "        (generated / rendering.EXPECTED_VALIDATION_FIGURE_NAMES[0]).write_bytes(rendering.PNG_SIGNATURE + b'new figure')\n"
-        "    destination = os.environ.get('DELAUNAY_VALIDATION_DOC_FIGURE_DIR')\n"
-        "    Path('publish-switch.txt').write_text(destination or '', encoding='utf-8')\n"
-        "    if destination:\n"
-        "        rendering.publish_validation_figure_set(generated, Path(destination))\n"
-        "elif 'notebook_validation_rendering' in sys.argv:\n"
-        "    sys.exit(rendering.main(sys.argv[sys.argv.index('notebook_validation_rendering') + 1:]))\n",
-    )
+    write_stub(root / "bin", "uv", "render", source=str(Path(validation_rendering.__file__).parent), stale=stale)
 
     result, _ = invoke_recipe(root, "validation-doc-figures-check")
 
@@ -436,34 +440,14 @@ def test_installed_review_discovers_consumer_instructions_and_propagates_failure
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, base: str | None, status: int
 ) -> None:
     """Exercise the installed shared implementation without GitHub or CodeRabbit."""
+    tmp_path = tmp_path / "tools café %USERNAME%"
+    tmp_path.mkdir()
     git_log = tmp_path / "git.jsonl"
     monkeypatch.setenv("GIT_LOG", str(git_log))
-    write_stub(
-        tmp_path,
-        "git",
-        "import json, os, sys\nfrom pathlib import Path\n"
-        "with Path(os.environ['GIT_LOG']).open('a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "if 'ls-remote' in sys.argv:\n"
-        "    print('a' * 40 + '\\trefs/heads/main')\n"
-        "elif '--show-toplevel' in sys.argv:\n"
-        "    sys.stdout.buffer.write(os.fsencode(os.getcwd()) + b'\\n')\n"
-        "elif '--verify' in sys.argv or 'merge-base' in sys.argv:\n"
-        "    print('a' * 40)\n",
-    )
+    write_stub(tmp_path, "git", "git")
     log = tmp_path / "review.json"
     monkeypatch.setenv("REVIEW_LOG", str(log))
-    write_stub(
-        tmp_path,
-        "coderabbit",
-        "import json, os, sys\nfrom pathlib import Path\n"
-        "if sys.argv[1:] == ['--version']:\n"
-        "    print('0.7.7')\n"
-        "    sys.exit(0)\n"
-        "Path(os.environ['REVIEW_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
-        f"if {status} == 0:\n"
-        "    print(json.dumps({'type': 'complete', 'status': 'review_completed', 'findings': 0, 'reviewedFiles': ['AGENTS.md']}))\n"
-        f"sys.exit({status})\n",
-    )
+    write_stub(tmp_path, "coderabbit", "review", status=status)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     options = ["--base", base] if base is not None else []
     assert main(["--root", str(ROOT), "review", scope, *options]) == status
@@ -520,24 +504,8 @@ def test_branch_review_of_verified_payload_keeps_its_report_in_scope(tmp_path: P
     git("--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", raw)
     git("diff", "--cached", "--quiet", prepared_tree, "--", ".", f":(top,exclude,literal){raw}")
     assert git("diff", "--cached", "--name-only", base) == report
-    write_stub(
-        binaries,
-        "uv",
-        "import subprocess, sys\nassert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
-        "raise SystemExit(subprocess.run([sys.executable, '-I', '-m', 'research_repo_tools', *sys.argv[6:]], check=False).returncode)\n",
-    )
-    write_stub(
-        binaries,
-        "coderabbit",
-        "import json, os, sys\n"
-        "if sys.argv[1:] == ['--version']:\n    print('0.7.7')\n    sys.exit(0)\n"
-        "assert '--base=review-base' in sys.argv\n"
-        f"report = {report!r}\n"
-        "result = {'type': 'complete', 'status': 'review_completed', 'findings': 0, 'reviewedFiles': [report]}\n"
-        "if os.environ.get('SKIP_REPORT') == '1':\n"
-        "    result.update(reviewedFiles=[], unreviewedFiles=[{'path': report, 'reason': 'diff_too_large'}])\n"
-        "print(json.dumps(result))\n",
-    )
+    write_stub(binaries, "uv", "controller")
+    write_stub(binaries, "coderabbit", "coverage", report=report)
     monkeypatch.setenv("PATH", str(binaries) + os.pathsep + os.environ["PATH"])
     for skipped in (False, True):
         monkeypatch.setenv("SKIP_REPORT", "1" if skipped else "0")
@@ -677,18 +645,10 @@ def test_archive_notes_are_available_from_installed_cli(capsys: pytest.CaptureFi
 
 def test_installed_review_rejects_stale_default_before_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The actual consumer fails closed before its review stub can run."""
-    write_stub(tmp_path, "git", "import sys\nprint('a' * 40 if 'ls-remote' not in sys.argv else 'b' * 40 + '\\trefs/heads/main')\n")
+    write_stub(tmp_path, "git", "git", diverged=True)
     marker = tmp_path / "started"
     monkeypatch.setenv("REVIEW_MARKER", str(marker))
-    write_stub(
-        tmp_path,
-        "coderabbit",
-        "import os, sys\nfrom pathlib import Path\n"
-        "if sys.argv[1:] == ['--version']:\n"
-        "    print('0.7.7')\n"
-        "    sys.exit(0)\n"
-        "Path(os.environ['REVIEW_MARKER']).touch()\n",
-    )
+    write_stub(tmp_path, "coderabbit", "marker")
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     assert main(["--root", str(ROOT), "review", "branch"]) == 1
     assert "git fetch origin" in capsys.readouterr().err
@@ -707,7 +667,7 @@ def test_installed_prospective_changelog_preserves_date_and_rust_code(
         "- Preserve `Tds<f64, (), (), 3>`.\n\n```rust\nlet x: Vec<Option<f64>> = Vec::new();\n```\n\n"
         "## [0.8.2] - 1999-01-01\n\n- Previous release.\n"
     )
-    write_stub(tmp_path, "git-cliff", f"print({generated!r})\n")
+    write_stub(tmp_path, "git-cliff", "changelog", generated=generated)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     original = (tmp_path / "CHANGELOG.md").read_bytes()
     arguments = ["--root", str(tmp_path), "changelog", "generate", "--tag", "v0.9.0", "--date", "2026-10-04"]

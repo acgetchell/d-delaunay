@@ -63,6 +63,10 @@ algorithm machinery that operates on it:
 - `algorithms/flips/` - bistellar move vocabulary, mutation and orientation
   engines, validation-context construction, typed errors, queued Delaunay
   repair, and shared local topology/predicate support.
+  [`context.rs`](../../src/core/algorithms/flips/context.rs) defines flip
+  contexts, reports, and topology handles.
+  [`preparation.rs`](../../src/core/algorithms/flips/preparation.rs) builds
+  those contexts and checks proposed moves before mutation.
 - `algorithms/insertion.rs` - shared cavity topology primitives, neighbor
   wiring and repair helpers, and insertion failure types. The Levels 3–4
   insertion algorithm lives in `triangulation/insertion.rs`; this core module
@@ -179,6 +183,9 @@ coordinate model/API rather than loosening ordinary `f64` APIs.
 - `insertion.rs` - post-construction vertex insertion and repair orchestration;
   published empty owners reject bootstrap insertion, which belongs to
   `DelaunayIncrementalBuilder`.
+- `periodic_insertion.rs` - builds the star of a new image in the periodic
+  cover, cuts it against neighboring images, and returns one simplex per
+  translation orbit to the insertion transaction.
 - `deletion.rs` - post-construction vertex deletion errors and transactional
   rollback-facing API support.
 - `query.rs` - read-only `DelaunayTriangulation` accessors and traversal

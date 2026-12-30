@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Cow, FlipContextError, FlipError, FlipPredicateError, GlobalTopologyModel,
+    Cow, FastHashSet, FlipContextError, FlipError, FlipPredicateError, GlobalTopologyModel,
     GlobalTopologyModelAdapter, MAX_PRACTICAL_DIMENSION_SIZE, Point, Simplex, SimplexKey,
     SimplexKeyBuffer, SmallBuffer, Tds, VertexKey,
 };
@@ -89,7 +89,9 @@ pub(super) fn collect_simplices_around_ridge<U, V, const D: usize>(
     max_simplices: Option<usize>,
 ) -> Result<SimplexKeyBuffer, FlipError> {
     let mut queue: SimplexKeyBuffer = SimplexKeyBuffer::new();
-    let mut visited: SimplexKeyBuffer = SimplexKeyBuffer::new();
+    // The common three-cell star fits inline. Promote larger stars once
+    // while retaining discovery order in the result.
+    let mut visited: Option<FastHashSet<SimplexKey>> = None;
     let mut simplices: SimplexKeyBuffer = SimplexKeyBuffer::new();
     let mut queue_cursor = 0usize;
 
@@ -99,10 +101,15 @@ pub(super) fn collect_simplices_around_ridge<U, V, const D: usize>(
         let simplex_key = queue[queue_cursor];
         queue_cursor += 1;
 
-        if visited.contains(&simplex_key) {
+        if simplices.len() == 4 && visited.is_none() {
+            visited = Some(simplices.iter().copied().collect());
+        }
+        if visited.as_mut().map_or_else(
+            || simplices.contains(&simplex_key),
+            |seen| !seen.insert(simplex_key),
+        ) {
             continue;
         }
-        visited.push(simplex_key);
 
         let simplex = tds
             .simplex(simplex_key)
@@ -540,7 +547,7 @@ pub(super) fn removed_simplex_frame(
 mod tests {
     use super::super::*;
     use super::*;
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::geometry::kernel::AdaptiveKernel;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::vertex;
@@ -569,6 +576,35 @@ mod tests {
             );
         }
         vertices
+    }
+
+    #[test]
+    fn ridge_walk_preserves_exact_multiplicity_and_bounded_prefix() {
+        let mut tds: Tds<(), (), 3> = Tds::empty();
+        let [a, b] = [-1.0, 1.0].map(|z| {
+            tds.insert_vertex_with_mapping(vertex!([0.0, 0.0, z]).unwrap())
+                .unwrap()
+        });
+        let ring: Vec<_> = (0..64)
+            .map(|i| {
+                let angle = f64::from(i) * std::f64::consts::TAU / 64.0;
+                tds.insert_vertex_with_mapping(vertex!([angle.cos(), angle.sin(), 0.0]).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let cells: Vec<_> = (0..ring.len())
+            .map(|i| {
+                insert_plain_simplex(&mut tds, vec![a, b, ring[i], ring[(i + 1) % ring.len()]])
+            })
+            .collect();
+        tds.assign_neighbors().unwrap();
+        let ridge = [a, b].into_iter().collect();
+        let walk =
+            |limit| collect_simplices_around_ridge(&tds, cells[0], &ridge, None, limit).unwrap();
+        let all = walk(None);
+        assert_eq!(all.len(), cells.len());
+        assert!(cells.iter().all(|key| all.contains(key)));
+        assert_eq!(walk(Some(3)).as_slice(), &all[..4]);
     }
 
     #[test]
@@ -1500,6 +1536,54 @@ mod tests {
             *coord = 0.11 * idx;
         }
         coords
+    }
+
+    #[test]
+    fn periodic_strict_insphere_survives_common_translation() {
+        let delta = 2.0_f64.powi(-55);
+        for shift in [0, 1] {
+            let mut tds = Tds::<(), (), 2>::empty();
+            let [a, b, c, q] = [
+                [0., 0.],
+                [0.25, 0.],
+                [0., 0.25],
+                [
+                    (-3.0_f64).mul_add(delta, 0.25),
+                    2.0_f64.mul_add(delta, 0.25),
+                ],
+            ]
+            .map(|coords| {
+                tds.insert_vertex_with_mapping(vertex!(coords).unwrap())
+                    .unwrap()
+            });
+            let sources = [vec![a, b, c], vec![q, c, b]].map(|vertices| {
+                insert_periodic_simplex_with_offsets(&mut tds, vertices, vec![[shift, 0]; 3])
+            });
+            let config = RepairAttemptConfig {
+                attempt: 0,
+                queue_order: RepairQueueOrder::Fifo,
+                max_flips_override: None,
+            };
+            // q.x(q.x-1/4) + q.y(q.y-1/4) = -delta/4 + 13 delta² < 0.
+            for (first, second) in [(0, 1), (1, 0)] {
+                assert!(
+                    delaunay_violation_k2_for_facet(
+                        &tds,
+                        &AdaptiveKernel::<f64>::new(),
+                        &toroidal_model(),
+                        &[b, c],
+                        [a, q][first],
+                        [a, q][second],
+                        &[sources[first], sources[second]],
+                        Some(sources[first]),
+                        &config,
+                        &mut RepairDiagnostics::default(),
+                    )
+                    .unwrap(),
+                    "missed strict violation in chart {shift}"
+                );
+            }
+        }
     }
 
     fn periodic_inverse_k2_fixture<const D: usize>() -> (

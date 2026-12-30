@@ -16,8 +16,9 @@
 //! Orientation uses a determinant error bound through D = 4, followed by an
 //! exact integer determinant (direct expansion through matrix order 4, then
 //! Bareiss elimination); D = 5–6 goes directly to exact orientation. In-sphere
-//! uses query-relative outward-rounded intervals through D = 6, followed by an
-//! exact rational determinant.
+//! uses outward-rounded intervals through D = 6, followed by an exact
+//! rational determinant. Both stages subtract the first simplex vertex
+//! from the other vertices and the query. The query supplies the final row.
 //! Non-finite or unrepresentable intermediates return typed errors.
 //!
 //! Well-separated inputs can pass the in-sphere interval filter even in 5D.

@@ -87,8 +87,8 @@
 use crate::construction::{
     ConstructionOptions, ConstructionStatistics, DelaunayConstructionFailure,
     DelaunayConstructionRepairPhase, DelaunayTriangulationConstructionError,
-    DelaunayTriangulationConstructionErrorWithStatistics, InitialSimplexStrategy,
-    InsertionOrderStrategy, RetryPolicy, duration_nanos_saturating,
+    DelaunayTriangulationConstructionErrorWithStatistics, FinalDelaunayValidationContext,
+    InitialSimplexStrategy, InsertionOrderStrategy, RetryPolicy, duration_nanos_saturating,
 };
 use crate::core::algorithms::flips::{DelaunayRepairError, repair_delaunay_with_flips_k2_k3};
 use crate::core::algorithms::insertion::InsertionError;
@@ -117,7 +117,7 @@ use crate::topology::traits::topological_space::{
 use crate::triangulation::Triangulation;
 use crate::triangulation::builder::{TriangulationBuilder, TriangulationBuilderError};
 use crate::triangulation::construction::{
-    FinalDelaunayValidationContext, FinalTopologyValidationContext, TriangulationConstructionError,
+    FinalTopologyValidationContext, TriangulationConstructionError,
 };
 use crate::triangulation::realization::TriangulationRealizationValidationError;
 use crate::triangulation::validation::{
@@ -386,8 +386,60 @@ impl<const D: usize> ClosedPeriodicSelectionDfs<'_, D> {
         facet_incidences: &mut FastHashMap<PeriodicFacetKey, [u8; 2]>,
         covered_vertex_counts: &mut FastHashMap<VertexKey, usize>,
     ) -> bool {
+        // Each heap frame owns the untried siblings of one chosen candidate.
+        // A node budget bounds work, but cannot safely bound call-stack use.
+        let mut path = Vec::<(usize, std::vec::IntoIter<usize>)>::new();
+        loop {
+            let mut siblings =
+                match self.branches(selected, facet_incidences, covered_vertex_counts.len()) {
+                    Some(choices) if choices.is_empty() => return true,
+                    choices => choices.unwrap_or_default().into_iter(),
+                };
+            let candidate_index = loop {
+                if let Some(next) = siblings.next() {
+                    break next;
+                }
+                let Some((candidate_index, remaining)) = path.pop() else {
+                    return false;
+                };
+                for &(vertex_key, _) in &self.candidates[candidate_index].1 {
+                    if let Some(count) = covered_vertex_counts.get_mut(&vertex_key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            covered_vertex_counts.remove(&vertex_key);
+                        }
+                    }
+                }
+                update_periodic_facet_incidences(
+                    &self.candidates[candidate_index].2,
+                    facet_incidences,
+                    false,
+                );
+                selected[candidate_index] = false;
+                siblings = remaining;
+            };
+            path.push((candidate_index, siblings));
+            selected[candidate_index] = true;
+            update_periodic_facet_incidences(
+                &self.candidates[candidate_index].2,
+                facet_incidences,
+                true,
+            );
+            for &(vertex_key, _) in &self.candidates[candidate_index].1 {
+                *covered_vertex_counts.entry(vertex_key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// None prunes this node, an empty list is a complete component.
+    fn branches(
+        &mut self,
+        selected: &[bool],
+        facet_incidences: &FastHashMap<PeriodicFacetKey, [u8; 2]>,
+        covered_vertices: usize,
+    ) -> Option<Vec<usize>> {
         if self.nodes >= self.node_limit {
-            return false;
+            return None;
         }
         self.nodes = self.nodes.saturating_add(1);
 
@@ -399,16 +451,14 @@ impl<const D: usize> ClosedPeriodicSelectionDfs<'_, D> {
             .collect();
         unmatched_facets.sort_unstable();
         if unmatched_facets.is_empty() {
-            return covered_vertex_counts.len() == self.target_vertex_count;
+            return (covered_vertices == self.target_vertex_count).then(Vec::new);
         }
 
         let mut branch_candidates: Option<Vec<usize>> = None;
         for facet_key in unmatched_facets {
             let incidence = facet_incidences.get(&facet_key).copied().unwrap_or([0; 2]);
             let missing_side = usize::from(incidence[0] > 0);
-            let Some(candidates_by_side) = self.candidates_by_facet_side.get(&facet_key) else {
-                return false;
-            };
+            let candidates_by_side = self.candidates_by_facet_side.get(&facet_key)?;
             let viable: Vec<usize> = candidates_by_side[missing_side]
                 .iter()
                 .copied()
@@ -421,7 +471,7 @@ impl<const D: usize> ClosedPeriodicSelectionDfs<'_, D> {
                 })
                 .collect();
             if viable.is_empty() {
-                return false;
+                return None;
             }
             if branch_candidates
                 .as_ref()
@@ -431,40 +481,7 @@ impl<const D: usize> ClosedPeriodicSelectionDfs<'_, D> {
             }
         }
 
-        let Some(branch_candidates) = branch_candidates else {
-            return false;
-        };
-        for candidate_index in branch_candidates {
-            selected[candidate_index] = true;
-            update_periodic_facet_incidences(
-                &self.candidates[candidate_index].2,
-                facet_incidences,
-                true,
-            );
-            for &(vertex_key, _) in &self.candidates[candidate_index].1 {
-                *covered_vertex_counts.entry(vertex_key).or_insert(0) += 1;
-            }
-
-            if self.search(selected, facet_incidences, covered_vertex_counts) {
-                return true;
-            }
-
-            for &(vertex_key, _) in &self.candidates[candidate_index].1 {
-                if let Some(count) = covered_vertex_counts.get_mut(&vertex_key) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        covered_vertex_counts.remove(&vertex_key);
-                    }
-                }
-            }
-            update_periodic_facet_incidences(
-                &self.candidates[candidate_index].2,
-                facet_incidences,
-                false,
-            );
-            selected[candidate_index] = false;
-        }
-        false
+        branch_candidates
     }
 }
 
@@ -550,9 +567,6 @@ fn sort_candidates_by_rarity_and_domain(
 }
 
 /// DFS state for bounded face-subset search in [`search_closed_2d_selection`].
-///
-/// Encapsulates the immutable search parameters and mutable traversal state so
-/// the recursive [`search`](Self::search) method takes only `pos` and `chosen`.
 struct ClosedSelectionDfs<'a> {
     target_faces: usize,
     target_vertex_count: usize,
@@ -567,59 +581,50 @@ struct ClosedSelectionDfs<'a> {
 }
 
 impl ClosedSelectionDfs<'_> {
-    fn search(&mut self, pos: usize, chosen: usize) -> bool {
-        if chosen == self.target_faces {
-            return self
-                .edge_incidences
-                .iter()
-                .all(|&incidence| incidence == [0, 0] || incidence == [1, 1])
-                && self.covered_vertex_counts.len() == self.target_vertex_count
-                && self.selected_faces_are_connected();
-        }
-        if pos == self.order.len() {
-            return false;
-        }
-        if chosen + (self.order.len() - pos) < self.target_faces {
-            return false;
-        }
-        if self.nodes >= self.node_limit {
-            return false;
-        }
-        self.nodes = self.nodes.saturating_add(1);
+    fn search(&mut self) -> bool {
+        let mut path = Vec::new();
+        let mut pos = 0;
+        loop {
+            if path.len() == self.target_faces {
+                if self
+                    .edge_incidences
+                    .iter()
+                    .all(|&pair| pair == [0, 0] || pair == [1, 1])
+                    && self.covered_vertex_counts.len() == self.target_vertex_count
+                    && self.selected_faces_are_connected()
+                {
+                    return true;
+                }
+            } else if self.nodes < self.node_limit
+                && self.target_faces - path.len() <= self.order.len() - pos
+            {
+                self.nodes += 1;
+                let idx = self.order[pos];
+                let edges = self.candidate_edges[idx];
 
-        // Capacity-based prune: each additional face consumes 3 remaining edge incidences.
-        let remaining_capacity: usize = self
-            .edge_incidences
-            .iter()
-            .map(|incidence| {
-                usize::from(1_u8.saturating_sub(incidence[0]))
-                    + usize::from(1_u8.saturating_sub(incidence[1]))
-            })
-            .sum();
-        if chosen + (remaining_capacity / 3) < self.target_faces {
-            return false;
-        }
+                let can_add = edges.iter().enumerate().all(|(position, &(edge, side))| {
+                    self.edge_incidences[edge][usize::from(side)] == 0
+                        && !edges[..position].contains(&(edge, side))
+                });
+                if can_add {
+                    self.selected[idx] = true;
+                    for (edge, side) in edges {
+                        self.edge_incidences[edge][usize::from(side)] += 1;
+                    }
+                    for &vertex_key in &self.candidate_vertices[idx] {
+                        *self.covered_vertex_counts.entry(vertex_key).or_insert(0) += 1;
+                    }
 
-        let idx = self.order[pos];
-        let edges = self.candidate_edges[idx];
-
-        let can_add = edges.iter().enumerate().all(|(position, &(edge, side))| {
-            self.edge_incidences[edge][usize::from(side)] == 0
-                && !edges[..position].contains(&(edge, side))
-        });
-        if can_add {
-            self.selected[idx] = true;
-            for (edge, side) in edges {
-                self.edge_incidences[edge][usize::from(side)] += 1;
-            }
-            for &vertex_key in &self.candidate_vertices[idx] {
-                *self.covered_vertex_counts.entry(vertex_key).or_insert(0) += 1;
+                    path.push(pos);
+                }
+                pos += 1;
+                continue;
             }
 
-            if self.search(pos + 1, chosen + 1) {
-                return true;
-            }
-
+            // Exclude the last included candidate, undoing all its incidences.
+            let Some(last) = path.pop() else { return false };
+            let idx = self.order[last];
+            let edges = self.candidate_edges[idx];
             for &vertex_key in &self.candidate_vertices[idx] {
                 if let Some(count) = self.covered_vertex_counts.get_mut(&vertex_key) {
                     *count = count.saturating_sub(1);
@@ -632,9 +637,8 @@ impl ClosedSelectionDfs<'_> {
                 self.edge_incidences[edge][usize::from(side)] -= 1;
             }
             self.selected[idx] = false;
+            pos = last + 1;
         }
-
-        self.search(pos + 1, chosen)
     }
 
     /// Returns whether every selected face belongs to one facet-connected component.
@@ -696,7 +700,9 @@ fn search_closed_2d_selection(
     node_limit: usize,
 ) -> Option<Vec<bool>> {
     let m = candidate_edges.len();
-    if m < target_faces {
+    // Each included face consumes exactly three distinct oriented slots.
+    // The capacity bound is constant over the whole search, floor(2E / 3).
+    if m < target_faces || target_faces > edge_count - edge_count.div_ceil(3) {
         return None;
     }
 
@@ -721,7 +727,7 @@ fn search_closed_2d_selection(
         node_limit,
     };
 
-    dfs.search(0, 0).then_some(dfs.selected)
+    dfs.search().then_some(dfs.selected)
 }
 
 /// Preserves periodic-quotient TDS mutation failures as typed construction errors.
@@ -979,11 +985,10 @@ impl From<ExplicitSimplexParseError> for ExplicitConstructionError {
 /// - `D` — Spatial dimension (inferred from the vertex slice).
 /// - `V` — Simplex data type selected before construction; defaults to `()`.
 ///
-/// The simplex data type `V` defaults to `()` and can be inferred from the
-/// caller's expected return type. The builder never computes or validates
-/// payload values; attach persisted simplex data afterward with follow-on
-/// methods on [`DelaunayTriangulation`], keeping construction focused on the
-/// Levels 1–5 Delaunay validity boundary.
+/// Select a non-unit simplex payload with
+/// [`simplex_data_type::<V>()`](Self::simplex_data_type) before building.
+/// A return type annotation alone cannot change the default. Attach values
+/// with [`DelaunayTriangulation::set_simplex_data`] after construction.
 ///
 /// # Examples
 ///
@@ -1001,6 +1006,7 @@ impl From<ExplicitSimplexParseError> for ExplicitConstructionError {
 /// ];
 ///
 /// let dt = DelaunayTriangulationBuilder::new(&vertices)
+///     .simplex_data_type::<usize>()
 ///     .topology_guarantee(TopologyGuarantee::Pseudomanifold)
 ///     .construction_options(ConstructionOptions::default())
 ///     .build()?;
@@ -1704,6 +1710,13 @@ where
 
     /// Builds the triangulation using [`AdaptiveKernel<f64>`](crate::geometry::kernel::AdaptiveKernel).
     ///
+    /// Euclidean batch insertion can retry a failed point with numerically
+    /// perturbed coordinates and retain its original UUID. This changes the
+    /// stored point. Simulation of Simplicity only breaks predicate ties.
+    /// For exact input fidelity, use [`Self::build_with_statistics`], inspect
+    /// [`ConstructionStatistics::used_perturbation`] and skipped counts, and
+    /// compare the stored coordinates against the input by UUID.
+    ///
     /// This is the most common build path. Simplex data type `V` is inferred or
     /// specified at the call site; it is independent of the vertex data type `U`.
     /// Delaunay-returning terminals always certify Level 5. Use
@@ -1813,6 +1826,12 @@ where
 
     /// Builds a Levels 1–4 [`Triangulation`] and returns aggregate construction
     /// statistics.
+    ///
+    /// Euclidean batch insertion collects retry and skip counts. For explicit
+    /// simplices and periodic image construction, only the final vertex count
+    /// (`inserted`) and total timing are populated. Periodic construction can retain
+    /// a UUID while changing its coordinates. Check stored points by UUID when
+    /// exact input fidelity matters.
     ///
     /// # Errors
     ///
@@ -1961,6 +1980,9 @@ where
     /// [`ConstructionStatistics::inserted`] and total construction timing in
     /// [`crate::diagnostics::ConstructionTelemetry::construction_total_nanos`],
     /// while per-insertion telemetry stays at its default values.
+    /// On the Euclidean batch path, check [`ConstructionStatistics::used_perturbation`]
+    /// and compare points by UUID when coordinate fidelity matters. A numerical
+    /// retry may store a displaced point. Symbolic tie-breaking leaves it unchanged.
     ///
     /// # Errors
     ///
@@ -2022,6 +2044,9 @@ where
     }
 
     /// Builds the triangulation using a caller-supplied kernel.
+    ///
+    /// The Euclidean batch retry and coordinate-fidelity caveats of [`Self::build`]
+    /// apply to every kernel.
     ///
     /// [`build()`](Self::build) already defaults to [`AdaptiveKernel`], so this method is
     /// only needed when you want a different kernel (e.g.
@@ -2143,7 +2168,7 @@ where
                 let dt = DelaunayRefinementBuilder::new(triangulation)
                     .build()
                     .map_err(
-                        |failure| TriangulationConstructionError::FinalDelaunayValidation {
+                        |failure| DelaunayConstructionFailure::FinalDelaunayValidation {
                             context: FinalDelaunayValidationContext::PeriodicQuotientDelaunay,
                             source: failure.into_reason(),
                         },
@@ -2173,6 +2198,9 @@ where
     /// [`ConstructionStatistics::inserted`] and total construction timing in
     /// [`crate::diagnostics::ConstructionTelemetry::construction_total_nanos`],
     /// while per-insertion telemetry stays at its default values.
+    /// On the Euclidean batch path, check [`ConstructionStatistics::used_perturbation`]
+    /// and compare points by UUID when coordinate fidelity matters. A numerical
+    /// retry may store a displaced point. Symbolic tie-breaking leaves it unchanged.
     ///
     /// # Errors
     ///
@@ -2275,6 +2303,12 @@ where
 
     /// Builds a Levels 1–4 [`Triangulation`] with a caller-supplied kernel and
     /// returns aggregate construction statistics.
+    ///
+    /// Euclidean batch insertion collects retry and skip counts. For explicit
+    /// simplices and periodic image construction, only the final vertex count
+    /// (`inserted`) and total timing are populated. Periodic construction can retain
+    /// a UUID while changing its coordinates. Check stored points by UUID when
+    /// exact input fidelity matters.
     ///
     /// # Errors
     ///
@@ -3272,34 +3306,8 @@ where
                     update_periodic_facet_incidences(candidate_facets, &mut facet_incidences, true);
                 }
 
-                // Pass 2: only add simplices that strictly reduce boundary facets (count == 1).
-                let mut improved = true;
-                while improved {
-                    improved = false;
-                    for idx in order.iter().copied() {
-                        if selected[idx] {
-                            continue;
-                        }
-                        let candidate_facets = &candidates[idx].2;
-                        if !periodic_candidate_can_be_added(candidate_facets, &facet_incidences) {
-                            continue;
-                        }
-
-                        let boundary_delta =
-                            periodic_boundary_delta(candidate_facets, &facet_incidences, true);
-
-                        if boundary_delta < 0 {
-                            selected[idx] = true;
-                            update_periodic_facet_incidences(
-                                candidate_facets,
-                                &mut facet_incidences,
-                                true,
-                            );
-                            improved = true;
-                        }
-                    }
-                }
-                // Pass 3: local refinement with both add and remove moves.
+                // Rejected candidates stay blocked as incidences only grow.
+                // A removal during refinement can make an addition possible.
                 // This escapes add-only local minima in D>2 where closure requires swaps.
                 loop {
                     let mut best_move: Option<(bool, usize, i32)> = None;
@@ -4262,6 +4270,30 @@ mod tests {
     }
 
     #[test]
+    fn periodic_build_statistics_do_not_certify_unchanged_coordinates() {
+        let vertices = periodic_fixture_vertices_t2();
+        let (tri, stats) = DelaunayTriangulationBuilder::new(&vertices)
+            .try_toroidal([1.0, 1.0])
+            .unwrap()
+            .construction_options(deterministic_periodic_options())
+            .build_triangulation_with_kernel_and_statistics(&RobustKernel::new())
+            .unwrap();
+        assert_eq!(stats.inserted, vertices.len());
+        assert_eq!(stats.total_attempts, 0);
+        let mut changed = false;
+        for input in &vertices {
+            let stored = tri
+                .vertices()
+                .find_map(|(_, vertex)| (vertex.uuid() == input.uuid()).then_some(vertex))
+                .unwrap();
+            changed |= stored.point().coords().map(f64::to_bits)
+                != input.point().coords().map(f64::to_bits);
+        }
+        assert!(changed, "periodic construction should perturb this fixture");
+        tri.validate_realization().unwrap();
+    }
+
+    #[test]
     fn test_builder_toroidal_t2_smoke() {
         let vertices = periodic_fixture_vertices_t2();
         let n = vertices.len();
@@ -4620,6 +4652,72 @@ mod tests {
             best_connected_periodic_component(&vec![true; candidates.len()], &candidates),
             vec![false, false, false, false, false, false, true, true]
         );
+    }
+
+    fn check_deep_periodic_search(check: fn()) {
+        // A stack overflow aborts the process. Isolate it from other lib tests.
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var("DELAUNAY_TEST_STACK_CHILD").as_deref() == Ok(name) {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(check)
+                .unwrap()
+                .join()
+                .unwrap();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("DELAUNAY_TEST_STACK_CHILD", name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn deep_periodic_selection_2d() {
+        check_deep_periodic_search(|| {
+            const N: usize = 2048;
+            let a = VertexKey::from(slotmap::KeyData::from_ffi(1));
+            let edges: Vec<_> = (0..N)
+                .map(|i| [(i, false), ((i + N - 1) % N, true), (N + i / 2, i % 2 == 1)])
+                .collect();
+            let vertices = vec![vec![a; 3]; N];
+            let domain = vec![true; N];
+            let search = |budget| {
+                search_closed_2d_selection(&edges, &vertices, &domain, N, 1, N + N / 2, budget)
+            };
+            assert_eq!(search(N), Some(vec![true; N]));
+            assert_eq!(search(N - 1), None);
+        });
+    }
+
+    #[test]
+    fn deep_periodic_selection_3d() {
+        check_deep_periodic_search(|| {
+            const N: usize = 2048;
+            let a = VertexKey::from(slotmap::KeyData::from_ffi(1));
+            let candidates: Vec<_> = (0..u64::try_from(N).unwrap())
+                .map(|i| {
+                    let n = u64::try_from(N).unwrap();
+                    let prev = (i + n - 1) % n;
+                    periodic_selection_candidate(
+                        &[(a, [0; 3]); 4],
+                        &[(i, false), (prev, true), (n + i, false), (n + prev, true)],
+                        true,
+                    )
+                })
+                .collect();
+            let search =
+                |budget| search_closed_connected_periodic_selection(&candidates, 1, budget);
+            assert_eq!(search(N), Some(vec![true; N]));
+            assert_eq!(search(N - 1), None);
+        });
     }
 
     #[test]

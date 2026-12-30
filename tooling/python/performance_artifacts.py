@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field as dataclass_field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
@@ -611,12 +612,31 @@ class PerformanceBundle:
                 msg = f"duplicate benchmark_id: {row.benchmark_id!r}"
                 raise ValueError(msg)
             keys.add(row.benchmark_id)
+            self._validate_timing_ownership(row)
             if row.coverage_status == "comparable" and comparison_blockers:
                 msg = "comparable row is not supported by compatible measurement provenance"
                 raise ValueError(msg)
         if self.measurements:
             _validate_measurements(self)
             object.__setattr__(self, "measurements", tuple(sorted(self.measurements, key=lambda item: item[0])))
+
+    def _validate_timing_ownership(self, row: PerformanceRow) -> None:
+        """A timing requires completion by its own revision, including across target changes."""
+        owner = _benchmark_target(row.group)
+        if owner is None or self.context.suite != "release-signal":
+            return
+        context = self.context
+        for side, timing, completed, commands, toolchain in (
+            ("current", row.current, context.current_completed_targets, context.current_commands, context.current_toolchain),
+            ("baseline", row.baseline, context.baseline_completed_targets, context.baseline_commands, context.baseline_toolchain),
+        ):
+            # Unversioned archives recorded neither commands nor target completion.
+            # Their limited provenance allows absolute timings only.
+            if context.measurement_mode == "github-assets" and not completed and not commands and toolchain.limitation:
+                continue
+            if timing is not None and owner not in completed:
+                msg = f"{side} timing for {row.benchmark_id!r} requires completed target {owner!r}"
+                raise ValueError(msg)
 
     @property
     def sorted_rows(self) -> tuple[PerformanceRow, ...]:
@@ -684,7 +704,11 @@ def _paths_alias(first: Path, second: Path) -> bool:
     """Return whether two paths resolve to the same filesystem target."""
     if first.exists() and second.exists() and first.samefile(second):
         return True
-    return first.resolve(strict=False) == second.resolve(strict=False)
+    # Prospective output names must also be distinct on case-insensitive
+    # and normalizing volumes, even before either file exists.
+    return (
+        unicodedata.normalize("NFC", str(first.resolve(strict=False))).casefold() == unicodedata.normalize("NFC", str(second.resolve(strict=False))).casefold()
+    )
 
 
 def ensure_distinct_paths(paths: Mapping[str, Path]) -> None:
@@ -718,6 +742,13 @@ def _validate_measurement_toolchain(metadata: Mapping[str, str], toolchain: Tool
     except ValueError as error:
         msg = "retained measurement rustc must be a JSON-encoded compiler identity"
         raise ValueError(msg) from error
+    # Older evidence can omit these bindings. Never ignore a recorded digest.
+    for key, expected in (
+        ("delaunay.measurement-plan-sha256", toolchain.measurement_plan_sha256),
+        ("delaunay.configuration-sha256", toolchain.configuration_sha256),
+    ):
+        if key in metadata and metadata[key] != expected:
+            raise ValueError(f"retained measurement {key} does not match report toolchain")
     if metadata.get("delaunay.cargo-profile", toolchain.cargo_profile) != toolchain.cargo_profile:
         msg = "retained measurement Cargo profile does not match report toolchain"
         raise ValueError(msg)

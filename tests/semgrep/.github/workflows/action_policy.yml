@@ -112,6 +112,29 @@ jobs:
         # ok: delaunay.github-actions.uv-run-locked-in-workflows
         run: uv run --locked benchmark-utils compare
 
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run pytest
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --locked pytest
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --group dev --locked pytest
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --group=dev --locked pytest
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run -- --locked
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --group dev pytest --locked
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --project some\ dir --locked python script.py
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --project=some\ dir --locked python script.py
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --project "some dir" --locked python script.py
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --project a\ --locked python script.py
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      - run: uv run --project=a\ --locked python script.py
+
       - name: Locked uv run in a block
         run: |
           # ok: delaunay.github-actions.uv-run-locked-in-workflows

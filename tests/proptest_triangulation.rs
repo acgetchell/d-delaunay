@@ -37,6 +37,9 @@
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_tracing.rs"]
+mod proptest_tracing;
+use proptest_tracing::{init_tracing, report_cases};
 
 use ::uuid::Uuid;
 use delaunay::prelude::construction::{
@@ -739,7 +742,7 @@ macro_rules! test_quality_properties {
                             )?;
                 }
 
-                /// Property: Both metrics detect degeneracy consistently
+                /// Property: Each metric respects its own dimensionally correct cutoff
                 $(#[$attr])*
                 #[test]
                 fn [<prop_degeneracy_consistency_ $dim d>](
@@ -755,36 +758,47 @@ macro_rules! test_quality_properties {
                             "{}D degeneracy-consistency fixture construction failed: {error:?}",
                             $dim,
                         )))?;
-                        let tri = dt.as_triangulation();
-                        for (simplex_key, _) in dt.simplices() {
-                            let rr_result = radius_ratio(tri, simplex_key);
-                            let nv_result = normalized_volume(tri, simplex_key);
-
-                            // Both metrics should agree on degeneracy
-                            // If one fails with DegenerateSimplex, both should fail
-                            match (rr_result, nv_result) {
-                                (Ok(_), Ok(_)) => (),  // Both succeed - OK
-                                (Err(rr_err), Err(nv_err)) => {
-                                    // Both fail - verify they're both degeneracy errors or both other errors
-                                    let rr_is_degen = matches!(rr_err, QualityError::DegenerateSimplex { .. });
-                                    let nv_is_degen = matches!(nv_err, QualityError::DegenerateSimplex { .. });
-
-                                    if rr_is_degen || nv_is_degen {
-                                        prop_assert!(
-                                            rr_is_degen == nv_is_degen,
-                                            "{}D: Both metrics should detect degeneracy consistently: rr={}, nv={}",
-                                            $dim,
-                                            rr_is_degen,
-                                            nv_is_degen
-                                        );
-                                    }
-                                }
-                                (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-                                    // One succeeds, one fails - this is acceptable for numerical edge cases
-                                    // but log for investigation if it's a degeneracy disagreement
-                                }
+                    let tri = dt.as_triangulation();
+                    prop_assert!(dt.number_of_simplices() > 0);
+                    for (key, simplex) in dt.simplices() {
+                        let points: Vec<_> = simplex.vertices().iter()
+                            .map(|&v| *tri.vertex(v).unwrap().point()).collect();
+                        let mut sum = 0.0;
+                        let mut count = 0_u32;
+                        for (i, p) in points.iter().enumerate() {
+                            for q in &points[..i] {
+                                sum += p.coords().iter().zip(q.coords()).fold(
+                                    0.0_f64, |length, (x, y)| length.hypot(x-y)
+                                );
+                                count += 1;
                             }
                         }
+                        let mean = sum / f64::from(count);
+                        let epsilon = (1e-8 * mean).max(1e-12);
+                        let radius = inradius(&points).map_err(|e| TestCaseError::fail(
+                            format!("{}D {key:?} reference inradius: {e:?}", $dim)))?;
+                        let volume = simplex_volume(&points).map_err(|e| TestCaseError::fail(
+                            format!("{}D {key:?} reference volume: {e:?}", $dim)))?;
+                        let threshold = epsilon.powi($dim);
+                        let rr = radius_ratio(tri, key);
+                        let nv = normalized_volume(tri, key);
+                        let rr_ok = if radius < epsilon {
+                            matches!(rr, Err(QualityError::DegenerateSimplex {
+                                measure: QualityDegeneracyMeasure::Inradius, ..
+                            }))
+                        } else { matches!(rr, Ok(x) if x.is_finite() && x > 0.0) };
+                        prop_assert!(rr_ok, "{}D {key:?} r={radius} cutoff={epsilon} ratio={rr:?}", $dim);
+                        let nv_ok = if volume < threshold {
+                            matches!(nv, Err(QualityError::DegenerateSimplex {
+                                measure: QualityDegeneracyMeasure::Volume, ..
+                            }))
+                        } else if mean < epsilon {
+                            matches!(nv, Err(QualityError::DegenerateSimplex {
+                                measure: QualityDegeneracyMeasure::AverageEdgeLength, ..
+                            }))
+                        } else { matches!(nv, Ok(x) if x.is_finite() && x > 0.0) };
+                        prop_assert!(nv_ok, "{}D {key:?} V={volume} cutoff={threshold} normalized={nv:?}", $dim);
+                    }
                 }
 
             }
@@ -852,10 +866,10 @@ macro_rules! test_facet_topology_invariant {
                     );
                 }
 
-                /// Property: After repair, no over-shared facets remain
+                /// Property: Repeated keys cannot invent over-sharing on a valid owner
                 $(#[$attr])*
                 #[test]
-                fn [<prop_repair_fixes_all_issues_ $dim d>](
+                fn [<prop_repeated_keys_preserve_facet_degree_ $dim d>](
                     vertices in prop::collection::vec(
                         prop::array::[<uniform $dim>](finite_coordinate()).prop_map(|coords| vertex!(coords).unwrap()),
                         $min_vertices..$max_vertices
@@ -870,24 +884,11 @@ macro_rules! test_facet_topology_invariant {
                             "{}D facet-repair fixture construction failed: {error:?}",
                             $dim,
                         )))?;
-                    let mut tri = dt.into_triangulation();
-
-                    // Get all simplex keys
-                    let simplex_keys: Vec<_> = tri.simplices().map(|(k, _)| k).collect();
-
-                    // If there are any issues, repair them
-                    if let Some(repair) = tri.local_facet_repair(&simplex_keys)? {
-                        let _removed = repair.repair(usize::MAX)?;
-
-                        // After repair, re-check - should have no issues
-                        let simplex_keys_after: Vec<_> = tri.simplices().map(|(k, _)| k).collect();
-                        let issues_after = tri.has_local_facet_issues(&simplex_keys_after)?;
-                        prop_assert!(
-                            !issues_after,
-                            "{}D: After repair, over-shared facets still remain",
-                            $dim
-                        );
-                    }
+                    let tri = dt.into_triangulation();
+                    let keys: Vec<_> = tri.simplices().map(|(k, _)| k).collect();
+                    prop_assert!(!keys.is_empty());
+                    prop_assert!(!tri.has_local_facet_issues(&keys.repeat(3))?);
+                    tri.validate().map_err(|err| TestCaseError::fail(format!("{err:?}")))?;
                 }
 
                 /// Property: Empty simplex list returns no issues
@@ -951,6 +952,7 @@ macro_rules! gen_high_dim_facet_topology_smoke {
                     max_shrink_iters: 16,
                     ..with_default_cases(6)
                 };
+                init_tracing();
                 let target_cases = config.cases;
                 let mut runner = TestRunner::new(config);
                 let strategy = prop::collection::vec(
@@ -1007,30 +1009,14 @@ macro_rules! gen_high_dim_facet_topology_smoke {
                 });
 
                 let stats = stats.into_inner();
-                let generated = stats.generated.max(1);
-                let acceptance_rate_percent_x100: u128 =
-                    (stats.accepted as u128 * 10_000u128) / (generated as u128);
-                let acceptance_rate_whole = acceptance_rate_percent_x100 / 100;
-                let acceptance_rate_frac = acceptance_rate_percent_x100 % 100;
-                let print_stats =
-                    std::env::var_os("DELAUNAY_PROPTEST_REJECT_STATS").is_some() || run_result.is_err();
-
-                if print_stats {
-                    let rejected_total = stats.generated.saturating_sub(stats.accepted);
-                    tracing::warn!(
-                        "prop_high_dim_facet_topology_active_smoke_{}d stats: target_cases={target_cases} generated={} accepted={} acceptance_rate={}.{:02}% rejected_total={} too_few_unique={} construction_failures={}",
-                        $dim,
-                        stats.generated,
-                        stats.accepted,
-                        acceptance_rate_whole,
-                        acceptance_rate_frac,
-                        rejected_total,
-                        stats.rejected_too_few_unique,
-                        stats.construction_failures
-                    );
-                }
-
-                run_result.unwrap();
+                report_cases(
+                    concat!("prop_high_dim_facet_topology_active_smoke_", stringify!($dim), "d"),
+                    target_cases,
+                    stats.generated,
+                    stats.accepted,
+                    &stats,
+                    run_result,
+                );
                 let expected_accepted = usize::try_from(target_cases)
                     .expect("configured proptest case count should fit usize");
                 assert_eq!(

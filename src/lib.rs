@@ -39,7 +39,7 @@
 //!   each level should be applied.
 //!
 //! - **[Diagnostics](https://github.com/acgetchell/delaunay/blob/main/docs/diagnostics.md)**:
-//!   Opt-in diagnostic helpers, structured reports, debug switches, and guidance for
+//!   Opt-in diagnostic helpers, structured reports, tracing targets, and guidance for
 //!   producing useful failure reports without expanding the default API surface.
 //!
 //! - **[Invariants](https://github.com/acgetchell/delaunay/blob/main/docs/invariants.md)**:
@@ -117,9 +117,10 @@
 //! threads for borrowed work rather than imposing unnecessary `'static` bounds.
 //! Generation counters are invalidation tags, not locks or publication barriers.
 //!
-//! Duplicate-detection telemetry is process-wide, not per owner or worker. Its
-//! counters are copied coherently under one lock. One-shot diagnostic flags elect
-//! a single caller but do not promise which concurrent operation emits the trace.
+//! [`diagnostics::DuplicateDetectionCollector`] records checks within a scope
+//! on the current thread. Install a clone on each participating worker to share
+//! coherent snapshots. Each [`diagnostics::TraceOptions::scope`] has independent
+//! sampling budgets and restores the enclosing scope on return or unwind.
 //!
 //! ## Examples (contract-oriented)
 //!
@@ -458,6 +459,14 @@
 // Forbid unsafe code throughout the entire crate
 #![forbid(unsafe_code)]
 
+// Some probes have to run before we know which outcome to report. Check each
+// possible event separately so a field filter can select just one outcome.
+macro_rules! diagnostic_events_enabled {
+    ($target:literal, $level:expr, $([$($field:ident),* $(,)?]),+ $(,)?) => {
+        $(tracing::event_enabled!(target: $target, $level, message $(, $field)*))||+
+    };
+}
+
 /// Internal low-level triangulation data structures and algorithms.
 ///
 /// This module backs the curated public low-level modules. It includes
@@ -640,7 +649,6 @@ mod core {
             use slotmap::Key;
             use std::borrow::Cow;
             use std::collections::VecDeque;
-            use std::env;
             use std::fmt;
             use std::hash::{Hash, Hasher};
             use std::iter::once;
@@ -673,17 +681,16 @@ mod core {
             }
 
             mod context;
-            mod contexts;
             mod engine;
             mod errors;
             mod moves;
             mod orientation;
+            mod preparation;
             mod repair;
             mod repair_queue;
             mod support;
 
             pub use self::context::*;
-            pub(crate) use self::contexts::*;
             pub(crate) use self::engine::*;
             pub use self::errors::*;
             pub use self::moves::*;
@@ -692,15 +699,15 @@ mod core {
                 normalized_facet_order_with_offsets, orient_replacement_simplices,
                 replacement_simplex_periodic_offsets, validate_replacement_orientation,
             };
+            pub(crate) use self::preparation::*;
             pub use self::repair::*;
             use self::repair_queue::{
                 FlipSignature, LastAppliedFlip, MAX_REPEAT_SIGNATURE, RepairAttemptConfig,
                 RepairDiagnostics, RepairQueues, default_max_flips, duration_nanos_saturating,
                 emit_repair_debug_summary, enqueue_facet, enqueue_simplex_facets, flip_signature,
                 non_convergent_error, pop_queue, predicate_key_from_vertices,
-                repair_flip_is_unavailable, repair_ridge_debug_enabled, repair_trace_enabled,
-                run_next_edge_repair_step, run_next_facet_repair_step, run_next_ridge_repair_step,
-                run_next_triangle_repair_step, seed_repair_queues,
+                repair_flip_is_unavailable, run_next_edge_repair_step, run_next_facet_repair_step,
+                run_next_ridge_repair_step, run_next_triangle_repair_step, seed_repair_queues,
                 should_emit_postcondition_facet_debug, should_emit_ridge_debug,
             };
             use self::support::{
@@ -1106,8 +1113,9 @@ pub use crate::construction::{
     ConstructionStatistics, DedupPolicy, DedupTolerance, DelaunayConstructionFailure,
     DelaunayConstructionRepairPhase, DelaunayConstructionRetryFailure, DelaunayError,
     DelaunayResult, DelaunayTriangulationConstructionError,
-    DelaunayTriangulationConstructionErrorWithStatistics, InitialSimplexStrategy,
-    InsertionOrderStrategy, PeriodicQuotientFacetKeyDerivationFailure, RetryPolicy,
+    DelaunayTriangulationConstructionErrorWithStatistics, FinalDelaunayValidationContext,
+    InitialSimplexStrategy, InsertionOrderStrategy, PeriodicQuotientFacetKeyDerivationFailure,
+    RetryPolicy,
 };
 pub use crate::core::algorithms::insertion::{
     CavityFillingError, CavityRepairStage, DelaunayRepairErrorKind, DelaunayRepairFailureContext,
@@ -1122,8 +1130,8 @@ pub use crate::core::algorithms::pl_manifold_repair::{
     repair_pl_manifold_tds,
 };
 pub use crate::core::operations::{
-    InsertionOutcome, InsertionResult, InsertionStatistics, RepairDecision, RepairSkipReason,
-    SuspicionFlags, TopologicalOperation,
+    InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics, RepairDecision,
+    RepairSkipReason, SuspicionFlags, TopologicalOperation,
 };
 pub use crate::core::util::DeduplicationError;
 pub use crate::delaunay_model::DelaunayTriangulation;
@@ -1159,7 +1167,7 @@ pub use crate::triangulation::builder::{
     TriangulationBuildFailure, TriangulationBuilder, TriangulationBuilderError,
 };
 pub use crate::triangulation::construction::{
-    FinalDelaunayValidationContext, FinalTopologyValidationContext, TriangulationConstructionError,
+    FinalTopologyValidationContext, TriangulationConstructionError,
 };
 pub use crate::triangulation::editing::TriangulationEditError;
 pub use crate::triangulation::insertion::DuplicateDetectionMetrics;
@@ -1169,7 +1177,7 @@ pub use crate::triangulation::realization::{
     TriangulationRealizationSimplexPairDetail, TriangulationRealizationValidationError,
     TriangulationRealizationValidationErrorKind, TriangulationRealizationValidationReport,
 };
-pub use crate::triangulation::repair::{LocalFacetRepairGuard, TriangulationRepairOperation};
+pub use crate::triangulation::repair::TriangulationRepairOperation;
 pub use crate::triangulation::serialization::{
     TRIANGULATION_SNAPSHOT_SCHEMA_VERSION, TriangulationSnapshot,
 };
@@ -1606,7 +1614,7 @@ pub mod prelude {
         NeighborWiringError, SpatialIndexConstructionFailure, TdsConstructionFailure,
         TdsValidationFailure,
     };
-    pub use crate::{InsertionOutcome, InsertionStatistics, SuspicionFlags};
+    pub use crate::{InsertedVertex, InsertionOutcome, InsertionStatistics, SuspicionFlags};
 
     // Re-export diagnostic types for scientific analysis of construction and repair
     pub use crate::flips::{
@@ -1743,7 +1751,7 @@ pub mod prelude {
     ///     vertex![1.0, 0.0]?,
     ///     vertex![0.0, 1.0]?,
     /// ];
-    /// let tds = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    /// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     ///
     /// assert_eq!(tds.number_of_vertices(), 3);
     /// assert_eq!(tds.number_of_simplices(), 1);
@@ -1771,6 +1779,7 @@ pub mod prelude {
             TdsValidationReport, Vertex, VertexKey,
         };
         pub use crate::topology::manifold::ManifoldError;
+        pub use crate::triangulation::construction::build_initial_simplex;
         pub use crate::triangulation::editing::{TriangulationEditError, VertexRemovalError};
         pub use crate::triangulation::serialization::{
             TRIANGULATION_SNAPSHOT_SCHEMA_VERSION, TriangulationSnapshot,
@@ -1779,8 +1788,8 @@ pub mod prelude {
         pub use crate::validation_report::InvariantError;
         pub use crate::vertex;
         pub use crate::{
-            InsertionError, LocalFacetRepairGuard, PeriodicQuotientFacetKeyDerivationFailure,
-            RefinementError, SpatialIndexConstructionFailure, TopologyGuarantee, Triangulation,
+            InsertionError, PeriodicQuotientFacetKeyDerivationFailure, RefinementError,
+            SpatialIndexConstructionFailure, TopologyGuarantee, Triangulation,
             TriangulationBuildFailure, TriangulationBuilder, TriangulationBuilderError,
             TriangulationConstructionError, TriangulationRealizationIntersectionDetail,
             TriangulationRealizationSimplexDetail, TriangulationRealizationSimplexPairDetail,
@@ -1894,7 +1903,7 @@ pub mod prelude {
             NeighborWiringError, SpatialIndexConstructionFailure, TdsConstructionFailure,
             TdsValidationFailure,
         };
-        pub use crate::{InsertionOutcome, InsertionResult, InsertionStatistics};
+        pub use crate::{InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics};
     }
 
     /// Vertex deletion errors and key types.
@@ -1931,7 +1940,7 @@ pub mod prelude {
     /// classification, repair decisions, and suspicion flags.
     pub mod operations {
         pub use crate::{
-            InsertionOutcome, InsertionResult, InsertionStatistics, RepairDecision,
+            InsertedVertex, InsertionOutcome, InsertionResult, InsertionStatistics, RepairDecision,
             RepairSkipReason, SuspicionFlags, TopologicalOperation,
         };
     }
@@ -2160,7 +2169,8 @@ pub mod prelude {
                 periodic_simplex_span, validate_simplex_intersection,
             },
             robust_predicates::{
-                ConsistencyResult, InsphereConsistencyError, robust_insphere, robust_orientation,
+                ConsistencyResult, InsphereConsistencyError, robust_insphere,
+                robust_insphere_checked, robust_orientation,
             },
             sos::{sos_insphere_sign, sos_orientation_sign},
             traits::coordinate::{
@@ -2174,8 +2184,8 @@ pub mod prelude {
                 ArrayConversionFailureReason, CircumcenterError, CircumcenterFailureReason,
                 DegenerateGeometry, DegenerateMeasure, SurfaceMeasureError, ValueConversionError,
                 ValueConversionFailureReason, circumcenter, circumradius, circumradius_with_center,
-                facet_measure, inradius, safe_usize_to_scalar, simplex_volume, surface_measure,
-                try_finite_coords, try_finite_scalar,
+                facet_measure, inradius, periodic_surface_measure, safe_usize_to_scalar,
+                simplex_volume, surface_measure, try_finite_coords, try_finite_scalar,
             },
         };
     }
@@ -2208,9 +2218,9 @@ pub mod prelude {
         };
     }
 
-    /// Focused exports for construction telemetry and opt-in debug helpers.
+    /// Focused exports for telemetry, trace sampling and opt-in debug helpers.
     ///
-    /// Construction telemetry is always available. The tracing helper is
+    /// Telemetry, collectors and trace options are always available. The violation helper is
     /// compiled only with the `diagnostics` feature. Structured validation
     /// reports remain in [`prelude::validation`](crate::prelude::validation).
     ///
@@ -2227,7 +2237,8 @@ pub mod prelude {
         #[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
         pub use crate::debug_print_first_delaunay_violation;
         pub use crate::diagnostics::{
-            BatchLocalRepairTrigger, ConstructionTelemetry, LocalRepairSample,
+            BatchLocalRepairTrigger, ConstructionTelemetry, DuplicateDetectionCollector,
+            LocalRepairSample, TraceOptions,
         };
     }
 
@@ -2472,6 +2483,87 @@ pub mod prelude {
 
 #[cfg(test)]
 mod tests {
+    /// Capture only the requested target for synchronous diagnostic assertions.
+    pub fn capture_trace<R>(
+        target: &'static str,
+        level: tracing::Level,
+        operation: impl FnOnce() -> R,
+    ) -> (R, String) {
+        let filter = tracing_subscriber::filter::Targets::new().with_target(target, level);
+        capture_filtered_trace(filter, operation)
+    }
+
+    /// Exercise the subscriber's real metadata filter, including event kind and fields.
+    pub fn capture_filtered_trace<R>(
+        filter: impl tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+        operation: impl FnOnce() -> R,
+    ) -> (R, String) {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+        let result = tracing::subscriber::with_default(subscriber, operation);
+        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        (result, output)
+    }
+
+    /// Compare unobserved and fully traced execution with the same switch.
+    pub fn check_retired_switch(name: &str, check: impl Fn()) {
+        with_retired_switch(name, || {
+            check();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, check);
+        });
+    }
+
+    /// Exercise the retired switch in isolation, including first-use caches.
+    /// No process environment is mutated in the parallel test runner.
+    pub fn with_retired_switch(name: &str, check: impl FnOnce()) {
+        const CHILD: &str = "DELAUNAY_TEST_SWITCH_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            check();
+            return;
+        }
+        let thread = std::thread::current();
+        let test = thread.name().expect("named unit test");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, name)
+            .env(name, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test} with {name} failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     use crate::geometry::matrix::LaError;
     use crate::{
         DelaunayTriangulation, PlManifoldRepairConfig, PlManifoldRepairError,

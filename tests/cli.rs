@@ -997,6 +997,18 @@ mod cli_tests {
                 .output()
                 .unwrap()
         };
+        for summary in ["missing/", "missing/.", "missing/.."] {
+            let rejected = run(summary);
+            assert_exit_code(&rejected, 1);
+            assert_stderr_contains(&rejected, "must be a regular file");
+            assert_eq!(fs::read(&progress).unwrap(), b"previous run\n");
+            assert!(!directory.path().join("missing").exists());
+        }
+        #[cfg(windows)]
+        {
+            assert_exit_code(&run("missing\\"), 1);
+            assert_eq!(fs::read(&progress).unwrap(), b"previous run\n");
+        }
         let rejected = run("new/../reports");
         assert_exit_code(&rejected, 1);
         assert_stderr_contains(&rejected, "must be a regular file");

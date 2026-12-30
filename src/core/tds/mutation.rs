@@ -639,7 +639,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0; data = 30]?,
     /// ];
     /// let mut tds =
-    ///     Triangulation::<FastKernel<f64>, i32, (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<i32, (), 2>(&vertices)?;
     /// let Some(key) = tds.vertex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -723,7 +723,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     Triangulation::<FastKernel<f64>, (), i32, 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), i32, 2>(&vertices)?;
     /// let Some(key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -840,7 +840,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some(simplex_key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -1261,7 +1261,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         self.remove_vertex_incidence(vertex_key)?;
 
         // Remove the vertex itself.
-        self.remove_vertex_storage_transactionally(vertex_key);
+        let _deferred_vertex = self.remove_vertex_storage_transactionally(vertex_key);
         self.uuid_to_vertex_key.remove(&uuid);
         self.refresh_incomplete_construction_state();
         // Topology changed; invalidate caches
@@ -1292,7 +1292,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         let uuid = vertex.uuid();
         self.journal_incidence_before_write([vertex_key]);
         self.remove_vertex_incidence(vertex_key)?;
-        self.remove_vertex_storage_transactionally(vertex_key);
+        let _deferred_vertex = self.remove_vertex_storage_transactionally(vertex_key);
         self.uuid_to_vertex_key.remove(&uuid);
         self.refresh_incomplete_construction_state();
         self.bump_generation();
@@ -1735,7 +1735,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some(simplex_key) = tds.simplex_keys().next() else {
     ///     return Ok(());
     /// };
@@ -1973,7 +1973,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let mut tds =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     /// tds.assign_incident_simplices()?;
     /// let all_assigned = tds.vertices().all(|(_, v)| v.incident_simplex().is_some());
     /// assert!(all_assigned);

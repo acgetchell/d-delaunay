@@ -24,6 +24,8 @@ from notebook_validation_rendering import (
     validation_figure_set_mismatches,
 )
 
+from .fixture_png import fixture_png
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -474,7 +476,7 @@ class FakeFigure:
 
     def savefig(self, path: Path, **_kwargs: Any) -> None:
         self.saved_paths.append(path)
-        path.write_bytes(PNG_SIGNATURE + b"figure")
+        path.write_bytes(fixture_png(b"figure"))
 
 
 def test_save_figure_png_writes_only_requested_scratch_path(tmp_path: Path) -> None:
@@ -492,9 +494,9 @@ def write_validation_figure_set(directory: Path, marker: bytes, *, obsolete: boo
     """Write one exact synthetic PNG set with optional obsolete owned output."""
     directory.mkdir(parents=True)
     for name in EXPECTED_VALIDATION_FIGURE_NAMES:
-        (directory / name).write_bytes(PNG_SIGNATURE + marker + name.encode())
+        (directory / name).write_bytes(fixture_png(marker + name.encode()))
     if obsolete:
-        (directory / "validation_model_failures.png").write_bytes(PNG_SIGNATURE + b"obsolete")
+        (directory / "validation_model_failures.png").write_bytes(fixture_png(b"obsolete"))
 
 
 def directory_snapshot(directory: Path) -> dict[str, bytes]:
@@ -506,15 +508,29 @@ def install_fake_validation_renderers(monkeypatch: pytest.MonkeyPatch, *, fail_l
     """Install deterministic PNG serializers with one optional injected failure."""
 
     def render_hierarchy(path: Path) -> None:
-        path.write_bytes(PNG_SIGNATURE + b"hierarchy")
+        path.write_bytes(fixture_png(b"hierarchy"))
 
     def render_case(case: ValidationCase, path: Path) -> None:
         if case.level == fail_level:
             raise OSError(f"injected serialization failure at Level {case.level}")
-        path.write_bytes(PNG_SIGNATURE + f"level-{case.level}".encode())
+        path.write_bytes(fixture_png(f"level-{case.level}".encode()))
 
     monkeypatch.setattr(rendering_module, "render_validation_hierarchy_figure", render_hierarchy)
     monkeypatch.setattr(rendering_module, "render_validation_case_figure", render_case)
+
+
+@pytest.mark.parametrize("length", [8, -1])
+def test_truncated_png_preserves_previous_set(tmp_path: Path, length: int) -> None:
+    staged = tmp_path / "staged"
+    tracked = tmp_path / "tracked"
+    write_validation_figure_set(staged, b"new")
+    write_validation_figure_set(tracked, b"old")
+    previous = directory_snapshot(tracked)
+    broken = staged / EXPECTED_VALIDATION_FIGURE_NAMES[-1]
+    broken.write_bytes(broken.read_bytes()[:length])
+    with pytest.raises(ValueError, match="PNG"):
+        publish_validation_figure_set(staged, tracked)
+    assert directory_snapshot(tracked) == previous
 
 
 def test_validation_figure_set_rejects_missing_or_non_png_output(tmp_path: Path) -> None:
@@ -538,10 +554,10 @@ def test_validation_figure_set_mismatches_names_only_stale_canonical_files(tmp_p
     write_validation_figure_set(generated, b"current")
     write_validation_figure_set(tracked, b"current")
     stale_name = EXPECTED_VALIDATION_FIGURE_NAMES[2]
-    (tracked / stale_name).write_bytes(PNG_SIGNATURE + b"stale")
+    (tracked / stale_name).write_bytes(fixture_png(b"stale"))
 
     assert validation_figure_set_mismatches(generated, tracked) == (stale_name,)
-    assert (tracked / stale_name).read_bytes() == PNG_SIGNATURE + b"stale"
+    assert (tracked / stale_name).read_bytes() == fixture_png(b"stale")
 
 
 def test_validation_figure_currentness_cli_fails_closed_with_refresh_guidance(
@@ -609,6 +625,48 @@ def test_figure_lifetime_covers_all_drawing_steps(tmp_path: Path, monkeypatch: p
     backend.pyplot.close.assert_called_once_with(figure)
 
 
+def test_staging_cleanup_failure_preserves_tracked_figures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tracked = tmp_path / "tracked"
+    write_validation_figure_set(tracked, b"old-tracked", obsolete=True)
+    previous = directory_snapshot(tracked)
+    install_fake_validation_renderers(monkeypatch)
+    cleanup = rendering_module.tempfile.TemporaryDirectory.cleanup
+
+    def fail_after_cleanup(directory: rendering_module.tempfile.TemporaryDirectory[str]) -> None:
+        cleanup(directory)
+        if Path(directory.name).name.startswith(".validation-render-"):
+            message = "render cleanup failed"
+            raise OSError(message)
+
+    monkeypatch.setattr(rendering_module.tempfile.TemporaryDirectory, "cleanup", fail_after_cleanup)
+    with pytest.raises(OSError, match="render cleanup failed"):
+        render_validation_figure_set(valid_validation_cases(), tmp_path / "scratch", tracked_directory=tracked)
+    assert directory_snapshot(tracked) == previous
+
+
+def test_tracked_refresh_keeps_its_render_when_another_run_replaces_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A scratch-only publication during cleanup must not supply the tracked figures."""
+    scratch = tmp_path / "scratch"
+    tracked = tmp_path / "tracked"
+    other = tmp_path / "other"
+    write_validation_figure_set(other, b"other-run")
+    install_fake_validation_renderers(monkeypatch)
+    cleanup = rendering_module.tempfile.TemporaryDirectory.cleanup
+
+    def replace_scratch_after_cleanup(directory: rendering_module.tempfile.TemporaryDirectory[str]) -> None:
+        cleanup(directory)
+        if Path(directory.name).name.startswith(".validation-render-"):
+            publish_validation_figure_set(other, scratch)
+
+    monkeypatch.setattr(rendering_module.tempfile.TemporaryDirectory, "cleanup", replace_scratch_after_cleanup)
+    render_validation_figure_set(valid_validation_cases(), scratch, tracked_directory=tracked)
+
+    assert directory_snapshot(scratch) == directory_snapshot(other)
+    assert directory_snapshot(tracked) == {
+        name: fixture_png(f"level-{level}".encode() if level else b"hierarchy") for level, name in enumerate(EXPECTED_VALIDATION_FIGURE_NAMES)
+    }
+
+
 def test_render_serialization_failure_preserves_previous_complete_sets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A staged render failure cannot change scratch or tracked publications."""
     scratch = tmp_path / "scratch"
@@ -637,7 +695,7 @@ def test_successful_publication_replaces_complete_set_and_removes_obsolete_names
 
     assert published == tuple(destination / name for name in EXPECTED_VALIDATION_FIGURE_NAMES)
     assert set(directory_snapshot(destination)) == set(EXPECTED_VALIDATION_FIGURE_NAMES)
-    assert all(path.read_bytes().startswith(PNG_SIGNATURE + b"new") for path in published)
+    assert all(path.read_bytes() == fixture_png(b"new" + path.name.encode()) for path in published)
 
 
 def test_render_validation_figure_set_publishes_exact_scratch_and_tracked_sets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -653,7 +711,7 @@ def test_render_validation_figure_set_publishes_exact_scratch_and_tracked_sets(t
     validate_validation_figure_set(tracked)
     for directory in (scratch, tracked):
         for level, name in enumerate(EXPECTED_VALIDATION_FIGURE_NAMES):
-            assert (directory / name).read_bytes() == PNG_SIGNATURE + (f"level-{level}".encode() if level else b"hierarchy")
+            assert (directory / name).read_bytes() == fixture_png(f"level-{level}".encode() if level else b"hierarchy")
 
 
 def test_render_rejects_missing_case_alias_ancestors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

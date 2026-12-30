@@ -55,6 +55,11 @@ git switch main && git pull --ff-only origin main && just setup &&
 
 ### 1.2 Verify metadata and dependencies
 
+For v0.8.6, call out the compatibility risk in the release PR and published notes. Cargo can
+resolve a `"0.8.5"` dependency to this patch, which requires Rust 1.101.0 and changes public
+imports, error variants and repair APIs. Link the [migration guide](MIGRATING.md#v085-to-v086)
+and mention the temporary `=0.8.5` pin for consumers that need the old API or compiler.
+
 ```bash
 just update-version "$TAG" && just changelog-release "$TAG" && just release-version-check &&
 just release-dependency-builds && just release-dependencies
@@ -429,7 +434,7 @@ MANIFEST="${CONSUMER:?Missing consumer directory}/project/Cargo.toml"
   consumer_cargo add --manifest-path "$MANIFEST" "delaunay@=${TAG#v}"
   consumer_cargo check --locked --manifest-path "$MANIFEST"
   consumer_cargo add --manifest-path "$MANIFEST" "delaunay@=${TAG#v}" \
-    --features bench,bench-logging,cli,count-allocations,diagnostics,slow-tests
+    --features bench,bench-logging,cli,count-allocations,count-calls,diagnostics,slow-tests
   consumer_cargo check --locked --manifest-path "$MANIFEST"
   consumer_cargo add --manifest-path "$MANIFEST" --dev ciborium@0.2.2 serde_json@1
   mkdir -p "$CONSUMER/project/tests"

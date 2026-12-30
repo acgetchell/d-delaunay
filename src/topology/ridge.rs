@@ -84,7 +84,16 @@ pub enum RidgeCandidateError {
         actual: usize,
     },
 
-    /// A ridge cannot contain the same vertex more than once.
+    /// Every vertex slot needs exactly one image offset.
+    #[error("ridge source has {vertices} vertices and {offsets} offsets")]
+    OffsetCount {
+        /// Number of source vertices.
+        vertices: usize,
+        /// Number of source offsets.
+        offsets: usize,
+    },
+
+    /// A ridge cannot contain the same vertex image more than once.
     #[error("ridge candidate contains duplicate vertex key {vertex_key:?}")]
     DuplicateVertex {
         /// Duplicate vertex key.
@@ -143,6 +152,7 @@ pub enum RidgeCandidateError {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RidgeCandidate<const D: usize> {
     vertices: VertexKeyBuffer,
+    lifted: Option<Box<[LiftedVertexId]>>,
 }
 
 impl<const D: usize> RidgeCandidate<D> {
@@ -213,7 +223,73 @@ impl<const D: usize> RidgeCandidate<D> {
             }
         }
 
-        Ok(Self { vertices })
+        Ok(Self {
+            vertices,
+            lifted: None,
+        })
+    }
+
+    pub(crate) fn try_from_images(images: &[LiftedVertexId]) -> Result<Self, RidgeCandidateError> {
+        if D < 2 || images.len() != D - 1 {
+            return Self::try_from_vertices(images.iter().map(LiftedVertexId::vertex_key));
+        }
+        let normalized = normalize_lifted_vertices(images);
+        for pair in normalized.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(RidgeCandidateError::DuplicateVertex {
+                    vertex_key: pair[0].vertex_key(),
+                });
+            }
+        }
+        let mut vertices: VertexKeyBuffer =
+            normalized.iter().map(LiftedVertexId::vertex_key).collect();
+        vertices.sort_unstable();
+        Ok(Self {
+            vertices,
+            lifted: Some(normalized.into_iter().collect()),
+        })
+    }
+
+    /// Normalized images for a specific periodic ridge. A candidate constructed
+    /// from bare keys selects all images and returns `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::construction::*;
+    /// use delaunay::prelude::topology::validation::RidgeCandidate;
+    /// # use delaunay::prelude::geometry::RobustKernel;
+    /// # use std::num::NonZeroUsize;
+    /// # fn main() -> DelaunayResult<()> {
+    /// # let sites = [
+    /// #     delaunay::vertex![0.1, 0.2]?, delaunay::vertex![0.4, 0.7]?,
+    /// #     delaunay::vertex![0.7, 0.3]?, delaunay::vertex![0.2, 0.9]?,
+    /// #     delaunay::vertex![0.8, 0.6]?, delaunay::vertex![0.5, 0.1]?,
+    /// #     delaunay::vertex![0.3, 0.5]?,
+    /// # ];
+    /// # let Some(attempts) = NonZeroUsize::new(24) else { unreachable!() };
+    /// # let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
+    /// #     attempts, base_seed: Some(0x210_0557),
+    /// # });
+    /// let torus = DelaunayTriangulationBuilder::new(&sites)
+    ///     .try_toroidal([1.0, 1.0])?
+    ///     .construction_options(options)
+    ///     .build_triangulation_with_kernel(&RobustKernel::new())?;
+    /// let Some(ridge) = torus.ridges().next().transpose()? else {
+    ///     panic!("expected a nonempty torus");
+    /// };
+    /// let Some(images) = ridge.lifted_vertices() else {
+    ///     panic!("expected a periodic ridge");
+    /// };
+    /// assert_eq!(images[0].vertex_key(), ridge.as_slice()[0]);
+    /// let bare = RidgeCandidate::<2>::try_from_vertices(ridge.as_slice().iter().copied());
+    /// assert!(bare.is_ok_and(|candidate| candidate.lifted_vertices().is_none()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn lifted_vertices(&self) -> Option<&[LiftedVertexId]> {
+        self.lifted.as_deref()
     }
 
     /// Returns the validated ridge vertex keys.
@@ -457,7 +533,18 @@ impl<'tds, U, V, const D: usize> RidgeQuery<'tds, U, V, D> {
         ridge_candidate: RidgeCandidate<D>,
     ) -> Result<Self, ManifoldError> {
         let vertices = resolve_ridge_vertices(tds, &ridge_candidate, "ridge query construction")?;
-        let star_simplices = simplex_star_simplices(tds, ridge_candidate.as_slice())?;
+        let mut star_simplices = simplex_star_simplices(tds, ridge_candidate.as_slice())?;
+        if let Some(target) = ridge_candidate.lifted_vertices() {
+            let mut matching = SmallBuffer::new();
+            for &simplex_key in &star_simplices {
+                if !normalized_simplex_vertices_for_lifted_target(tds, simplex_key, target)?
+                    .is_empty()
+                {
+                    matching.push(simplex_key);
+                }
+            }
+            star_simplices = matching;
+        }
 
         Ok(Self {
             tds,
@@ -943,8 +1030,12 @@ fn ridge_links_from_star<'tds, U, V, const D: usize>(
         fast_hash_map_with_capacity(incident_simplices.len().max(1));
 
     for &simplex_key in incident_simplices {
-        let lifted_vertex_images =
-            simplex_lifted_ridge_vertex_images(tds, simplex_key, ridge_candidate)?;
+        let lifted_vertex_images = if let Some(target) = ridge_candidate.lifted_vertices() {
+            // The query already restricted the star to this exact image.
+            core::iter::once(target.iter().cloned().collect()).collect()
+        } else {
+            simplex_lifted_ridge_vertex_images(tds, simplex_key, ridge_candidate)?
+        };
         for lifted_vertices in lifted_vertex_images {
             let ridge_key = periodic_simplex_key(&lifted_vertices);
             match ridge_to_star.entry(ridge_key) {

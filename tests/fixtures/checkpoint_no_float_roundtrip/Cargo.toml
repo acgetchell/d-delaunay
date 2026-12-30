@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 delaunay = { path = "../../.." }
-serde_json = { version = "1.0.157", default-features = true }
+serde_json = { version = "1.0.158", default-features = true }
 
 [workspace]
 

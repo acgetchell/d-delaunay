@@ -11,9 +11,14 @@
 use criterion::{criterion_group, criterion_main};
 #[path = "common/bench_utils.rs"]
 mod bench_utils;
+#[cfg(feature = "bench-logging")]
+#[path = "common/benchmark_logging.rs"]
+mod benchmark_logging;
 
 mod allocation_contracts {
     use super::bench_utils::{OrAbort, OrAbortWithContext, retry_attempts};
+    #[cfg(feature = "bench-logging")]
+    use super::benchmark_logging::{setup_filter, with_setup_logging};
     use allocation_counter::AllocationInfo;
     use approx::assert_relative_eq;
     use criterion::{BenchmarkGroup, BenchmarkId, Criterion, measurement::WallTime};
@@ -32,8 +37,6 @@ mod allocation_contracts {
     use delaunay::{vertex, vertices_from_points};
     use std::{assert_matches, hint::black_box, time::Duration};
     use thiserror::Error;
-    #[cfg(feature = "bench-logging")]
-    use tracing_subscriber::EnvFilter;
 
     const CANARY_COUNT_2D: usize = 4_000;
     const CANARY_COUNT_3D: usize = 750;
@@ -498,8 +501,6 @@ mod allocation_contracts {
             .vertex_count
             .saturating_mul(fixture.vertex_count.saturating_add(1))
             / 2;
-        #[cfg(feature = "bench-logging")]
-        let legacy_reservation = edge_set_reservation::<D>(occurrences);
         let bounded_reservation = edge_set_reservation::<D>(occurrences.min(vertex_pairs));
         let (edge_count, observed) = measure_with_result(|| tri.edges().count());
         assert_eq!(edge_count, expected_edges);
@@ -510,15 +511,23 @@ mod allocation_contracts {
             expected_edges
         );
         #[cfg(feature = "bench-logging")]
-        tracing::info!(
-            dimension = D,
-            vertices = fixture.vertex_count,
-            simplices = fixture.simplex_count,
-            edges = expected_edges,
-            legacy_reserve_bytes = legacy_reservation.bytes_total,
-            observed_bytes = observed.bytes_total,
-            "edge_query_reservation"
-        );
+        with_setup_logging(setup_filter(), || {
+            if !tracing::event_enabled!(target: "delaunay::bench::allocation", tracing::Level::INFO,
+                message, dimension, vertices, simplices, edges, legacy_reserve_bytes, observed_bytes)
+            {
+                return;
+            }
+            let legacy_reservation = edge_set_reservation::<D>(occurrences);
+            tracing::info!(target: "delaunay::bench::allocation",
+                dimension = D,
+                vertices = fixture.vertex_count,
+                simplices = fixture.simplex_count,
+                edges = expected_edges,
+                legacy_reserve_bytes = legacy_reservation.bytes_total,
+                observed_bytes = observed.bytes_total,
+                "edge_query_reservation"
+            );
+        });
 
         group.bench_function(
             BenchmarkId::new(format!("edge_queries/enumerate_{D}d"), fixture.vertex_count),
@@ -700,12 +709,6 @@ mod allocation_contracts {
     }
 
     pub fn bench_allocation_hot_paths(c: &mut Criterion) {
-        #[cfg(feature = "bench-logging")]
-        {
-            let filter =
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-        }
         let mut group = c.benchmark_group("allocation_hot_paths");
         group.sample_size(SAMPLE_SIZE);
         group.warm_up_time(Duration::from_secs(1));

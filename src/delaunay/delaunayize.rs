@@ -72,10 +72,10 @@ pub use crate::tds::SimplexValidationError;
 
 use crate::builder::DelaunayTriangulationBuilder;
 use crate::core::algorithms::flips::repair_delaunay_with_flips_k2_k3_run_in_transaction;
-use crate::core::collections::{Entry, FastHashMap, SimplexVertexUuidBuffer};
+use crate::core::collections::{Entry, FastHashMap};
 use crate::core::operations::TopologicalOperation;
-use crate::core::simplex::Simplex;
-use crate::core::tds::{SimplexKey, TdsMutationError};
+use crate::core::simplex::{PeriodicSimplexIdentity, Simplex, canonical_periodic_identity};
+use crate::core::tds::{SimplexKey, Tds, TdsMutationError};
 use crate::core::traits::data_type::DataType;
 use crate::core::vertex::Vertex;
 use crate::delaunay_model::DelaunayTriangulation;
@@ -643,7 +643,9 @@ enum SimplexDataMatch<V> {
     Ambiguous,
 }
 
-type SimplexDataByVertexUuids<V> = FastHashMap<SimplexVertexUuidBuffer, SimplexDataMatch<V>>;
+type CellSignature<const D: usize> = PeriodicSimplexIdentity<uuid::Uuid, D>;
+type SimplexDataByVertexUuids<V, const D: usize> =
+    FastHashMap<CellSignature<D>, SimplexDataMatch<V>>;
 
 /// Snapshot of the inputs needed for a fallback rebuild.
 ///
@@ -651,7 +653,7 @@ type SimplexDataByVertexUuids<V> = FastHashMap<SimplexVertexUuidBuffer, SimplexD
 /// signatures needed for rebuild input.
 struct FallbackRebuildSnapshot<U, V, const D: usize> {
     vertices: Vec<Vertex<U, D>>,
-    simplex_data: SimplexDataByVertexUuids<V>,
+    simplex_data: SimplexDataByVertexUuids<V, D>,
     validation_policy: ValidationPolicy,
     topology_guarantee: TopologyGuarantee,
     global_topology: GlobalTopology<D>,
@@ -663,8 +665,8 @@ impl<U, V, const D: usize> FallbackRebuildSnapshot<U, V, D> {
         &self.vertices
     }
 
-    /// Returns simplex payload signatures keyed by sorted vertex UUIDs.
-    const fn simplex_data(&self) -> &SimplexDataByVertexUuids<V> {
+    /// Returns simplex payload signatures keyed by normalized lifted vertex identities.
+    const fn simplex_data(&self) -> &SimplexDataByVertexUuids<V, D> {
         &self.simplex_data
     }
 }
@@ -697,7 +699,7 @@ where
     })
 }
 
-/// Hashes simplex payloads by sorted vertex UUIDs so fallback rebuilds can
+/// Hashes simplex payloads by lifted UUIDs so fallback rebuilds can
 /// recover payloads for simplices whose vertex set survives unchanged.
 ///
 /// # Errors
@@ -706,7 +708,7 @@ where
 /// UUID cannot be resolved.
 fn collect_simplex_data<K, U, V, const D: usize>(
     triangulation: &Triangulation<K, U, V, D>,
-) -> Result<SimplexDataByVertexUuids<V>, SimplexValidationError>
+) -> Result<SimplexDataByVertexUuids<V, D>, SimplexValidationError>
 where
     V: Copy,
 {
@@ -735,20 +737,28 @@ where
 fn simplex_vertex_uuids<K, U, V, const D: usize>(
     triangulation: &Triangulation<K, U, V, D>,
     simplex: &Simplex<V, D>,
-) -> Result<SimplexVertexUuidBuffer, SimplexValidationError> {
-    let mut vertex_uuids = SimplexVertexUuidBuffer::new();
-    for &vertex_key in simplex.vertices() {
-        let vertex_uuid = triangulation
-            .vertex_uuid_from_key(vertex_key)
-            .ok_or(SimplexValidationError::VertexKeyNotFound { key: vertex_key })?;
-        vertex_uuids.push(vertex_uuid);
+) -> Result<CellSignature<D>, SimplexValidationError> {
+    simplex_vertex_uuids_from_tds(&triangulation.tds, simplex)
+}
+
+/// Normalize after sorting by UUID and image, so repeated base keys and
+/// translations of a whole chart have a stable anchor even after a rebuild.
+fn simplex_vertex_uuids_from_tds<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    simplex: &Simplex<V, D>,
+) -> Result<CellSignature<D>, SimplexValidationError> {
+    let mut corners = Vec::with_capacity(simplex.number_of_vertices());
+    for (slot, uuid) in simplex.vertex_uuid_iter(tds).enumerate() {
+        let offset = simplex
+            .periodic_vertex_offsets()
+            .map_or([0; D], |images| images[slot]);
+        corners.push((uuid?, offset));
     }
-    vertex_uuids.sort_unstable();
-    Ok(vertex_uuids)
+    Ok(canonical_periodic_identity(corners))
 }
 
 /// Reattaches original simplex payloads to rebuilt simplices that retain the same
-/// vertex UUID set after fallback reconstruction.
+/// lifted vertex set after fallback reconstruction.
 ///
 /// # Errors
 ///
@@ -756,7 +766,7 @@ fn simplex_vertex_uuids<K, U, V, const D: usize>(
 /// or if checked payload assignment rejects a rebuilt simplex key.
 fn restore_simplex_data<K, U, V, const D: usize>(
     rebuilt: &mut DelaunayTriangulation<K, U, V, D>,
-    original_simplex_data: &SimplexDataByVertexUuids<V>,
+    original_simplex_data: &SimplexDataByVertexUuids<V, D>,
 ) -> Result<(), SimplexDataRestoreError>
 where
     V: Copy,
@@ -1169,7 +1179,6 @@ mod tests {
     use crate::core::algorithms::flips::{
         DelaunayRepairDiagnostics, FlipError, RepairQueueOrder, complete_first_repair_attempt,
     };
-    use crate::core::operations::InsertionOutcome;
     use crate::geometry::kernel::{AdaptiveKernel, RobustKernel};
     use crate::tds::{Tds, TdsError, VertexKey};
     use crate::validation::DelaunayVerificationError;
@@ -1323,7 +1332,7 @@ mod tests {
     /// Hashes simplex payloads from invalid raw TDS fixtures by sorted vertex UUIDs.
     fn collect_simplex_data_from_tds<U, V, const D: usize>(
         tds: &Tds<U, V, D>,
-    ) -> Result<SimplexDataByVertexUuids<V>, SimplexValidationError>
+    ) -> Result<SimplexDataByVertexUuids<V, D>, SimplexValidationError>
     where
         V: Copy,
     {
@@ -1342,16 +1351,82 @@ mod tests {
         Ok(simplex_data)
     }
 
-    /// Builds the sorted vertex-UUID simplex identity for invalid raw TDS fixtures.
-    fn simplex_vertex_uuids_from_tds<U, V, const D: usize>(
-        tds: &Tds<U, V, D>,
-        simplex: &Simplex<V, D>,
-    ) -> Result<SimplexVertexUuidBuffer, SimplexValidationError> {
-        let mut vertex_uuids = simplex
-            .vertex_uuid_iter(tds)
-            .collect::<Result<SimplexVertexUuidBuffer, SimplexValidationError>>()?;
-        vertex_uuids.sort_unstable();
-        Ok(vertex_uuids)
+    #[test]
+    fn periodic_payload_restoration_does_not_copy_to_a_new_parallel_lift() {
+        use crate::triangulation::builder::TriangulationBuilder;
+        use crate::triangulation::pachner::{PachnerMove, PachnerMoves};
+
+        let (mut tds, keys) = Tds::periodic_grid_t2_for_test(false);
+        let cell = |vertices: [usize; 3]| {
+            let corners = vertices.map(|i| keys[i]);
+            tds.simplices()
+                .find(|(_, simplex)| simplex.vertices() == corners)
+                .unwrap()
+                .0
+        };
+        let survivor = cell([3, 0, 1]);
+        let changed = cell([0, 3, 4]);
+        tds.set_simplex_data(survivor, Some(())).unwrap();
+        let topology =
+            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .global_topology(topology)
+            .build()
+            .unwrap();
+        let snapshot = collect_simplex_data(&tri).unwrap();
+        tri.tds.set_simplex_data(survivor, None).unwrap();
+        tri.tds
+            .simplex_mut(survivor)
+            .unwrap()
+            .set_periodic_vertex_offsets(vec![[1, -1], [2, -1], [2, -1]])
+            .unwrap();
+        let diagonal = tri.facet_handle(changed, 1).unwrap();
+        let flip = tri
+            .propose_pachner(PachnerMove::K2 { facet: diagonal })
+            .unwrap()
+            .attempt_on(&mut tri)
+            .unwrap();
+        assert_eq!(flip.new_simplices.len(), 2);
+        let mut rebuilt = DelaunayTriangulationDraft::from_triangulation(tri)
+            .try_into_delaunay()
+            .unwrap();
+        restore_simplex_data(&mut rebuilt, &snapshot).unwrap();
+        let parallel: Vec<_> = rebuilt
+            .simplices()
+            .filter(|(_, simplex)| {
+                [keys[3], keys[0], keys[1]]
+                    .iter()
+                    .all(|&key| simplex.contains_vertex(key))
+            })
+            .collect();
+        assert_eq!(parallel.len(), 2);
+        for (key, simplex) in parallel {
+            assert_eq!(simplex.data().is_some(), key == survivor);
+        }
+        rebuilt.validate().unwrap();
+    }
+
+    #[test]
+    fn periodic_payload_follows_the_lift_across_reordering_and_translation() {
+        let mut tds: Tds<(), (), 2> = Tds::empty();
+        let keys = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.25]].map(|point| {
+            tds.insert_vertex_with_mapping(crate::vertex!(point).unwrap())
+                .unwrap()
+        });
+        let signature = |slots: [usize; 3], offsets: [[i8; 2]; 3]| {
+            let vertices = slots.map(|i| keys[i]);
+            let cell = Simplex::try_new_periodic(vertices.as_slice(), offsets.as_slice()).unwrap();
+            let mut owner = tds.clone();
+            let key = owner.insert_simplex_with_mapping(cell).unwrap();
+            simplex_vertex_uuids_from_tds(&owner, owner.simplex(key).unwrap()).unwrap()
+        };
+        let original = signature([0, 1, 2], [[0; 2]; 3]);
+        let shifted = signature([2, 0, 1], [[-2, 3]; 3]);
+        let across_seam = signature([0, 1, 2], [[1, 0], [0, 0], [0, 0]]);
+        let payloads = FastHashMap::from_iter([(original, 42)]);
+        assert_eq!(payloads.get(&shifted), Some(&42));
+        assert_eq!(payloads.get(&across_seam), None);
     }
 
     // =============================================================================
@@ -1604,7 +1679,10 @@ mod tests {
         let inserted = vertex!([0.25, 0.25]).unwrap();
         let inserted_uuid = inserted.uuid();
         let (outcome, _) = owner.insert_with_statistics(inserted).unwrap();
-        assert!(matches!(outcome, InsertionOutcome::Inserted { .. }));
+        assert_eq!(
+            owner.vertex(outcome.vertex_key).unwrap().uuid(),
+            inserted_uuid
+        );
         let result = delaunayize_with_operations(
             owner.into_triangulation(),
             DelaunayizeConfig {

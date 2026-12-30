@@ -3,7 +3,7 @@
 import math
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field as dataclass_field, replace
 from fractions import Fraction
 from functools import cache
 from itertools import combinations
@@ -39,15 +39,44 @@ class Visualization3D:
     neighbors: Mapping[str, NeighborSlots]
     edges: Sequence[Edge]
     boundary_faces: Sequence[Face]
-    axis_limits: AxisLimits
+    display_window: InitVar[AxisLimits | None] = None
+    axis_limits: AxisLimits = dataclass_field(init=False)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, display_window: AxisLimits | None) -> None:
         """Copy and freeze parsed geometry so aliases cannot invalidate it."""
         object.__setattr__(self, "metadata", _freeze_metadata(self.metadata))
-        for name in ("coordinates", "simplices", "neighbors"):
+        coordinates = {key: point3(list(value)) for key, value in self.coordinates.items()}
+        object.__setattr__(self, "coordinates", MappingProxyType(coordinates))
+        if display_window is None:
+            limits = coordinate_axis_limits(list(coordinates.values()))
+        else:
+            if not coordinates:
+                msg = "an explicit display window requires a nonempty point cloud"
+                raise ValueError(msg)
+            limits = scaled_axis_limits(display_window, 1.0)
+            if any(not low <= value <= high for point in coordinates.values() for value, (low, high) in zip(point, limits, strict=True)):
+                msg = "explicit display window must contain every vertex"
+                raise ValueError(msg)
+        object.__setattr__(self, "axis_limits", limits)
+        for name in ("simplices", "neighbors"):
             object.__setattr__(self, name, MappingProxyType({key: tuple(value) for key, value in getattr(self, name).items()}))
         object.__setattr__(self, "edges", tuple(tuple(edge) for edge in self.edges))
         object.__setattr__(self, "boundary_faces", tuple(tuple(face) for face in self.boundary_faces))
+        if set(self.simplices) != set(self.neighbors) or any(len(slots) != 4 for slots in self.neighbors.values()):
+            msg = "each tetrahedron requires exactly four adjacency slots"
+            raise ValueError(msg)
+        keys = {frozenset(vertices) for vertices in self.simplices.values()}
+        if len(keys) != len(self.simplices) or any(len(key) != 4 for key in keys):
+            msg = "each tetrahedron must have a distinct set of four vertices"
+            raise ValueError(msg)
+        _validate_references(dict(self.coordinates), dict(self.simplices), dict(self.neighbors))
+        if sorted(self.boundary_faces) != faces_by_boundary_state(self.simplices, self.neighbors, boundary=True):
+            msg = "boundary faces disagree with tetrahedron adjacency"
+            raise ValueError(msg)
+        if not set(self.edges).issubset(unique_edges(self.simplices)):
+            msg = "wireframe edge is absent from tetrahedra"
+            raise ValueError(msg)
+        _check_counts(self.metadata, self, required=False)
 
 
 def _freeze_metadata(value: Any) -> Any:
@@ -227,8 +256,14 @@ def _spherical_vertices(data: JsonObject, expected_vertex_count: int) -> tuple[P
         ):
             raise ValueError(f"spherical hero vertices[{vertex_index}] must lie on the unit sphere")
         vertices.append(point)
-    if len(set(vertices)) != len(vertices):
-        msg = "spherical hero vertices must have distinct coordinates"
+    # Normalize exact binary coordinates by a positive scale. Antipodes
+    # retain opposite signs even when two accepted radii differ slightly.
+    directions = set()
+    for point in vertices:
+        divisor = Fraction(abs(next(component for component in point if component)))
+        directions.add(tuple(Fraction(component) / divisor for component in point))
+    if len(directions) != len(vertices):
+        msg = "spherical hero vertices must have distinct coordinates and directions"
         raise ValueError(msg)
     return tuple(vertices)
 
@@ -321,6 +356,13 @@ def load_spherical_hero(path: Path, *, expected_vertex_count: int) -> SphericalH
         raise ValueError(f"unsupported spherical hero ambient_dimension: {ambient_dimension!r}")
     vertices = _spherical_vertices(data, expected_vertex_count)
     simplices = _spherical_simplices(data, len(vertices))
+    for face in simplices:
+        # A great circle is the intersection with a plane through the origin.
+        # Test its determinant on the stored coordinates without an epsilon.
+        a, b, c = (tuple(map(Fraction, vertices[index])) for index in face)
+        determinant = sum(a[i] * (b[(i + 1) % 3] * c[(i + 2) % 3] - b[(i + 2) % 3] * c[(i + 1) % 3]) for i in range(3))
+        if not determinant:
+            raise ValueError(f"spherical hero face {face} lies on a great circle")
     return SphericalHero(vertices=vertices, simplices=simplices)
 
 
@@ -487,7 +529,7 @@ def coordinate_axis_limits(points: list[Point3]) -> AxisLimits:
     for axis, minimum, maximum, span in zip("xyz", minima, maxima, spans, strict=True):
         if not math.isfinite(span):
             raise ValueError(f"coordinate span for axis {axis} must be finite, got {span!r} from ({minimum!r}, {maximum!r})")
-    half_span = max(max(spans) * 1.18, 0.5)
+    half_span = max(spans) * 1.18 if any(spans) else 0.5
     if not math.isfinite(half_span):
         raise ValueError(f"padded display half-span must be finite, got {half_span!r} from coordinate span {max(spans)!r}")
     limits = []
@@ -505,6 +547,10 @@ def scaled_axis_limits(limits: AxisLimits, scale: float) -> AxisLimits:
     expanded = []
     for axis, (lower, upper) in zip("xyz", limits, strict=True):
         lower, upper = _checked_display_limits(lower, upper, f"input display limits for axis {axis}")
+        # A midpoint between adjacent floats can round to either endpoint.
+        if scale == 1.0:
+            expanded.append((lower, upper))
+            continue
         half_span = (upper - lower) / 2.0
         center = lower + half_span
         scaled_half_span = half_span * scale
@@ -617,19 +663,19 @@ def select_readme_figure_geometry(
     """Select deterministic cutaway geometry from validated CLI artifacts."""
     coordinates = visualization.coordinates
     limits = visualization.axis_limits
-    ordered_hull = tuple(sorted(hull_facets, key=polygon_centroid))
-    hull_vertices = tuple(sorted({point for polygon in ordered_hull for point in polygon}, key=lambda point: display_priority(point, limits)))
+    ordered_hull = tuple(sorted(hull_facets, key=lambda polygon: (polygon_centroid(polygon), polygon)))
+    hull_vertices = tuple(sorted({point for polygon in ordered_hull for point in polygon}, key=lambda point: (display_priority(point, limits), point)))
     boundary_polygons = tuple(tuple(coordinates[vertex_id] for vertex_id in face) for face in visualization.boundary_faces)
 
     internal_faces = faces_by_boundary_state(visualization.simplices, visualization.neighbors, boundary=False)
     cutaway_faces = [face for face in internal_faces if in_readme_cutaway(face_centroid(face, coordinates), limits)]
-    cutaway_faces.sort(key=lambda face: display_priority(face_centroid(face, coordinates), limits))
+    cutaway_faces.sort(key=lambda face: (display_priority(face_centroid(face, coordinates), limits), sorted(coordinates[key] for key in face)))
     cutaway_polygons = tuple(tuple(coordinates[vertex_id] for vertex_id in face) for face in cutaway_faces[: config.internal_face_limit])
 
     cutaway_edges = [edge for edge in visualization.edges if in_readme_cutaway(_edge_midpoint(edge, coordinates), limits)]
-    cutaway_edges.sort(key=lambda edge: display_priority(_edge_midpoint(edge, coordinates), limits))
+    cutaway_edges.sort(key=lambda edge: (display_priority(_edge_midpoint(edge, coordinates), limits), sorted(coordinates[key] for key in edge)))
     edge_segments = tuple((coordinates[left], coordinates[right]) for left, right in cutaway_edges[: config.edge_limit])
-    points = tuple(sorted(coordinates.values(), key=lambda point: display_priority(point, limits))[: config.point_limit])
+    points = tuple(sorted(coordinates.values(), key=lambda point: (display_priority(point, limits), point))[: config.point_limit])
     return ReadmeFigureSelection(
         hull_polygons=ordered_hull,
         hull_vertices=hull_vertices,
@@ -652,12 +698,45 @@ def _palette_colors(pyplot: Any, count: int, *, stride: int, offset: int) -> lis
     return [samples[(index * stride + offset) % len(samples)] for index in range(count)]
 
 
-def _apply_axis_limits(axis: Any, limits: AxisLimits) -> None:
+def edge_sort_key(edge: Edge, point_map: Mapping[str, Point3]) -> tuple[float, float, float, float]:
+    """Sort wireframe segments by a safe midpoint and scaled Euclidean norm."""
+    return (*_edge_midpoint(edge, point_map), math.dist(point_map[edge[0]], point_map[edge[1]]))
+
+
+def plot_geometry(visualization: Visualization3D, hull_facets: Sequence[HullFacet] = ()) -> tuple[Visualization3D, list[HullFacet]]:
+    """Move the mesh and its view into the same local coordinates before zooming.
+
+    Matplotlib widens limits that are tiny relative to their offset. Subtract
+    the lower bound first so even a midpoint between adjacent floats survives.
+    One common divisor preserves lengths and angles across all three axes.
+    """
+    limits = visualization.axis_limits
+    width = max(high - low for low, high in limits)
+    half = [(high - low) / width / 2 for low, high in limits]
+
+    def local(point: Point3) -> Point3:
+        values = [(value - low) / width - radius for value, (low, _), radius in zip(point, limits, half, strict=True)]
+        return (values[0], values[1], values[2])
+
+    window = ((-half[0], half[0]), (-half[1], half[1]), (-half[2], half[2]))
+    coordinates = {key: local(point) for key, point in visualization.coordinates.items()}
+    mesh = replace(visualization, coordinates=coordinates, display_window=window)
+    return mesh, [(local(a), local(b), local(c)) for a, b, c in hull_facets]
+
+
+def display_aspect(limits: AxisLimits) -> Point3:
+    """Match physical dimensions to rounded axis spans at a safe scale."""
+    spans = [upper - lower for lower, upper in limits]
+    longest = max(spans)
+    return (spans[0] / longest, spans[1] / longest, spans[2] / longest)
+
+
+def apply_axis_limits(axis: Any, limits: AxisLimits) -> None:
     """Apply equal-scale 3D limits to one Matplotlib axis."""
     axis.set_xlim(*limits[0])
     axis.set_ylim(*limits[1])
     axis.set_zlim(*limits[2])
-    axis.set_box_aspect((1.0, 1.0, 1.0))
+    axis.set_box_aspect(display_aspect(limits))
 
 
 def render_readme_figure(
@@ -667,7 +746,8 @@ def render_readme_figure(
     config: ReadmeFigureConfig,
 ) -> ReadmeFigureResult:
     """Render the deterministic quickstart cutaway and convex-hull preview."""
-    selection = select_readme_figure_geometry(visualization, hull_facets, config)
+    plot_mesh, plot_hull = plot_geometry(visualization, hull_facets)
+    selection = select_readme_figure_geometry(plot_mesh, plot_hull, config)
     plotting = _readme_plotting_backend()
     background = "none" if config.transparent else "black"
     figure = plotting.pyplot.figure(figsize=(12.0, 6.0), facecolor=background)
@@ -682,7 +762,7 @@ def render_readme_figure(
         for axis in axes:
             axis.set_facecolor(background)
             axis.set_axis_off()
-            _apply_axis_limits(axis, selection.axis_limits)
+            apply_axis_limits(axis, selection.axis_limits)
             axis.set_proj_type("ortho")
             axis.view_init(elev=20.0, azim=37.0)
 
@@ -770,14 +850,11 @@ def load_visualization_3d(path: Path) -> Visualization3D:
     simplices = _simplex_vertex_map(data)
     neighbors = _simplex_neighbor_map(data, simplices)
     _validate_references(coordinates, simplices, neighbors)
-    visualization = Visualization3D(
+    return Visualization3D(
         metadata=metadata,
         coordinates=coordinates,
         simplices=simplices,
         neighbors=neighbors,
         edges=unique_edges(simplices),
         boundary_faces=faces_by_boundary_state(simplices, neighbors, boundary=True),
-        axis_limits=coordinate_axis_limits(list(coordinates.values())),
     )
-    _check_counts(metadata, visualization, required=False)
-    return visualization

@@ -56,32 +56,13 @@ import benchmark_utils
 
 ROOT = Path(__file__).resolve().parents[2]
 COUNTS = (10, 12, 15, 20, 25, 100)
-NATIVE = """import json, os, shutil, sys
-from pathlib import Path
-MARKER = {marker!r}
-CASES = {cases!r}
-mode = sys.argv[1]
-with Path(os.environ["EVENTS"]).open("a", encoding="utf-8", newline="\\n") as output:
-    output.write(MARKER + ":" + mode + "\\n")
-if mode == "list":
-    for case in CASES:
-        print(case + ": benchmark")
-elif mode == "gate":
-    assert Path("benches/native.py").read_text().find(repr(MARKER)) >= 0
-    if MARKER == "baseline":
-        assert Path("benches/baseline_only.py").read_bytes() == b"# original baseline-only harness\\n"
-else:
-    home = Path(os.environ["CRITERION_HOME"])
-    estimate = {{"point_estimate": 100, "confidence_interval": {{"lower_bound": 90, "upper_bound": 110, "confidence_level": 0.95}}}}
-    for index, (case, count) in enumerate(CASES.items()):
-        destination = home / ("sanitized_" + str(index)) / "new"
-        destination.mkdir(parents=True)
-        (destination / "benchmark.json").write_text(json.dumps({{"full_id": case, "group_id": "workload"}}))
-        (destination / "estimates.json").write_text(json.dumps({{"mean": estimate, "median": estimate}}))
-        (destination / "sample.json").write_text(json.dumps({{"iters": [1] * count, "times": [100] * count}}))
-        (destination / "tukey.json").write_bytes(b"[1,2,3,4]\\r\\n")
-        shutil.copytree(destination, destination.with_name("retained"))
-"""
+
+
+def write_native_fixture(checkout: Path, marker: str, cases: dict[str, int]) -> None:
+    """Put the script and its workload data under the same harness policy."""
+    script = checkout / "benches/native.py"
+    shutil.copyfile(Path(__file__).with_name("fixture_native.py"), script)
+    script.with_suffix(".json").write_bytes(deterministic_json({"marker": marker, "cases": cases}))
 
 
 def fixture_plan(root: Path, monkeypatch: pytest.MonkeyPatch) -> CompleteMeasurementPlan:
@@ -90,8 +71,8 @@ def fixture_plan(root: Path, monkeypatch: pytest.MonkeyPatch) -> CompleteMeasure
     declaration = declaration["suites"][0]["measurement"]
     declaration.update(
         sources=["src/*.rs"],
-        harness=["benches/*.py"],
-        workloads=["benches/*.py"],
+        harness=["benches/*.py", "benches/*.json"],
+        workloads=["benches/*.py", "benches/*.json"],
         probes={"python": [sys.executable, "--version"]},
         dependencies={},
         backend="worktree",
@@ -105,7 +86,7 @@ def fixture_plan(root: Path, monkeypatch: pytest.MonkeyPatch) -> CompleteMeasure
         (checkout / "benches").mkdir()
         cases = {f"workload / count {count}": count for count in COUNTS}
         cases[f"workload / {phase} only"] = 10
-        (checkout / "benches/native.py").write_text(NATIVE.format(marker=phase, cases=cases), encoding="utf-8")
+        write_native_fixture(checkout, phase, cases)
         if phase == "baseline":
             (checkout / "benches/baseline_only.py").write_bytes(b"# original baseline-only harness\n")
         declaration["phases"][phase] = {
@@ -290,14 +271,16 @@ def test_release_harness_unifies_changed_fixtures_before_measurement(
     fixture = fixture_plan(tmp_path, monkeypatch)
     plan = replace(fixture, harness_mode=release_plan.harness_mode, baseline=replace(fixture.baseline, policy=fixture.current.policy))
     original_sources = {phase: (tmp_path / phase / "src/lib.rs").read_bytes() for phase in ("baseline", "current")}
-    current_harness = (tmp_path / "current/benches/native.py").read_bytes()
+    current_script = (tmp_path / "current/benches/native.py").read_bytes()
+    current_harness = (tmp_path / "current/benches/native.json").read_bytes()
     retained = measure_prepared_pair(tmp_path / "baseline", tmp_path / "current", plan, ReleasePair("v0.8.4", "v0.8.3"))
     run = validate_run_policy(retained, plan, release=True)
     assert not ratio_incompatibilities(retained)
     assert isinstance(fixture.current.policy.sampling, PerCaseCounts)
     for phase, sample in run.phases:
         assert (tmp_path / phase / "src/lib.rs").read_bytes() == original_sources[phase]
-        assert (tmp_path / phase / "benches/native.py").read_bytes() == current_harness
+        assert (tmp_path / phase / "benches/native.json").read_bytes() == current_harness
+        assert (tmp_path / phase / "benches/native.py").read_bytes() == current_script
         assert {case.full_id: case.sample_count for case in sample.cases} == dict(fixture.current.policy.sampling.assignments)
     assert not (tmp_path / "baseline/benches/baseline_only.py").exists()
     assert (tmp_path / "events.log").read_text(encoding="utf-8").splitlines() == [
@@ -317,7 +300,8 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
     same_release: bool,
 ) -> None:
     plan = fixture_plan(tmp_path, monkeypatch)
-    harness = {phase: (tmp_path / phase / "benches/native.py").read_bytes() for phase in ("baseline", "current")}
+    scripts = {phase: (tmp_path / phase / "benches/native.py").read_bytes() for phase in ("baseline", "current")}
+    harness = {phase: (tmp_path / phase / "benches/native.json").read_bytes() for phase in ("baseline", "current")}
     retained = measure_prepared_pair(
         tmp_path / "baseline",
         tmp_path / "current",
@@ -327,7 +311,8 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
     )
     run = validate_run_policy(retained, plan)
     for phase, sample in run.phases:
-        assert (tmp_path / phase / "benches/native.py").read_bytes() == harness[phase]
+        assert (tmp_path / phase / "benches/native.json").read_bytes() == harness[phase]
+        assert (tmp_path / phase / "benches/native.py").read_bytes() == scripts[phase]
         for case in sample.cases:
             assert len(json.loads(case.sample)["times"]) == sample.policy.count_for(case.full_id)
             assert dict(case.raw_files)["tukey.json"] == b"[1,2,3,4]\r\n"
@@ -388,28 +373,8 @@ def test_installed_independent_pair_preserves_native_harnesses_and_union_after_c
 )
 def test_invalid_acquisition_never_replaces_previous_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str, stage: str, reason: str) -> None:
     plan = fixture_plan(tmp_path, monkeypatch)
-    script = tmp_path / "current/benches/native.py"
-    source = script.read_text(encoding="utf-8")
-    if damage == "gate":
-        source = source.replace('elif mode == "gate":', 'elif mode == "gate":\n    raise RuntimeError("scientific gate failed")')
-    elif damage == "count":
-        source = source.replace('home = Path(os.environ["CRITERION_HOME"])', 'CASES[next(iter(CASES))] -= 1\n    home = Path(os.environ["CRITERION_HOME"])')
-    elif damage == "saved":
-        source = source.replace(
-            'shutil.copytree(destination, destination.with_name("retained"))',
-            'shutil.copytree(destination, destination.with_name("retained"))\n'
-            '        (destination.with_name("retained") / "tukey.json").write_bytes(b"[5,6,7,8]")',
-        )
-    elif damage == "unexpected":
-        source = source.replace("for index, (case, count)", 'CASES["unexpected"] = 10\n    for index, (case, count)')
-    elif damage == "missing":
-        source = source.replace("mode = sys.argv[1]", "CASES.pop(next(iter(CASES)))\nmode = sys.argv[1]")
-    else:
-        source = source.replace(
-            'home = Path(os.environ["CRITERION_HOME"])',
-            'Path("src/lib.rs").write_text("changed during execution")\n    home = Path(os.environ["CRITERION_HOME"])',
-        )
-    script.write_text(source, encoding="utf-8")
+    config = tmp_path / "current/benches/native.json"
+    config.write_bytes(deterministic_json({**json.loads(config.read_bytes()), "fault": damage}))
     prior = {tmp_path / "run.json": b"previous payload", tmp_path / "evidence.json": b"previous evidence"}
     replace_many(prior)
 
@@ -451,7 +416,7 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
     # The counts, semantic IDs and publication selections are the consumer's.
     sections = [
         'schema = 4\nharness-mode = "common"\nbackend = "export"\n'
-        'sources = ["src/*.rs"]\nharness = ["benches/*.py"]\nworkloads = ["benches/*.py"]\n'
+        'sources = ["src/*.rs"]\nharness = ["benches/*.py","benches/*.json"]\nworkloads = ["benches/*.py","benches/*.json"]\n'
         'saved-sample = "retained"\nraw-files = ["tukey.json"]\n'
         '[context]\nrepository = "acgetchell/delaunay"\nacquisition-owner = "local"\n'
         "[probes]\npython = " + json.dumps([sys.executable, "--version"], ensure_ascii=False) + "\n",
@@ -461,7 +426,7 @@ def publication_fixture(tmp_path: Path) -> SuiteMeasurementPlan:
         (checkout / "src").mkdir(parents=True)
         (checkout / "src/lib.rs").write_text(f"// {phase} scientific source\n", encoding="utf-8")
         (checkout / "benches").mkdir()
-        (checkout / "benches/native.py").write_text(NATIVE.format(marker="baseline", cases=cases), encoding="utf-8")
+        write_native_fixture(checkout, "baseline", cases)
         (checkout / "benches/baseline_only.py").write_bytes(b"# original baseline-only harness\n")
         sections.append(
             f"[phases.{phase}]\ncommand = {json.dumps([sys.executable, 'benches/native.py', 'measure'], ensure_ascii=False)}\n"
@@ -623,7 +588,7 @@ def test_profile_uses_selected_source_and_cleans_export(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(benchmark_utils, "run_git_command", resolve)
     monkeypatch.setattr(benchmark_utils, "run_command_live", profile)
-    args = benchmark_utils.create_argument_parser().parse_args(["profile", f"--toolchain={ref if ref != 'current' else ''}"])
+    args = benchmark_utils.create_argument_parser().parse_args(["profile", f"--code-ref={ref}"])
     if status:
         with pytest.raises(subprocess.CalledProcessError) as failure:
             benchmark_utils.execute_command(args, root)
@@ -652,10 +617,11 @@ def test_profile_dirty_state_belongs_to_selected_checkout(tmp_path: Path, monkey
         launches.append(args)
 
     monkeypatch.setattr(benchmark_utils, "run_command_live", profile)
-    args = benchmark_utils.create_argument_parser().parse_args(["profile", "--toolchain=stable"])
+    args = benchmark_utils.create_argument_parser().parse_args(["profile", "--toolchain=lab", "--code-ref=current"])
     benchmark_utils.execute_command(args, selected)
     assert len(launches) == 1
-    assert launches[0][5] == "yes"
+    assert Path(launches[0][1]).samefile(selected)
+    assert launches[0][2:6] == ["lab", "current", "a" * 40, "yes"]
 
 
 @pytest.mark.parametrize("inherited", ["absolute", "relative"])

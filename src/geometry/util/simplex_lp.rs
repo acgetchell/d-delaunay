@@ -539,6 +539,29 @@ where
         })
 }
 
+/// Use the original rational lifts for both basis construction and every
+/// active set. Rounded images may be singular even for a valid basis.
+pub(in crate::geometry) fn intersection_of_exact_lifts<L: Clone + Eq, const D: usize>(
+    first: &LabeledSimplexRealization<L, D>,
+    second: &LabeledSimplexRealization<L, D>,
+    shared: &[L],
+    basis: &[[BigRational; D]],
+    points: &[[BigRational; D]],
+) -> IntersectionLinearProgramResult<L> {
+    let mut coordinates = Vec::with_capacity(points.len());
+    for point in points {
+        match exact_barycentric_coordinates::<D>(
+            |axis| point[axis].clone(),
+            |index, axis| basis[index][axis].clone(),
+        ) {
+            Ok(row) => coordinates.push(row),
+            Err(source) => return barycentric_failure(source),
+        }
+    }
+    // Common image labels have identical canonical coordinates and offsets.
+    intersection_via_active_sets_impl(first, second, shared, Some(&coordinates), true)
+}
+
 /// Expresses every vertex of one simplex in the barycentric basis of another.
 fn barycentric_coordinates_of_vertices<L, const D: usize>(
     vertices: &LabeledSimplexRealization<L, D>,
@@ -556,20 +579,28 @@ fn barycentric_coordinates<L, const D: usize>(
     point: &[f64; D],
     simplex: &LabeledSimplexRealization<L, D>,
 ) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
+    exact_barycentric_coordinates::<D>(
+        |axis| rational_from_f64(point[axis]),
+        |index, axis| rational_from_f64(simplex.coordinates()[index][axis]),
+    )
+}
+
+fn exact_barycentric_coordinates<const D: usize>(
+    point: impl Fn(usize) -> BigRational,
+    vertex: impl Fn(usize, usize) -> BigRational,
+) -> Result<Vec<BigRational>, StackMatrixDispatchError> {
     if D == 0 {
         return Ok(vec![BigRational::ONE]);
     }
 
-    let origin = &simplex.coordinates()[0];
     let mut matrix = vec![vec![BigRational::ZERO; D]; D];
     let mut rhs = vec![BigRational::ZERO; D];
 
     for axis in 0..D {
-        let origin_coordinate = rational_from_f64(origin[axis]);
-        rhs[axis] = rational_from_f64(point[axis]) - origin_coordinate.clone();
+        let origin_coordinate = vertex(0, axis);
+        rhs[axis] = point(axis) - &origin_coordinate;
         for (column, matrix_value) in matrix[axis].iter_mut().enumerate() {
-            *matrix_value = rational_from_f64(simplex.coordinates()[column + 1][axis])
-                - origin_coordinate.clone();
+            *matrix_value = vertex(column + 1, axis) - &origin_coordinate;
         }
     }
 

@@ -686,7 +686,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         )
     }
 
-    pub(super) fn build_periodic_vertex_uuid_offsets(
+    pub(crate) fn build_periodic_vertex_uuid_offsets(
         &self,
         simplex_key: SimplexKey,
         vertices: &[VertexKey],
@@ -1402,12 +1402,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// Connectivity is a **Level 3 Intrinsic PL Topology** invariant: it is not checked
     /// by [`Tds::is_valid`] (Level 2 Combinatorial Consistency), but it *is* checked by [`Triangulation::is_valid_topology`].
-    /// This method exposes the underlying BFS so that diagnostic code and the
+    /// This method exposes the underlying DFS so that diagnostic code and the
     /// `Triangulation`-layer check can both reuse the same primitive without going
     /// through a full `Triangulation` wrapper.
     ///
     /// Time complexity: O(N · D), where N is the number of simplices (each simplex has at most
-    /// D+1 neighbors, so the BFS visits at most N·(D+1) edges).
+    /// D+1 neighbors, so the DFS visits at most N·(D+1) edges).
     ///
     /// [`Triangulation::is_valid_topology`]: crate::prelude::triangulation::Triangulation::is_valid_topology
     ///
@@ -2197,7 +2197,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         }
 
         for (simplex_key, simplex) in self.simplices.iter() {
-            vertex_to_simplices.insert_simplex(simplex_key, simplex.vertices())?;
+            vertex_to_simplices.append_unique_simplex(simplex_key, simplex.vertices())?;
         }
 
         self.vertex_to_simplices = vertex_to_simplices;

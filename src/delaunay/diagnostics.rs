@@ -14,6 +14,120 @@
 use crate::core::algorithms::flips::LocalRepairPhaseTiming;
 use crate::core::operations::InsertionTelemetry;
 
+pub use crate::triangulation::insertion::DuplicateDetectionCollector;
+use std::cell::Cell;
+
+/// Sampling and snapshot limits for the current thread's tracing subscriber.
+///
+/// A zero interval or limit suppresses the corresponding output. Targets and
+/// levels are selected by the subscriber. These settings never select an
+/// algorithm, change validation, or cause diagnostic errors to propagate.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::diagnostics::TraceOptions;
+///
+/// let mut options = TraceOptions::default();
+/// options.bulk_progress_every = 100;
+/// options.ridge_min_multiplicity = 3;
+/// options.scope(|| {
+///     // Construct or repair a triangulation here.
+/// });
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TraceOptions {
+    /// Post-bootstrap vertices between progress events, including a final sample.
+    pub bulk_progress_every: usize,
+    /// Visited simplices between conflict-search progress events in debug builds.
+    pub conflict_progress_every: usize,
+    /// Maximum number of ridge snapshots per repair attempt.
+    pub ridge_limit: usize,
+    /// Suppress smaller multiplicities and, when positive, adjacency-only snapshots.
+    pub ridge_min_multiplicity: usize,
+    /// Maximum failed cavity reduction chains to trace within this scope.
+    pub cavity_reduction_limit: usize,
+    /// Maximum ridge fan dumps within this scope.
+    pub ridge_fan_limit: usize,
+}
+
+impl Default for TraceOptions {
+    fn default() -> Self {
+        Self {
+            bulk_progress_every: 1000,
+            conflict_progress_every: 5000,
+            ridge_limit: 64,
+            ridge_min_multiplicity: 0,
+            cavity_reduction_limit: 1,
+            ridge_fan_limit: 1,
+        }
+    }
+}
+
+thread_local! {
+    // Only active scopes consume one-shot budgets. Independent subscribers
+    // outside a scope never inherit suppression from a previous operation.
+    static TRACE_OPTIONS: Cell<Option<TraceOptions>> = const { Cell::new(None) };
+}
+
+/// Limit each variable-length list separately from the number of events.
+pub(crate) const RIDGE_SAMPLE_LIMIT: usize = 16;
+
+impl TraceOptions {
+    /// Runs synchronous work with fresh sampling budgets on this thread.
+    ///
+    /// The previous settings and remaining budgets resume on return or unwind.
+    /// Spawned threads need their own scope. Outside a scope, progress and ridge
+    /// snapshots use default settings and TRACE reports every failure chain and fan.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::diagnostics::TraceOptions;
+    ///
+    /// let mut options = TraceOptions::default();
+    /// options.bulk_progress_every = 50;
+    /// let result = options.scope(|| delaunay::vertex![0.1, 0.2]);
+    /// assert!(result.is_ok());
+    /// ```
+    pub fn scope<R>(&self, operation: impl FnOnce() -> R) -> R {
+        struct Restore(Option<TraceOptions>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TRACE_OPTIONS.set(self.0);
+            }
+        }
+        let _restore = Restore(TRACE_OPTIONS.replace(Some(*self)));
+        operation()
+    }
+
+    pub(crate) fn current() -> Self {
+        TRACE_OPTIONS.get().unwrap_or_default()
+    }
+
+    fn claim(budget: impl FnOnce(&mut Self) -> &mut usize) -> bool {
+        let Some(mut options) = TRACE_OPTIONS.get() else {
+            return true;
+        };
+        let remaining = budget(&mut options);
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        TRACE_OPTIONS.set(Some(options));
+        true
+    }
+
+    pub(crate) fn claim_cavity_reduction() -> bool {
+        Self::claim(|options| &mut options.cavity_reduction_limit)
+    }
+
+    pub(crate) fn claim_ridge_fan() -> bool {
+        Self::claim(|options| &mut options.ridge_fan_limit)
+    }
+}
+
 const LOCAL_REPAIR_SAMPLE_LIMIT: usize = 8;
 
 /// Reason a batch local repair pass was scheduled.
@@ -813,8 +927,55 @@ impl ConstructionTelemetry {
     }
 }
 
+// Count actual work in the owning unit test's thread, with no production
+// storage or dispatch. Keep the observations separate from caller telemetry.
+#[cfg(test)]
+#[macro_use]
+mod test_support {
+    macro_rules! count_diagnostic_work {
+        ($counter:ident) => {
+            tests::$counter.update(|n| n + 1)
+        };
+    }
+}
+
+#[cfg(not(test))]
+macro_rules! count_diagnostic_work {
+    ($counter:ident) => {};
+}
+
+pub(crate) use count_diagnostic_work;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_budgets_are_independent_and_restore_after_unwind() {
+        use super::TraceOptions;
+        let outer = TraceOptions {
+            ridge_limit: 2,
+            ..TraceOptions::default()
+        };
+        outer.scope(|| {
+            assert!(TraceOptions::claim_ridge_fan());
+            assert!(!TraceOptions::claim_ridge_fan());
+            assert!(
+                std::panic::catch_unwind(|| TraceOptions::default().scope(|| {
+                    assert!(TraceOptions::claim_ridge_fan());
+                    panic!("exercise restoration");
+                }))
+                .is_err()
+            );
+            assert_eq!(TraceOptions::current().ridge_limit, 2);
+            assert!(!TraceOptions::claim_ridge_fan());
+            assert!(TraceOptions::claim_cavity_reduction());
+            assert!(!TraceOptions::claim_cavity_reduction());
+            std::thread::spawn(|| assert_eq!(TraceOptions::current(), TraceOptions::default()))
+                .join()
+                .unwrap();
+        });
+        assert_eq!(TraceOptions::current(), TraceOptions::default());
+    }
+
     use super::*;
 
     #[test]

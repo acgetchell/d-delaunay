@@ -39,91 +39,7 @@ def test_release_tag_prepares_the_draft_without_a_duplicate_dependency_audit() -
 
 # Launch the installed CLI with offline providers in the isolated child. The
 # checkout, version checks, selection replay, annotation and tag are real.
-_LAUNCHER = """
-import os, subprocess, sys
-from pathlib import Path
-
-def uv_main() -> int:
-    args = sys.argv[1:]
-    if args == ["--version"]:
-        if probe := os.environ.get("RUNTIME_PROBE"):
-            Path(probe).touch()
-        print("uv " + os.environ["TEST_UV_VERSION"])
-        return 0
-    assert args[0] == "run"
-    if "python" in args:
-        command = args[args.index("python") + 1:]
-        # The bootstrap also carries the controller argv after its own Python command.
-        if "--active" in args[:args.index("python")]:
-            assert command[:3] == ["-I", "-m", "research_repo_tools"]
-            os.environ["RUNTIME_PROBE"] = str(Path(os.environ["RRT_RELEASE_ACQUISITION"]) / "runtime-probe")
-            command = ["-I", "-c", Path(os.environ["PROVIDER"]).read_text(encoding="utf-8") +
-                       "import runpy; runpy.run_module('research_repo_tools', run_name='__main__', alter_sys=True)", *command[3:]]
-    else:
-        assert args[-3:] == ["research-repo-tools", "release", "cargo-fetch"]
-        command = ["-I", "-c", Path(os.environ["PROVIDER"]).read_text(encoding="utf-8") +
-                   "from research_repo_tools.cli import entrypoint; sys.exit(entrypoint())", *args[-2:]]
-    return subprocess.run([os.environ["TEST_INTERPRETER"], *command]).returncode
-
-def gh_main() -> None:
-    raise AssertionError("Unexpected remote operation")
-"""
-
-_PROVIDER = """
-import hashlib, os, sys
-from pathlib import Path
-from research_repo_tools import dependency_provenance, release_evidence, release_workflow, toolchain
-from research_repo_tools.evidence import deterministic_json
-
-owner = Path(os.environ["RRT_RELEASE_ACQUISITION"])
-cache = owner / "cargo-home"
-
-def fetch(runtime: toolchain.Runtime, args: list[str]) -> int:
-    assert args[:4] == ["cargo", "fetch", "--locked", "--manifest-path"]
-    home = runtime._managed_environment()[0]["CARGO_HOME"]
-    assert home != os.environ["SHELL_CACHE"]
-    cache.write_text(home, encoding="utf-8")
-    with (owner / "manifests").open("a", encoding="utf-8") as stream:
-        print(Path(args[4]).relative_to(Path.cwd()).as_posix(), file=stream)
-    return 0
-
-def dependencies(*args: object, **kwargs: object) -> None:
-    assert os.environ["CARGO_HOME"] == cache.read_text(encoding="utf-8")
-
-def signed(policy: object, version: str, commit: str, api: object, *, expected: bytes | None,
-           backup: release_evidence.ArtifactBackup, **kwargs: object) -> bytes:
-    payload = b"original signed crate"
-    archive = backup.directory / "456.zip"
-    if backup.replay:
-        assert archive.read_bytes() == payload
-    else:
-        archive.write_bytes(payload)
-    selection = deterministic_json({
-        "policy": {"guarantee": "cargo-archive", "repository": "acgetchell/delaunay", "event": "push",
-                   "ref": "refs/heads/main", "signing_job": "release-evidence"},
-        "package": {"name": "delaunay", "version": version},
-        "run": {"id": 123, "run_attempt": 1, "head_sha": commit, "path": ".github/workflows/ci.yml"},
-        "artifact": {"id": 456, "digest": "sha256:" + hashlib.sha256(payload).hexdigest()},
-    })
-    if backup.replay:
-        assert expected == selection
-    return selection
-
-def candidate(settings: object, *args: str) -> None:
-    assert args[:2] == ("evidence", "candidate")
-    def value(option: str) -> str:
-        return args[args.index(option) + 1]
-    assert Path(value("--payload")) == owner / "run.json"
-    content = deterministic_json({"commit": value("--commit"), "acquisition": value("--acquisition-sha256")})
-    if "--acceptance" in args:
-        assert Path(value("--acceptance")).read_bytes() == content
-    Path(value("--output")).write_bytes(content)
-
-toolchain.run_command = fetch
-dependency_provenance.check_release_dependencies = dependencies
-release_evidence.verify_release_evidence = signed
-release_workflow._run = candidate
-"""
+_LAUNCHER = Path(__file__).with_name("fixture_release_launcher.py").read_text(encoding="utf-8")
 
 
 def _prepare_checkout(tmp_path: Path) -> Path:
@@ -157,7 +73,7 @@ def _prepare_checkout(tmp_path: Path) -> Path:
 def _prepare_controller(tmp_path: Path) -> tuple[Path, Path]:
     """Seed the controller identities and offline provider outside the checkout."""
     provider = tmp_path / "provider.py"
-    provider.write_text(_PROVIDER, encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("fixture_release_provider.py"), provider)
     owner = tmp_path / "original acquisition"
     owner.mkdir()
     for name in ("acquisition", "publication"):

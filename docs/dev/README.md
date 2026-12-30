@@ -20,7 +20,7 @@ remains the architecture hub.
 | [`docs.md`](docs.md) | Documentation ownership, scientific notation, references, changelog, and crates.io docs |
 | [`notebooks.md`](notebooks.md) | Notebook cell IDs, source hygiene, deliberate execution, and tracked artifacts |
 | [`python.md`](python.md) | Python support-script typing, subprocess mocks, exceptions, and parser contracts |
-| [`debug_env_vars.md`](debug_env_vars.md) | `DELAUNAY_*` diagnostic and debugging environment variables |
+| [`debug_env_vars.md`](debug_env_vars.md) | Tracing targets, scoped limits, metrics and harness configuration |
 | [`upstream_integration.md`](upstream_integration.md) | la-stack and RRT ownership, upgrades, upstream issues and retiring workarounds |
 
 ## Maintenance

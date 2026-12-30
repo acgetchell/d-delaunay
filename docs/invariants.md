@@ -434,10 +434,9 @@ triangulation and remain valid after that source is mutated or dropped.
 Short-lived derived topology uses borrows instead of copied snapshots.
 `ConflictRegion<'tri>` holds an immutable triangulation borrow and promotes its
 cavity handles to owner-bound facet views before exposing them.
-`LocalFacetRepairGuard<'tri>` holds a mutable triangulation borrow from issue
-detection through the transactional repair terminal. These lifetimes rule out
-cross-owner pairing and intervening mutation; raw simplex buffers and facet
-issue maps remain internal workspaces.
+This borrow rules out cross-owner pairing and intervening mutation. Local
+facet repair operates inside the mutation that owns the raw simplex buffers
+and facet issue maps.
 
 ---
 
@@ -499,7 +498,10 @@ enforces:
   spanned by their shared vertices;
 - Euclidean and toroidal triangulations use valid affine-chart realization checks, with toroidal
   triangulations checked in periodic covering-space charts, including translated
-  images that can overlap across the fundamental-domain boundary.
+  images that can overlap across the fundamental-domain boundary. A simplex
+  may span exactly one period along an axis if it identifies images of the
+  same vertex across that axis. Its intersections with its own nonzero
+  translates must also be confined to shared lifted faces.
 - the bounded spherical prototype validates `S^2`/`S^3` maximal simplices as nondegenerate spherical simplices
   in `S^D \subset R^(D+1)`.
 
@@ -881,44 +883,64 @@ For the project-wide bibliography (including references not cited here), see [`R
 
 [^edelsbrunner2001]: Herbert Edelsbrunner. *Geometry and Topology for Mesh Generation*. Cambridge University Press, 2001.
     DOI: <https://doi.org/10.1017/CBO9780511530067>.
+
 [^cgal-tds3]: Clément Jamin, Sylvain Pion and Monique Teillaud. *3D Triangulation Data Structure*. CGAL.
     <https://doc.cgal.org/latest/TDS_3/index.html>.
+
 [^impl-tds]: Implementation: [src/core/tds/model.rs](../src/core/tds/model.rs),
     [src/core/tds/mutation.rs](../src/core/tds/mutation.rs),
     [src/core/tds/incidence.rs](../src/core/tds/incidence.rs), and
     [src/core/tds/validation.rs](../src/core/tds/validation.rs).
+
 [^deberg2008]: Mark de Berg, Otfried Cheong, Marc van Kreveld, Mark Overmars.
     *Computational Geometry: Algorithms and Applications*, 3rd ed. Springer, 2008.
     DOI: <https://doi.org/10.1007/978-3-540-77974-2>.
+
 [^shewchuk1997]: Jonathan Richard Shewchuk. “Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates.”
     *Discrete & Computational Geometry* 18(3), 1997. DOI: <https://doi.org/10.1007/PL00009321>.
+
 [^edelshah1996]: Herbert Edelsbrunner and Nimish R. Shah.
     “Incremental Topological Flipping Works for Regular Triangulations.” *Algorithmica* 15(3), 1996.
     DOI: <https://doi.org/10.1007/BF01975867>.
+
 [^pachner1991]: Udo Pachner. “P.L. Homeomorphic Manifolds Are Equivalent by Elementary Shellings.”
     *European Journal of Combinatorics* 12(2), 1991. DOI: <https://doi.org/10.1016/S0195-6698(13)80080-7>.
+
 [^impl-flips]: Implementation: [src/core/algorithms/flips/engine.rs](../src/core/algorithms/flips/engine.rs)
     and [src/core/algorithms/flips/repair.rs](../src/core/algorithms/flips/repair.rs).
+
 [^impl-delaunay-validation]: Implementation: [src/delaunay/property_validation.rs](../src/delaunay/property_validation.rs).
+
 [^hatcher2002]: Allen Hatcher. *Algebraic Topology*. Cambridge University Press, 2002.
     Free online version: <https://pi.math.cornell.edu/~hatcher/AT/ATpage>.
+
 [^rourke-sanderson]: C. P. Rourke and B. J. Sanderson. *Introduction to Piecewise-Linear Topology*. Springer, 1982 revised reprint of the 1972 original.
     DOI: <https://doi.org/10.1007/978-3-642-81735-9>.
+
 [^bowyer1981]: A. Bowyer. “Computing Dirichlet Tessellations.” *The Computer Journal* 24(2), 1981.
     DOI: <https://doi.org/10.1093/comjnl/24.2.162>.
+
 [^watson1981]: D. F. Watson. “Computing the n-dimensional Delaunay tessellation with application to Voronoi polytopes.”
     *The Computer Journal* 24(2), 1981. DOI: <https://doi.org/10.1093/comjnl/24.2.167>.
+
 [^cgal-triangulation3]: Clément Jamin, Sylvain Pion and Monique Teillaud. *3D Triangulations*. CGAL.
     <https://doc.cgal.org/latest/Triangulation_3/>.
+
 [^impl-insertion-primitives]: Implementation: [src/core/algorithms/insertion.rs](../src/core/algorithms/insertion.rs).
+
 [^devillers-walking]: Olivier Devillers, Sylvain Pion, Monique Teillaud. “Walking in a Triangulation.”
     *International Journal of Foundations of Computer Science* 13(2), 2002. DOI: <https://doi.org/10.1142/S0129054102001047>.
+
 [^impl-locate]: Implementation: [src/core/algorithms/locate.rs](../src/core/algorithms/locate.rs).
+
 [^moon2001]: Bongki Moon, H. V. Jagadish, Christos Faloutsos, Joel H. Saltz.
     “Analysis of the Clustering Properties of the Hilbert Space-Filling Curve.”
     *IEEE Transactions on Knowledge and Data Engineering* 13(1), 2001. DOI: <https://doi.org/10.1109/69.908985>.
+
 [^cgal-spatial-sorting]: Christophe Delage and Olivier Devillers. *Spatial Sorting*. CGAL.
     <https://doc.cgal.org/latest/Spatial_sorting/index.html>.
+
 [^impl-hilbert]: Implementation: [src/core/util/hilbert.rs](../src/core/util/hilbert.rs) (Skilling’s Hilbert index).
+
 [^skilling2004]: John Skilling. “Programming the Hilbert curve.” *AIP Conference Proceedings* 707, 2004.
     DOI: <https://doi.org/10.1063/1.1751381>.

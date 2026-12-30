@@ -119,6 +119,47 @@ pub struct FlipFeasibility<const D: usize> {
     /// is allocated by the mutating executor.
     pub inserted_face_vertices: Option<SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>>,
 }
+
+impl<const D: usize> FlipFeasibility<D> {
+    /// Assemble the result of a successful feasibility check for a custom
+    /// [`crate::flips::BistellarFlips`] implementation. This report does
+    /// not authorize a mutation or replace proposal provenance checks.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::flips::{BistellarFlipKind, FlipDirection, FlipFeasibility, SimplexKey, VertexKey};
+    /// use slotmap::KeyData;
+    ///
+    /// # fn main() -> Result<(), delaunay::flips::BistellarFlipKindError> {
+    /// let simplex = SimplexKey::from(KeyData::from_ffi(1));
+    /// let corners = (1..=3).map(|id| VertexKey::from(KeyData::from_ffi(id)));
+    /// let report = FlipFeasibility::<2>::new(
+    ///     BistellarFlipKind::try_k1(2)?, FlipDirection::Forward,
+    ///     [simplex].into_iter().collect(), corners.collect(), None,
+    /// );
+    /// assert_eq!(report.removed_face_vertices.len(), 3);
+    /// assert!(report.inserted_face_vertices.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub const fn new(
+        kind: BistellarFlipKind,
+        direction: FlipDirection,
+        removed_simplices: SimplexKeyBuffer,
+        removed_face_vertices: SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>,
+        inserted_face_vertices: Option<SmallBuffer<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>>,
+    ) -> Self {
+        Self {
+            kind,
+            direction,
+            removed_simplices,
+            removed_face_vertices,
+            inserted_face_vertices,
+        }
+    }
+}
+
 /// Const-generic flip context for a k-move (forward or inverse).
 #[derive(Debug, Clone)]
 pub(crate) struct FlipContext<const D: usize, const K: usize> {

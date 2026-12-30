@@ -143,14 +143,32 @@ where
 
     /// Evaluate a simplex's geometric orientation for a validation/canonicalization context.
     ///
-    /// This helper uses [`robust_orientation`] directly, without `SoS`, so true
-    /// degeneracy remains distinguishable from positive or negative orientation.
+    /// Use exact image coordinates on the torus and [`robust_orientation`]
+    /// elsewhere. Exact zero stays distinct from either sign.
     pub(crate) fn evaluate_simplex_orientation_for_context(
         &self,
         simplex_key: SimplexKey,
         simplex: &Simplex<V, D>,
         purpose: &str,
     ) -> Result<i32, TriangulationRealizationValidationError> {
+        let model = self.global_topology.model();
+        if simplex.periodic_vertex_offsets().is_some()
+            && model.supports_periodic_orientation_offsets()
+            && let Some(domain) = model.periodic_domain()
+        {
+            let sign = super::realization::periodic_orientation(
+                &self.tds,
+                &model,
+                &domain,
+                simplex_key,
+                simplex,
+            )?;
+            return Ok(match sign {
+                Orientation::POSITIVE => 1,
+                Orientation::NEGATIVE => -1,
+                Orientation::DEGENERATE => 0,
+            });
+        }
         let points = self.collect_simplex_points_for_orientation(simplex_key, simplex, purpose)?;
 
         match robust_orientation(&points) {
@@ -438,9 +456,9 @@ where
         simplices: &SimplexKeyBuffer,
     ) -> Result<(), InsertionError> {
         #[cfg(debug_assertions)]
-        let debug_orientation = std::env::var_os("DELAUNAY_DEBUG_ORIENTATION").is_some();
+        let mut swaps = 0_usize;
         #[cfg(debug_assertions)]
-        let mut orientation_warn_count = 0_usize;
+        let mut degenerate = 0_usize;
 
         for &simplex_key in simplices {
             let orientation = {
@@ -460,74 +478,39 @@ where
             };
 
             if orientation == 0 {
+                #[cfg(debug_assertions)]
+                {
+                    degenerate += 1;
+                }
                 continue;
             }
 
             if orientation < 0 {
                 #[cfg(debug_assertions)]
-                let pre_swap_vertices = if debug_orientation {
-                    self.tds.simplex(simplex_key).map(|c| c.vertices().to_vec())
-                } else {
-                    None
-                };
-
+                if swaps < 3 {
+                    tracing::trace!(target: "delaunay::orientation",
+                        ?simplex_key,
+                        pre_swap_vertices = ?self.tds.simplex(simplex_key).map(Simplex::vertices),
+                        pre_swap_orientation = orientation,
+                        "reversing negative simplex orientation"
+                    );
+                }
                 self.tds
                     .reverse_simplex_orientations(std::slice::from_ref(&simplex_key))?;
-
                 #[cfg(debug_assertions)]
-                if debug_orientation {
-                    orientation_warn_count += 1;
-                    if orientation_warn_count <= 3 {
-                        let post_orientation = self.tds.simplex(simplex_key).map(|c| {
-                            self.evaluate_simplex_orientation_for_context(
-                                simplex_key,
-                                c,
-                                "orientation swap verification",
-                            )
-                        });
-                        match post_orientation {
-                            Some(Ok(post_o)) => {
-                                tracing::warn!(
-                                    simplex_key = ?simplex_key,
-                                    pre_swap_vertices = ?pre_swap_vertices,
-                                    pre_swap_orientation = orientation,
-                                    post_swap_orientation = post_o,
-                                    swap_fixed = post_o > 0,
-                                    "canonicalize_positive_orientation: negative-orientation simplex swapped"
-                                );
-                            }
-                            Some(Err(ref e)) => {
-                                tracing::warn!(
-                                    simplex_key = ?simplex_key,
-                                    pre_swap_vertices = ?pre_swap_vertices,
-                                    pre_swap_orientation = orientation,
-                                    error = %e,
-                                    "canonicalize_positive_orientation: post-swap verification failed"
-                                );
-                            }
-                            None => {
-                                tracing::warn!(
-                                    simplex_key = ?simplex_key,
-                                    pre_swap_vertices = ?pre_swap_vertices,
-                                    pre_swap_orientation = orientation,
-                                    "canonicalize_positive_orientation: simplex not found after swap"
-                                );
-                            }
-                        }
-                    }
+                {
+                    swaps += 1;
                 }
             }
         }
 
+        // Report the signs already observed, without evaluating another predicate.
         #[cfg(debug_assertions)]
-        if orientation_warn_count > 3 && debug_orientation {
-            let suppressed = orientation_warn_count - 3;
-            tracing::warn!(
-                total_negative = orientation_warn_count,
-                suppressed,
-                "canonicalize_positive_orientation: suppressed {suppressed} additional negative-orientation warnings (see first 3 above)"
-            );
-        }
+        tracing::trace!(target: "delaunay::orientation",
+            simplices = simplices.len(), swaps, degenerate,
+            suppressed = swaps.saturating_sub(3),
+            "orientation canonicalization complete"
+        );
 
         Ok(())
     }
@@ -570,6 +553,29 @@ mod tests {
     use crate::vertex;
     use std::assert_matches;
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn orientation_trace_reports_degeneracy_without_claiming_positivity() {
+        let vertices = [
+            vertex![0.0, 0.0].unwrap(),
+            vertex![1.0, 0.0].unwrap(),
+            vertex![2.0, 0.0].unwrap(),
+        ];
+        let tds = crate::core::tds::TdsBuilder::new(&vertices, &[vec![0, 1, 2]])
+            .build()
+            .unwrap();
+        let mut tri =
+            Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
+        let keys = tri.tds.simplex_keys().collect();
+        let ((), output) =
+            crate::tests::capture_trace("delaunay::orientation", tracing::Level::TRACE, || {
+                tri.canonicalize_positive_orientation_for_simplices(&keys)
+                    .unwrap();
+            });
+        assert!(output.contains("degenerate=1"), "{output}");
+        assert!(!output.contains("all simplices positive"), "{output}");
+    }
+
     /// Regression test: coordinate orientation does not affect intrinsic topology.
     #[test]
     fn negative_oriented_simplex_remains_topologically_valid() {
@@ -578,8 +584,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -623,8 +629,8 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
@@ -648,7 +654,8 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -673,8 +680,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
 
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
@@ -743,7 +750,8 @@ mod tests {
             vertex!([0.0, 0.8]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -782,7 +790,8 @@ mod tests {
             vertex!([0.0, 0.8]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -809,7 +818,8 @@ mod tests {
             vertex!([0.0, 0.8]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -850,7 +860,8 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()

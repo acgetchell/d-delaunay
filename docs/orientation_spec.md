@@ -64,8 +64,8 @@ Implementation entry points:
 - `Triangulation::validate_local_realization_orientation()` applies the same
   sign and degeneracy checks to an insertion or repair scope.
 - `Triangulation::validate_geometric_simplex_orientation()` evaluates each simplex
-  with `robust_orientation` and rejects negative signs as
-  `GeometricError::NegativeOrientation`.
+  in its active chart and rejects negative signs as
+  `TriangulationRealizationValidationError::NegativeSimplexOrientation`.
 - `Triangulation::normalize_and_promote_positive_orientation()` first runs
   coherent-orientation normalization, then canonicalizes the global sign, then
   performs a bounded per-simplex promotion fallback for near-degenerate edge cases.
@@ -102,13 +102,17 @@ by the sign of the homogeneous determinant:
 Swapping any two vertices flips the orientation sign. Even permutations preserve
 the sign; odd permutations reverse it.
 
-The implementation uses [`robust_orientation`](../src/geometry/robust_predicates.rs)
-for orientation canonicalization and validation.
+For ordinary coordinates, canonicalization and validation use
+[`robust_orientation`](../src/geometry/robust_predicates.rs).
+Periodic image-point charts use the exact sum of each canonical coordinate
+and its integer offset times the period. Rounding that sum before testing
+orientation can turn a nonzero determinant into zero after a common shift.
+Level 4 can use the ordinary predicate when every lifted coordinate is exact.
 `AdaptiveKernel::orientation()` applies Simulation of Simplicity
 ([Edelsbrunner and Mücke, [7]](../REFERENCES.md#inline-citation-keys)) and may
 return a deterministic ±1 for degenerate finite inputs. Simplex orientation
 maintenance needs the true geometric sign, including `DEGENERATE`, so it uses
-the robust predicate directly and bypasses SoS.
+the geometric predicates directly and bypasses SoS.
 
 Dimension notes:
 
@@ -155,7 +159,7 @@ them when a periodic-aware caller needs lifted facet identity.
 - `Tds::normalize_coherent_orientation()`
 - `Tds::validate_coherent_orientation_for_simplices(simplices)`
 - `Tds::facet_permutation_parity(...)`
-- `Tds::permutation_is_odd(...)`
+- `permutation_odd(...)` in `src/core/util/permutation.rs`
 
 `Tds::normalize_coherent_orientation()` walks each connected component of the
 simplex-neighbor graph. It assigns a boolean "flip this simplex" state by propagating
@@ -199,7 +203,9 @@ the orientation helpers used during bistellar flips:
 - `apply_bistellar_flip_with_k_raw()` runs additional coherent-orientation guards
   before and after the trial mutation in debug builds. Failures return typed
   `CoherentOrientationViolation` context/mutation errors.
-- Candidate replacement simplices are checked with `robust_orientation`.
+- Candidate replacements use the same chart and exact orientation sign as
+  stored simplices. Periodic replacements retain their canonical coordinates
+  and aligned offsets through both preflight and repair checks.
 - `Orientation::DEGENERATE` becomes `FlipError::DegenerateSimplex`.
 - `Orientation::NEGATIVE` swaps two vertex slots before insertion.
 - `orient_replacement_simplices()` chooses replacement-simplex parity from the oriented
@@ -208,10 +214,8 @@ the orientation helpers used during bistellar flips:
   orientation for Delaunay-repair replacement simplices.
 - The flip commits only after full-TDS or local-cavity validation succeeds.
 
-Flip orientation canonicalization uses `f64` coordinates with dimension and
-payload generics. It is independent of the selected kernel: kernels supply the
-Delaunay violation predicates that drive repair, while replacement-simplex
-orientation itself uses `robust_orientation`.
+Kernels supply the Delaunay violation predicates that drive repair.
+Replacement orientation is independent of the selected kernel.
 
 ### Builder Paths
 
@@ -283,16 +287,18 @@ When adding or changing a path that creates, removes, rewires, or reorders simpl
 
 - Preserve simplex-local vertex/neighbor/periodic-offset slot alignment when
   swapping vertex slots.
-- Use `robust_orientation`, not `Kernel::orientation()`, when detecting
-  geometric simplex sign or degeneracy.
+- Use the exact periodic image predicate for lifted charts and
+  `robust_orientation` for ordinary coordinates when checking geometric
+  simplex sign or degeneracy.
 - Normalize coherent orientation after assembling simplices whose relative parity is
   not already fixed by construction.
 - Validate the local mutation frontier with
   `validate_coherent_orientation_for_simplices` and geometric orientation checks
   when the path can avoid a full-TDS scan.
 - Use typed errors: `TdsError::OrientationViolation` for combinatorial
-  incoherence, `GeometricError::NegativeOrientation` for negative geometric
-  simplices, and `FlipError::DegenerateSimplex` for degenerate flip replacements.
+  incoherence, `TriangulationRealizationValidationError::NegativeSimplexOrientation` for negative geometric
+  simplices, `FlipError::NegativeOrientation` for inverted flip replacements,
+  and `FlipError::DegenerateSimplex` for degenerate flip replacements.
 - Add tests that tamper with simplex orderings or exercise the new mutation path in
   at least the dimensions affected by the change.
 
