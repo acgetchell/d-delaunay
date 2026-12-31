@@ -1,4 +1,4 @@
-name: Release Benchmarks
+name: Verify Release Benchmark Evidence
 
 # Verify the staged archive from the original local acquisition.
 permissions:

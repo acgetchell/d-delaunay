@@ -727,6 +727,8 @@ def plot_geometry(visualization: Visualization3D, hull_facets: Sequence[HullFace
     Matplotlib widens limits that are tiny relative to their offset. Center
     and scale exactly before rounding so small displacements near the center
     and midpoints between adjacent floats survive the translation.
+
+    Raise ValueError if rounding merges two vertices of a tetrahedron.
     """
     limits = visualization.axis_limits
     width, half = _plot_scale(limits)
@@ -738,6 +740,10 @@ def plot_geometry(visualization: Visualization3D, hull_facets: Sequence[HullFace
 
     window = ((-half[0], half[0]), (-half[1], half[1]), (-half[2], half[2]))
     coordinates = {key: local(point) for key, point in visualization.coordinates.items()}
+    for simplex_id, vertices in visualization.simplices.items():
+        for a, b in combinations(vertices, 2):
+            if coordinates[a] == coordinates[b]:
+                raise ValueError(f"tetrahedron {simplex_id!r} has vertices {a!r} and {b!r} at the same display position")
     mesh = replace(visualization, coordinates=coordinates, display_window=window)
     return mesh, [(local(a), local(b), local(c)) for a, b, c in hull_facets]
 

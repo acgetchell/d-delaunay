@@ -319,7 +319,8 @@ A conflicting digest or release ID needs reconciliation before proceeding. [RRT 
 #### Dispatch benchmark verification
 
 With a saved run receipt, repeat `just release-benchmarks "$TAG"` to reopen the original run.
-If the response was lost, find the original **Release Benchmarks** attempt for this tag and commit, then recover its ID.
+If the response was lost, find the original **Verify Release Benchmark Evidence** attempt for this tag and commit,
+then recover its ID.
 
 ```bash
 gh run list --repo acgetchell/delaunay --workflow release-benchmarks.yml --event workflow_dispatch --branch "$TAG" \

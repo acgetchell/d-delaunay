@@ -277,6 +277,19 @@ def test_plot_geometry_preserves_thin_tetrahedron(tmp_path: Path) -> None:
     assert volume == pytest.approx(1e-20 / (6 * width**3), abs=0.0, rel=1e-14)
 
 
+def test_plot_geometry_rejects_off_center_edge_collapse(tmp_path: Path) -> None:
+    """The short edge is representable in the source but rounds to a single display point."""
+    artifact = visualization_artifact()
+    artifact["vertices"][1]["coordinates"] = [1e-20, 0.0, 0.0]
+    artifact["vertices"][2]["coordinates"] = [1.0, 1.0, 0.0]
+    path = tmp_path / "off-center.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    assert len(set(mesh.coordinates.values())) == 4
+    with pytest.raises(ValueError, match=r"tetrahedron 'tet'.*'a'.*'b'.*display"):
+        visualization_module.plot_geometry(mesh)
+
+
 def test_plot_geometry_preserves_mesh_and_hull_alignment_before_zoom() -> None:
     """Exercise asymmetric display spans without requiring the plotting extra."""
     x = float(2**53)
