@@ -369,3 +369,89 @@ pub(super) fn insertion_cavity<U, V: DataType, const D: usize>(
     }
     Ok((removed, replacements))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use slotmap::KeyData;
+
+    use super::*;
+
+    fn source() -> SimplexKey {
+        SimplexKey::from(KeyData::from_ffi(1))
+    }
+
+    fn check_conflict_images<const D: usize>() {
+        let origin = from_fn(|_| BigRational::ZERO);
+        let center = RationalVector::try_from_fn(|_| BigRational::ZERO).unwrap();
+        let periods = from_fn(|_| BigRational::ONE);
+        // The origin is inside. Each nearest axial neighbor is exactly on
+        // the sphere, so no translated image should enter the conflict set.
+        let images =
+            conflict_images::<D>(source(), &center, BigRational::ONE, &origin, &periods).unwrap();
+        assert_eq!(images, [[0; D]]);
+        let mut boundary = origin;
+        boundary[D - 1] = BigRational::ONE;
+        let images =
+            conflict_images(source(), &center, BigRational::ONE, &boundary, &periods).unwrap();
+        let mut expected = [0; D];
+        expected[D - 1] = -1;
+        assert_eq!(images, [expected]);
+    }
+
+    macro_rules! conflict_tests {
+        ($($dim:literal),+) => { pastey::paste! { $(
+            #[test]
+            fn [<conflict_images_exclude_sphere_boundary_ $dim d>]() {
+                check_conflict_images::<$dim>();
+            }
+        )+ } };
+    }
+
+    conflict_tests!(2, 3, 4, 5);
+
+    #[test]
+    fn cospherical_cut_uses_the_later_copy_and_restores_rows() {
+        let a = VertexKey::from(KeyData::from_ffi(1));
+        let b = VertexKey::from(KeyData::from_ffi(2));
+        let square = [(a, [0, 0]), (b, [0, 0]), (a, [0, 1]), (b, [0, 1])];
+        for (order, expected) in [([0, 1, 2, 3], false), ([3, 2, 0, 1], true)] {
+            let [first, second, third, site] = order.map(|i| square[i]);
+            let cell = Cell {
+                source: source(),
+                corners: vec![first, second, third],
+            };
+            // Both triangles are positive. The other copy of b has
+            // coefficient +1 at the missing corner in either ordering.
+            let mut points =
+                order.map(|i| [i % 2, i / 2].map(|x| BigRational::from_integer(x.into())));
+            let before = points.clone();
+            assert_eq!(cell.conflicts(&mut points, site).unwrap(), expected);
+            assert_eq!(points, before);
+        }
+    }
+
+    #[test]
+    fn chart_translation_fits_exactly_the_signed_byte_range() {
+        let cell = |lo, hi| Cell {
+            source: source(),
+            corners: [([lo, 0], 1), ([hi, 0], 2), ([lo, 1], 3)]
+                .map(|(image, id)| (VertexKey::from(KeyData::from_ffi(id)), image))
+                .to_vec(),
+        };
+        for (lo, hi) in [(-129, 126), (-128, 127), (-127, 128)] {
+            let simplex = cell(lo, hi).into_simplex::<()>().unwrap();
+            assert_eq!(
+                simplex.periodic_vertex_offsets().unwrap(),
+                &[[i8::MIN, 0], [i8::MAX, 0], [i8::MIN, 1]]
+            );
+        }
+        assert_matches!(
+            cell(-128, 128).into_simplex::<()>(),
+            Err(InsertionError::CavityFilling {
+                reason: CavityFillingError::PeriodicOffsetOutOfRange { simplex_key, axis: 0 },
+            }) if simplex_key == source()
+        );
+    }
+}

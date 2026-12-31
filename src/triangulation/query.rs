@@ -2768,6 +2768,42 @@ mod tests {
     }
 
     #[test]
+    fn periodic_ridge_rejects_missing_offsets_and_repeated_images() {
+        let (tds, key) = Tds::periodic_one_vertex_t3_for_test();
+        let simplex = tds.simplex_keys().next().unwrap();
+        let query = |offsets: &[[i8; 3]]| {
+            ridge_candidate_from_simplex_vertices(simplex, &[key; 4], Some(offsets), true, 2, 3)
+        };
+        assert_matches!(
+            query(&[[0; 3]; 3]),
+            Err(QueryError::InvalidRidgeCandidate {
+                simplex_key, source: RidgeCandidateError::OffsetCount { vertices: 4, offsets: 3 }
+            }) if simplex_key == simplex
+        );
+        assert_matches!(
+            query(&[[0; 3]; 4]),
+            Err(QueryError::InvalidRidgeCandidate {
+                simplex_key, source: RidgeCandidateError::DuplicateVertex { vertex_key }
+            }) if simplex_key == simplex && vertex_key == key
+        );
+    }
+
+    #[test]
+    fn one_vertex_t3_distinguishes_all_seven_lifted_ridges() {
+        let (tds, vertex_key) = Tds::periodic_one_vertex_t3_for_test();
+        // All seven edge directions share the same two bare endpoint keys.
+        let tri = Triangulation::new_with_tds(FastKernel::<f64>::new(), tds);
+        let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ridges.len(), 7);
+        for ridge in ridges {
+            assert_eq!(ridge.as_slice(), &[vertex_key; 2]);
+            let images = ridge.lifted_vertices().unwrap();
+            assert_ne!(images[0], images[1]);
+            assert_eq!(tri.ridge_query(&ridge).unwrap().links().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn periodic_grid_diagonal_flip_round_trip_preserves_lifted_edges() {
         for shift in [0, i8::MIN] {
             check_periodic_grid_round_trip(shift);

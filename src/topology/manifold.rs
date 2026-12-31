@@ -3039,35 +3039,7 @@ mod tests {
 
     #[test]
     fn periodic_structure_one_vertex_t3_link_is_a_triangulated_sphere() {
-        // The six Freudenthal tetrahedra triangulate the cube. Opposite cube
-        // faces are translated copies, giving the standard one-vertex T^3.
-        let mut tds: Tds<(), (), 3> = Tds::empty();
-        let vertex_key = tds
-            .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).unwrap())
-            .unwrap();
-        for [a, b, c] in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let mut offsets = vec![[0; 3]];
-            let mut offset = [0; 3];
-            for axis in [a, b, c] {
-                offset[axis] = 1;
-                offsets.push(offset);
-            }
-            tds.insert_simplex_with_mapping(
-                Simplex::try_new_periodic(vec![vertex_key; 4], offsets).unwrap(),
-            )
-            .unwrap();
-        }
-        tds.assign_neighbors().unwrap();
-        tds.assign_incident_simplices().unwrap();
-        tds.normalize_coherent_orientation().unwrap();
-        tds.validate().unwrap();
+        let (tds, vertex_key) = Tds::periodic_one_vertex_t3_for_test();
         let star = simplex_star_simplices(&tds, &[vertex_key]).unwrap();
         let link = simplex_link_simplices_from_star(&tds, &[vertex_key], &star).unwrap();
         assert_eq!(link.len(), 24);
@@ -3084,20 +3056,6 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-
-        // All seven edge directions share the same two bare endpoint keys.
-        let tri = crate::Triangulation::new_with_tds(
-            crate::geometry::kernel::FastKernel::<f64>::new(),
-            tds,
-        );
-        let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(ridges.len(), 7);
-        for ridge in ridges {
-            assert_eq!(ridge.as_slice(), &[vertex_key; 2]);
-            let images = ridge.lifted_vertices().unwrap();
-            assert_ne!(images[0], images[1]);
-            assert_eq!(tri.ridge_query(&ridge).unwrap().links().unwrap().len(), 1);
-        }
     }
 
     #[test]

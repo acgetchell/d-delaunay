@@ -54,7 +54,7 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateRange, ExactPredicates, Point, RobustKernel,
 };
 use delaunay::prelude::query::ConvexHull;
-use delaunay::prelude::tds::Tds;
+use delaunay::prelude::tds::{Tds, VertexKey};
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
 use std::{cell::LazyCell, env, hint::black_box, num::NonZeroUsize, sync::Once};
 
@@ -1401,7 +1401,7 @@ fn bench_delaunay_validation_case<const D: usize>(
 fn insert_batch<const D: usize>(
     dt: &mut BenchTriangulation<D>,
     vertices: &[Vertex<(), D>],
-    mut inserted: impl FnMut(delaunay::prelude::tds::VertexKey),
+    mut inserted: impl FnMut(VertexKey),
 ) {
     for &vertex in vertices {
         match black_box(dt.insert_vertex(vertex)) {

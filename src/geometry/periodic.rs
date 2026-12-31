@@ -251,16 +251,32 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn insertion_representative_preserves_sub_ulp_separation_across_the_seam() {
+    fn check_insertion_representative<const D: usize>() {
         let domain = ToroidalDomain::unit();
         let tiny = -2.0_f64.powi(-60);
-        let point = Point::try_new([tiny, -130.25]).unwrap();
+        let mut coords = [-130.25; D];
+        coords[0] = tiny;
+        let point = Point::try_new(coords).unwrap();
         let stored = domain.insertion_representative(&point);
-        assert_eq!(stored, Point::try_new([tiny, 0.75]).unwrap());
+        let mut expected = [0.75; D];
+        expected[0] = tiny;
+        assert_eq!(stored, Point::try_new(expected).unwrap());
         assert!(domain.within_distance(stored.coords(), point.coords(), 0.0));
-        assert!(!domain.within_distance(stored.coords(), &[0.0, 0.75], 0.0));
+        expected[0] = 0.0;
+        assert!(!domain.within_distance(stored.coords(), &expected, 0.0));
+        assert!(domain.within_distance(stored.coords(), &expected, tiny.abs()));
     }
+
+    macro_rules! representative_tests {
+        ($($dim:literal),+) => { pastey::paste! { $(
+            #[test]
+            fn [<insertion_representative_preserves_seam_separation_ $dim d>]() {
+                check_insertion_representative::<$dim>();
+            }
+        )+ } };
+    }
+
+    representative_tests!(2, 3, 4, 5);
 
     #[test]
     fn test_toroidal_domain_try_new_rejects_invalid_periods() {

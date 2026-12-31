@@ -16,10 +16,12 @@ use delaunay::prelude::construction::{
     InsertionOrderStrategy, RetryPolicy, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::delaunayize::{DelaunayRefinementBuilder, DelaunayizeError};
+use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
 use delaunay::prelude::generators::generate_random_points_in_ball_seeded;
 use delaunay::prelude::geometry::{
-    CoordinateConversionError, CoordinateRange, InSphere, Point, RobustKernel, insphere,
-    insphere_lifted,
+    CoordinateConversionError, CoordinateRange, InSphere, InsphereConsistencyError, Point,
+    RobustKernel, insphere, insphere_distance, insphere_lifted, robust_insphere,
+    robust_insphere_checked,
 };
 use delaunay::prelude::insertion::{HullExtensionReason, InsertionError};
 use delaunay::prelude::ordering::{
@@ -41,16 +43,28 @@ use delaunay::prelude::validation::{
 };
 use delaunay::vertex;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::env::{current_exe, var_os};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread::spawn;
+use std::time::Duration;
+use tracing::subscriber::{NoSubscriber, with_default};
+use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[cfg(not(feature = "bench-logging"))]
 #[path = "../benches/common/benchmark_logging.rs"]
 mod benchmark_logging;
+use benchmark_logging::{setup_filter, with_setup_logging};
+#[cfg(all(feature = "bench-logging", feature = "count-calls"))]
+use delaunay::call_counts;
+#[cfg(all(feature = "bench-logging", feature = "count-calls"))]
+use profiling_fixtures::seed_for_case;
 #[cfg(feature = "bench-logging")]
-use profiling_fixtures::benchmark_logging;
+use profiling_fixtures::{benchmark_logging, log_memory_sample, measure_construction_with_memory};
 
 #[cfg(feature = "bench-logging")]
 #[path = "../benches/common/bench_utils.rs"]
@@ -63,12 +77,15 @@ mod profiling_fixtures;
 #[test]
 fn benchmark_logging_keeps_call_profile_seed_silent() {
     const CHILD: &str = "DELAUNAY_TEST_CALL_PROFILE_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        // The call profiler computes this seed before writing its CSV header.
-        let _ = profiling_fixtures::seed_for_case::<2>(24);
+    if var_os(CHILD).is_some() {
+        with_setup_logging(setup_filter(), || {
+            // The call profiler computes this seed before writing its CSV header.
+            let _ = seed_for_case::<2>(24);
+            tracing::debug!(target: "delaunay::bench::seed", "seed subscriber active");
+        });
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(current_exe().unwrap())
         .args([
             "--exact",
             "benchmark_logging_keeps_call_profile_seed_silent",
@@ -82,6 +99,10 @@ fn benchmark_logging_keeps_call_profile_seed_silent() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout} {stderr}");
     assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(
+        stdout.contains("seed subscriber active") || stderr.contains("seed subscriber active"),
+        "{stdout} {stderr}"
+    );
     assert!(!stdout.contains("benchmark seed"), "{stdout}");
     assert!(!stderr.contains("benchmark seed"), "{stderr}");
 }
@@ -89,26 +110,23 @@ fn benchmark_logging_keeps_call_profile_seed_silent() {
 #[test]
 #[cfg(feature = "bench-logging")]
 fn benchmark_logging_isolates_rss_sample() {
-    use profiling_fixtures::{log_memory_sample, measure_construction_with_memory};
-    use tracing_subscriber::EnvFilter;
-
     #[cfg(feature = "count-calls")]
     let mut baseline = None;
     for filter in ["off", "delaunay::bench::memory=debug", "delaunay=trace"] {
         let mut reads = 0;
         #[cfg(feature = "count-calls")]
-        delaunay::call_counts::reset();
+        call_counts::reset();
         let sample = measure_construction_with_memory::<2, true>(12, 42, || {
             reads += 1;
             reads * 10
         });
-        benchmark_logging::with_setup_logging(EnvFilter::new(filter), || {
+        with_setup_logging(EnvFilter::new(filter), || {
             log_memory_sample(&sample);
         });
         assert_eq!((reads, sample.delta, sample.tds_delta), (3, 20, 10));
         #[cfg(feature = "count-calls")]
         {
-            let counts = delaunay::call_counts::take();
+            let counts = call_counts::take();
             assert!(counts.iter().any(|(_, _, count)| count > 0));
             assert_eq!(
                 baseline.get_or_insert_with(|| counts.clone()),
@@ -126,17 +144,12 @@ fn benchmark_logging_stops_before_measured_library_work() {
             target: "delaunay::locate", tracing::Level::TRACE, message, mode
         )
     };
-    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+    with_default(NoSubscriber::default(), || {
         assert!(!enabled());
-        benchmark_logging::with_setup_logging(
-            tracing_subscriber::EnvFilter::new("delaunay=trace"),
-            || assert!(enabled()),
-        );
+        with_setup_logging(EnvFilter::new("delaunay=trace"), || assert!(enabled()));
         assert!(!enabled());
         let unwind = catch_unwind(|| {
-            benchmark_logging::with_setup_logging(benchmark_logging::setup_filter(), || {
-                panic!("setup failed")
-            });
+            with_setup_logging(setup_filter(), || panic!("setup failed"));
         });
         assert!(unwind.is_err());
         assert!(!enabled());
@@ -145,11 +158,6 @@ fn benchmark_logging_stops_before_measured_library_work() {
 
 #[test]
 fn duplicate_metrics_survive_thread_local_teardown() {
-    use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
-    use std::cell::OnceCell;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
     const CHILD: &str = "DELAUNAY_TEST_METRICS_TEARDOWN_CHILD";
     struct BuildOnExit(OnceCell<mpsc::Sender<bool>>);
     thread_local! {
@@ -189,8 +197,8 @@ fn duplicate_metrics_survive_thread_local_teardown() {
         }
     }
 
-    if std::env::var_os(CHILD).is_none() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+    if var_os(CHILD).is_none() {
+        let child = Command::new(current_exe().unwrap())
             .args([
                 "--exact",
                 "duplicate_metrics_survive_thread_local_teardown",
@@ -209,7 +217,7 @@ fn duplicate_metrics_survive_thread_local_teardown() {
     }
     for cleanup_first in [false, true] {
         let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
+        spawn(move || {
             // Initialize the UUID generator before either destructor is registered.
             assert!(!vertex![0.0, 0.0].unwrap().uuid().is_nil());
             if !cleanup_first {
@@ -233,10 +241,6 @@ fn duplicate_metrics_survive_thread_local_teardown() {
 
 #[test]
 fn checked_insphere_reports_contradiction_with_both_witnesses() {
-    use delaunay::prelude::geometry::{
-        InsphereConsistencyError, insphere_distance, robust_insphere, robust_insphere_checked,
-    };
-
     // For this right triangle the exact squared margin at (1/2, y) is
     // 1/4 + y * (h - y) > 0 (about 1.75e-14). The approximate center
     // solve loses precision when it subtracts 1 from the rounded 1 + h².

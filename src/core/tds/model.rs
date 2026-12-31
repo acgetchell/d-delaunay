@@ -2338,6 +2338,49 @@ mod test_support {
         }
     }
 
+    impl Tds<(), (), 3> {
+        /// Build a one-vertex triangulation of `T^3` for link and lifted ridge queries.
+        ///
+        /// Each permutation of the axes defines a path from `(0, 0, 0)` to
+        /// `(1, 1, 1)` with one unit step along each axis in that order. The four
+        /// corners on each path form one of the six Freudenthal–Kuhn tetrahedra
+        /// (REFERENCES.md [11, 12]). Identifying opposite faces by translation
+        /// maps all eight cube corners to one vertex in the quotient.
+        pub(crate) fn periodic_one_vertex_t3_for_test() -> (Self, VertexKey) {
+            let mut tds = Self::empty();
+            let vertex_key = tds
+                .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).expect("finite origin"))
+                .expect("fresh fixture vertex");
+            for [a, b, c] in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut offsets = vec![[0; 3]];
+                let mut offset = [0; 3];
+                for axis in [a, b, c] {
+                    offset[axis] = 1;
+                    offsets.push(offset);
+                }
+                tds.insert_simplex_with_mapping(
+                    Simplex::try_new_periodic(vec![vertex_key; 4], offsets)
+                        .expect("four distinct lifted vertices"),
+                )
+                .expect("distinct quotient tetrahedron");
+            }
+            tds.assign_neighbors().expect("paired lifted facets");
+            tds.assign_incident_simplices()
+                .expect("complete fixture incidence");
+            tds.normalize_coherent_orientation()
+                .expect("orientable cube quotient");
+            tds.validate().expect("valid one-vertex quotient TDS");
+            (tds, vertex_key)
+        }
+    }
+
     impl Tds<(), (), 2> {
         /// Minimal two-triangle quotient of T^2, for combinatorial queries below
         /// the strict-span Level 4 realization contract.

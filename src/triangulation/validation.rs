@@ -2508,7 +2508,10 @@ mod tests {
         vertex!(coords).unwrap()
     }
 
-    /// Builds the 2×2×2 periodic Freudenthal triangulation of the unit `T^3`.
+    /// Builds a periodic 2×2×2 grid on the unit `T^3`.
+    ///
+    /// Each cube uses the Freudenthal–Kuhn triangulation (REFERENCES.md [11, 12]),
+    /// with one tetrahedron for each of the six permutations of the axes.
     ///
     /// This fixture bypasses periodic quotient selection so validation coverage
     /// remains independent of the 3D construction-scaling work tracked in #416.
@@ -4700,7 +4703,6 @@ mod tests {
 
     #[test]
     fn validate_connectedness_distinguishes_split_and_detached_removal() {
-        use crate::core::tds::{ReplacementConnectivity, ReplacementOperation};
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(
             FastKernel::new(),
             build_disconnected_two_triangles_tds_2d(),

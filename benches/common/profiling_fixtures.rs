@@ -12,9 +12,11 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 pub use delaunay::vertices_from_points;
-use std::{env, num::NonZeroUsize, sync::OnceLock, time::Duration};
+use std::{env, hint::black_box, num::NonZeroUsize, sync::OnceLock, time::Duration};
 #[cfg(feature = "bench-logging")]
 pub mod benchmark_logging;
+#[cfg(feature = "bench-logging")]
+use benchmark_logging::{setup_filter, with_setup_logging};
 
 pub const DEFAULT_SEED: u64 = 42;
 /// Builds a benchmark point from hard-coded finite coordinates.
@@ -221,7 +223,7 @@ where
     let mem_before_tds = memory_usage_kib();
     let dt = construct_triangulation::<D>(&vertices, seed);
     let mem_after = memory_usage_kib();
-    std::hint::black_box(&dt);
+    black_box(&dt);
     if CERTIFY {
         assert_eq!(dt.number_of_vertices(), n_points);
         dt.validate().or_abort();
@@ -266,7 +268,7 @@ pub fn log_memory_sample(mem_info: &MemoryInfo) {
 pub fn criterion_config() -> Criterion {
     // The untimed call profiler shares the seed calculation but writes only CSV.
     #[cfg(feature = "bench-logging")]
-    benchmark_logging::with_setup_logging(benchmark_logging::setup_filter(), || {
+    with_setup_logging(setup_filter(), || {
         let seed = benchmark_seed();
         tracing::debug!(target: "delaunay::bench::seed", seed, hex = %format_args!("0x{seed:X}"), "benchmark seed");
     });

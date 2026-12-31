@@ -4816,6 +4816,8 @@ mod tests {
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;
+    #[cfg(all(debug_assertions, feature = "count-allocations"))]
+    use tracing_subscriber::prelude::*;
 
     fn subdivided_simplex_tds<const D: usize>(vertices: &[Vertex<(), D>]) -> Tds<(), (), D> {
         assert_eq!(vertices.len(), D + 2);
@@ -7296,8 +7298,6 @@ mod tests {
 
         #[cfg(feature = "count-allocations")]
         {
-            use tracing_subscriber::prelude::*;
-
             // A registry without an output layer excludes formatting costs.
             let allocations = |field| {
                 let subscriber = tracing_subscriber::registry().with(filter(field));

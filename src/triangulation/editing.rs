@@ -175,6 +175,9 @@ mod tests {
     use crate::triangulation::validation::ValidationPolicy;
     use crate::{DelaunayTriangulationBuilder, vertex};
 
+    #[derive(Clone, Copy)]
+    struct Label(u8);
+
     /// Supplies a convex quadrilateral with the strictly non-Delaunay diagonal.
     fn non_delaunay_quad() -> Triangulation<RobustKernel<f64>, u32, u32, 2> {
         let vertices = [
@@ -298,8 +301,6 @@ mod tests {
 
     #[test]
     fn deletion_only_requires_copyable_labels() {
-        #[derive(Clone, Copy)]
-        struct Label(u8);
         let vertices = [[0., 0.], [1., 0.], [0., 1.], [0.2, 0.2]]
             .map(|p| vertex!(p; data = Label(9)).unwrap());
         let tds = TdsBuilder::new(&vertices, &[vec![0, 1, 3], vec![1, 2, 3], vec![2, 0, 3]])

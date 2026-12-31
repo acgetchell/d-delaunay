@@ -907,8 +907,10 @@ mod tests {
 
     #[test]
     fn periodic_insertion_bisects_cubic_lattice_on_t3() {
-        // The six Freudenthal tetrahedra in a cube represent one site in
-        // the quotient. Order the lifted slots for positive homogeneous sign.
+        // Each ordered pair of distinct axes fixes the third axis, giving
+        // the six Freudenthal–Kuhn tetrahedra (REFERENCES.md [11, 12]).
+        // All eight corners are lifts of one site. Order the lifted slots
+        // for positive homogeneous sign.
         let mut tds = Tds::<(), (), 3>::empty();
         let origin = tds
             .insert_vertex_with_mapping(vertex!([0.0; 3]).unwrap())

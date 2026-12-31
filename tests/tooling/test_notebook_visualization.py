@@ -246,6 +246,37 @@ def test_large_offset_axes_preserve_unit_length() -> None:
     assert units == pytest.approx([units[0]] * 3)
 
 
+def test_tiny_point_cloud_with_a_constant_offset_axis() -> None:
+    points = {"a": (1.0, 0.0, 0.0), "b": (1.0, 1e-20, 1e-20)}
+    mesh = Visualization3D({}, points, {}, {}, [], [])
+    lower, upper = mesh.axis_limits[0]
+    assert lower < 1.0 < upper
+    for low, high in mesh.axis_limits[1:]:
+        assert high - low == pytest.approx(2.36e-20, abs=0.0, rel=1e-14)
+    local, _ = visualization_module.plot_geometry(mesh)
+    assert local.coordinates["a"][1] < local.coordinates["b"][1]
+
+
+def test_explicit_window_rejects_unrepresentable_normalized_span() -> None:
+    window = ((0.0, 1e200), (0.0, 1e-200), (0.0, 1.0))
+    with pytest.raises(ValueError, match=r"normalized display.*axis y"):
+        Visualization3D({}, {"a": (0.0, 0.0, 0.0)}, {}, {}, [], [], display_window=window)
+
+
+def test_plot_geometry_preserves_thin_tetrahedron(tmp_path: Path) -> None:
+    artifact = visualization_artifact()
+    artifact["vertices"][1]["coordinates"][0] = 1e-20
+    path = tmp_path / "thin.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    mesh = load_visualization_3d(path)
+    local, _ = visualization_module.plot_geometry(mesh)
+    assert len(set(local.coordinates.values())) == 4
+    a, b, c, d = (local.coordinates[key] for key in "abcd")
+    volume = (b[0] - a[0]) * (c[1] - a[1]) * (d[2] - a[2]) / 6
+    width = mesh.axis_limits[0][1] - mesh.axis_limits[0][0]
+    assert volume == pytest.approx(1e-20 / (6 * width**3), abs=0.0, rel=1e-14)
+
+
 def test_plot_geometry_preserves_mesh_and_hull_alignment_before_zoom() -> None:
     """Exercise asymmetric display spans without requiring the plotting extra."""
     x = float(2**53)

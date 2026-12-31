@@ -1106,6 +1106,7 @@ pub fn insphere_lifted<const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::kernel::{AdaptiveKernel, Kernel};
     use crate::geometry::matrix::DeterminantSign::{Negative, Positive, Zero};
     use crate::geometry::matrix::matrix_set as try_matrix_set;
     use crate::geometry::matrix::test_support::with_la_stack_matrix;
@@ -1117,24 +1118,42 @@ mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
 
-    #[test]
-    fn exact_periodic_ties_preserve_kernel_policy_across_charts() {
-        use crate::geometry::kernel::{AdaptiveKernel, Kernel};
-        // A rectangle across a seam. The short side involves an increment
-        // that is lost on translating the right pair to its lifted chart.
+    fn check_exact_periodic_signs<const D: usize>() {
+        // A rectangle across the seam, extended by one vertex along
+        // each additional axis. The fourth corner is still co-spherical.
         let delta = 2.0_f64.powi(-55);
-        let original = [[0.75, 0.], [delta, 0.], [0.75, 0.5], [delta, 0.5]];
+        let mut base = [0.0; D];
+        base[0] = -0.25;
+        let mut reference = vec![base; D + 2];
+        reference[1][0] = delta;
+        for axis in 1..D {
+            reference[axis + 1][axis] = 0.5;
+        }
+        reference[D + 1][0] = delta;
+        reference[D + 1][1] = 0.5;
         let adaptive = AdaptiveKernel::<f64>::new();
-        // In the reference chart every coordinate is representable.
-        let reference = [[-0.25, 0.], [delta, 0.], [-0.25, 0.5], [delta, 0.5]]
-            .map(|point| Point::try_new(point).unwrap());
-        let expected = adaptive.in_sphere(&reference[..3], &reference[3]).unwrap();
+        let points: Vec<_> = reference
+            .iter()
+            .map(|&p| Point::try_new(p).unwrap())
+            .collect();
+        let expected = adaptive.in_sphere(&points[..=D], &points[D + 1]).unwrap();
         assert_ne!(expected, 0);
         for shift in [-1, 0, 1] {
-            let lifted = original.map(|point| {
-                let offset = shift + i64::from(point[0] < 0.5);
-                exact_periodic_image(&point, &[1.; 2], [offset, 0])
-            });
+            let lift = |mut point: [f64; D]| {
+                let mut offset = [0; D];
+                offset[0] = shift + i64::from(point[0] >= 0.0);
+                if point[0] < 0.0 {
+                    point[0] += 1.0;
+                }
+                exact_periodic_image(&point, &[1.; D], offset)
+            };
+            let mut lifted: Vec<_> = reference.iter().copied().map(lift).collect();
+            let sign = if D.is_multiple_of(2) {
+                Orientation::POSITIVE
+            } else {
+                Orientation::NEGATIVE
+            };
+            assert_eq!(exact_lift_orientation(&lifted[..=D]), Ok(sign));
             assert_eq!(
                 exact_lift_insphere(&lifted, PeriodicTiePolicy::Boundary),
                 Ok(0)
@@ -1142,6 +1161,26 @@ mod tests {
             assert_eq!(
                 exact_lift_insphere(&lifted, PeriodicTiePolicy::Symbolic),
                 Ok(expected)
+            );
+            for (x, sign) in [(-0.125, 1), (0.25, -1)] {
+                let mut query = base;
+                query[0] = x;
+                lifted[D + 1] = lift(query);
+                assert_eq!(
+                    exact_lift_insphere(&lifted, PeriodicTiePolicy::RejectFlat),
+                    Ok(sign)
+                );
+            }
+            lifted[D] = lifted[0].clone();
+            assert_eq!(
+                exact_lift_orientation(&lifted[..=D]),
+                Ok(Orientation::DEGENERATE)
+            );
+            assert_matches!(
+                exact_lift_insphere(&lifted, PeriodicTiePolicy::RejectFlat),
+                Err(CoordinateConversionError::DegenerateSimplex {
+                    dimension, reason: DegenerateSimplexReason::ZeroOrientation
+                }) if dimension == D
             );
         }
     }
@@ -1356,6 +1395,17 @@ mod tests {
             "exercise the certified exclusion path in {D}D"
         );
     }
+
+    macro_rules! exact_periodic_tests {
+        ($($dim:literal),+) => { pastey::paste! { $(
+            #[test]
+            fn [<exact_periodic_signs_and_ties_ $dim d>]() {
+                check_exact_periodic_signs::<$dim>();
+            }
+        )+ } };
+    }
+
+    exact_periodic_tests!(2, 3, 4, 5);
 
     macro_rules! interval_adapter_tests {
         ($($dim:literal),+ $(,)?) => {

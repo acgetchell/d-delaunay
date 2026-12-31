@@ -1606,7 +1606,15 @@ fn validate_periodic_translates<const D: usize>(
         if std::ptr::eq(first, second) && *shift == [0; D] {
             return Ok(());
         }
-        let translated = translated_simplex(second, domain, shift)?;
+        let translated = match translated_simplex(second, domain, shift) {
+            Ok(translated) => translated,
+            Err(TriangulationRealizationValidationError::CoordinateValidation { .. }) => {
+                // Both stored charts are valid. A search translation can
+                // exceed binary64 even when its shared face is finite.
+                return validate_exact_translate(first, second, domain, shift);
+            }
+            Err(error) => return Err(error),
+        };
         if bounding_boxes_overlap(first, &translated) {
             let lifted = first.needs_exact_lift(domain) || translated.needs_exact_lift(domain);
             if !lifted && try_validate_full_facet_pair(first, &translated)? {
@@ -1623,6 +1631,39 @@ fn validate_periodic_translates<const D: usize>(
         validate_periodic_translates(first, second, domain, shift_ranges, axis + 1, shift)?;
     }
     Ok(())
+}
+
+/// Keep labels in the original finite chart. The exact solver uses the
+/// rational lifts below for all geometry, including the translated basis.
+fn validate_exact_translate<const D: usize>(
+    first: &RealizedSimplex<D>,
+    second: &RealizedSimplex<D>,
+    domain: &ToroidalDomain<D>,
+    shift: &[i32; D],
+) -> Result<(), TriangulationRealizationValidationError> {
+    let canonical = second
+        .canonical_coordinates
+        .as_deref()
+        .unwrap_or_else(|| second.realization.coordinates());
+    let labels = second
+        .realization
+        .labels()
+        .iter()
+        .map(|label| label.translated(shift));
+    let chart = LabeledSimplexRealization::try_new(labels, canonical.iter().copied())
+        .map_err(|source| labeled_simplex_error_to_realized_simplex_error(source, second))?;
+    let points: Vec<_> = canonical
+        .iter()
+        .zip(chart.labels())
+        .map(|(point, label)| exact_periodic_image(point, domain.periods(), label.offset))
+        .collect();
+    let result = validate_lifted_intersection(
+        &first.realization,
+        &chart,
+        &first.exact_lift(domain),
+        &points,
+    );
+    intersection_validation_result(first, second, result)
 }
 
 /// Computes the finite integer shift range needed to test possible periodic overlaps.
@@ -1878,6 +1919,14 @@ fn validate_simplex_pair_intersection<const D: usize>(
             )
         },
     );
+    intersection_validation_result(first, second, result)
+}
+
+fn intersection_validation_result<const D: usize>(
+    first: &RealizedSimplex<D>,
+    second: &RealizedSimplex<D>,
+    result: Result<(), SimplexIntersectionFailure<RealizedVertexIdentity<D>>>,
+) -> Result<(), TriangulationRealizationValidationError> {
     match result {
         Ok(()) => Ok(()),
         Err(SimplexIntersectionFailure::InvalidLabels { operand, source }) => {
@@ -3295,6 +3344,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_period_edge_accepts_exact_self_translates() {
+        let topology = GlobalTopology::try_toroidal(
+            [f64::MAX, 1.0],
+            ToroidalConstructionMode::PeriodicImagePoint,
+        )
+        .unwrap();
+        let mut tds = Tds::<(), (), 2>::empty();
+        let a = tds
+            .insert_vertex_with_mapping(test_vertex([0.0, 0.0]))
+            .unwrap();
+        let b = tds
+            .insert_vertex_with_mapping(test_vertex([0.0, 0.5]))
+            .unwrap();
+        tds.insert_simplex_with_mapping(
+            Simplex::try_new_periodic([a, a, b], [[0, 0], [1, 0], [0, 0]]).unwrap(),
+        )
+        .unwrap();
+        // The neighboring charts touch only at a. The far endpoint of
+        // the positive translate lies at 2 * MAX, outside binary64.
+        let tri = tri_from_tds_with_topology(tds, topology);
+        tri.is_valid_realization().unwrap();
     }
 
     #[test]

@@ -45,3 +45,11 @@ runs:
         uv run --isolated benchmark-utils compare # --locked
         # ok: delaunay.github-actions.uv-run-locked-in-workflows
         uv run --isolated --locked research-repo-tools toolchain run -- uv sync --locked
+        # ok: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run "--locked" python --version
+        # ok: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run --group dev '--locked' python --version
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run python script.py "--locked"
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run python script.py '--locked'

@@ -989,10 +989,12 @@ mod tests {
     use crate::geometry::traits::coordinate::InvalidCoordinateValue;
     use crate::geometry::util::circumsphere::CircumcenterError;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::vertex;
     use slotmap::KeyData;
     use std::{
         assert_matches,
+        cell::Cell,
         error::Error,
         mem::{align_of, size_of},
         ptr,
@@ -1003,7 +1005,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
     thread_local! {
-        pub(super) static PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PREDICATE_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     #[test]
@@ -1837,9 +1839,7 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let original_vertices = {
             let simplex = tds.simplex(simplex_key).unwrap();
@@ -1881,9 +1881,7 @@ mod tests {
             test_vertex([0.0, 1.0]),
         ];
 
-        let mut tds =
-            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
-                .unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let simplex = tds.simplex_mut(simplex_key).unwrap();
         simplex.ensure_neighbors_buffer_mut().truncate(2); // wrong length (expected 3)

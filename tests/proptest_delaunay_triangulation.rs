@@ -31,6 +31,8 @@
 //! case and the exact global empty-circumsphere check when the stronger local
 //! flip-normal-form check is inconclusive.
 
+#[path = "common/owner_snapshot.rs"]
+mod owner_snapshot;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
@@ -49,22 +51,23 @@ use delaunay::vertex;
 use delaunay::vertices_from_points;
 use la_stack::{BigInt, BigRational};
 use num_traits::{One, Zero};
+use owner_snapshot::{FailureSnapshot, snapshot_failure_state};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use proptest_config::{repository_default, with_default_cases};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{array, cell::RefCell, collections::HashSet, time::Instant};
 
-/// Captures the exact serialized TDS plus its runtime topology generation.
+/// Include runtime identities and incidence omitted by UUID-based serialization.
 fn rollback_state<K, const D: usize>(
     triangulation: &DelaunayTriangulation<K, (), (), D>,
-) -> Result<(u64, serde_json::Value), serde_json::Error>
+) -> Result<(FailureSnapshot<D>, serde_json::Value), serde_json::Error>
 where
     K: Clone,
 {
-    let generation = triangulation.as_triangulation().topology_generation();
+    let state = snapshot_failure_state(triangulation.as_triangulation());
     let tds = triangulation.clone().into_triangulation().into_tds();
-    serde_json::to_value(tds).map(|snapshot| (generation, snapshot))
+    serde_json::to_value(tds).map(|snapshot| (state, snapshot))
 }
 
 // =============================================================================
@@ -717,6 +720,16 @@ fn regression_insertion_order_3d_case_001() {
 // INCREMENTAL INSERTION VALIDITY TESTS
 // =============================================================================
 
+/// A hint simplex can span at most the bounds of its containing point set.
+fn duplicate_tolerance_bound<const D: usize>(lo: &[f64; D], hi: &[f64; D]) -> f64 {
+    let span = lo
+        .iter()
+        .zip(hi)
+        .fold(0.0_f64, |length, (a, b)| length.hypot(b - a));
+    let scale = lo.iter().chain(hi).fold(0.0_f64, |m, x| m.max(x.abs()));
+    (1e-10 * span).max(16.0 * f64::EPSILON * scale)
+}
+
 /// Bound the duplicate policy independently of the private cached location hint.
 /// With no hint, the relative term is a fraction of the nearest distance and
 /// cannot admit a nonzero distance. A live hint can also use its simplex span.
@@ -751,12 +764,7 @@ fn duplicate_distance_bounds<const D: usize>(
                 hi[i] = hi[i].max(coords[i]);
             }
         }
-        let span = lo
-            .iter()
-            .zip(hi)
-            .fold(0.0_f64, |length, (a, b)| length.hypot(b - a));
-        let scale = lo.iter().chain(&hi).fold(magnitude, |m, x| m.max(x.abs()));
-        upper = upper.max(1e-10 * span).max(16.0 * f64::EPSILON * scale);
+        upper = upper.max(duplicate_tolerance_bound(&lo, &hi));
     }
     (nearest, floor, upper)
 }
@@ -1402,18 +1410,85 @@ where
 {
     prop_assert!(!a.iter().map(Vertex::uuid).eq(b.iter().map(Vertex::uuid)));
     for input in [a, b] {
-        let dt = DelaunayTriangulation::builder(input)
-            .topology_guarantee(TopologyGuarantee::PLManifold)
-            .construction_options(
-                ConstructionOptions::default().with_insertion_order(InsertionOrderStrategy::Input),
-            )
+        let builder = || {
+            DelaunayTriangulation::builder(input)
+                .topology_guarantee(TopologyGuarantee::PLManifold)
+                .construction_options(
+                    ConstructionOptions::default()
+                        .with_insertion_order(InsertionOrderStrategy::Input),
+                )
+        };
+        let dt = builder()
             .build()
             .map_err(|error| TestCaseError::fail(format!("{D}D input order failed: {error:?}")))?;
-        prop_assert_eq!(dt.number_of_vertices(), input.len());
         dt.validate()
             .map_err(|error| TestCaseError::fail(format!("{D}D input order invalid: {error:?}")))?;
+        let retained: HashSet<_> = dt.vertices().map(|(_, vertex)| vertex.uuid()).collect();
+        let missing: Vec<_> = input
+            .iter()
+            .filter(|vertex| !retained.contains(&vertex.uuid()))
+            .collect();
+        prop_assert_eq!(dt.number_of_vertices() + missing.len(), input.len());
+        if missing.is_empty() {
+            continue;
+        }
+
+        // Bit-distinct sites can be duplicates for a particular insertion hint.
+        // Verify both the reported reason and a geometric bound independent
+        // of the hint, which may no longer exist in the finished triangulation.
+        let (reported, stats) = builder().build_with_statistics().map_err(|error| {
+            TestCaseError::fail(format!("{D}D statistics build failed: {error:?}"))
+        })?;
+        prop_assert_eq!(
+            reported
+                .vertices()
+                .map(|(_, v)| v.uuid())
+                .collect::<HashSet<_>>(),
+            retained
+        );
+        prop_assert_eq!(stats.skipped_degeneracy, 0);
+        prop_assert_eq!(stats.skipped_duplicate, missing.len());
+        let mut lo = *input[0].point().coords();
+        let mut hi = lo;
+        for v in input {
+            for (axis, &x) in v.point().coords().iter().enumerate() {
+                lo[axis] = lo[axis].min(x);
+                hi[axis] = hi[axis].max(x);
+            }
+        }
+        let bound = duplicate_tolerance_bound(&lo, &hi);
+        for v in &missing {
+            let (nearest, _, _) = duplicate_distance_bounds(&dt, v.point().coords());
+            prop_assert!(
+                nearest <= bound,
+                "missing vertex {:?} is {nearest} from the nearest site, beyond {bound}",
+                v.uuid()
+            );
+        }
+        for sample in &stats.skip_samples {
+            prop_assert!(missing.iter().any(|v| v.uuid() == sample.uuid));
+            prop_assert!(
+                matches!(sample.error, InsertionError::DuplicateCoordinates { .. }),
+                "unexpected skip: {:?}",
+                sample.error
+            );
+        }
     }
     Ok(())
+}
+
+#[test]
+fn input_orders_account_for_near_duplicates() {
+    let a = [
+        vertex!([1.0, 1.0]).unwrap(),
+        vertex!([2.0, 1.0]).unwrap(),
+        vertex!([1.0, 2.0]).unwrap(),
+        vertex!([1.25, 1.25]).unwrap(),
+        vertex!([1.25_f64.next_up(), 1.25]).unwrap(),
+    ];
+    let mut b = a;
+    b.swap(3, 4);
+    check_input_orders(&a, &b).unwrap();
 }
 
 #[test]

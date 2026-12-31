@@ -1008,6 +1008,7 @@ mod tests {
     use slotmap::KeyData;
     use std::assert_matches;
     use std::iter::once;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
     thread_local! {
@@ -1511,8 +1512,6 @@ mod tests {
 
     #[test]
     fn ridge_trace_filters_preserve_budget_for_the_matching_handle() {
-        use tracing_subscriber::filter::filter_fn;
-
         let fixture = RidgeDiagnosticFixture3d::new();
         let mut diagnostics = RepairDiagnostics::default();
         let options = crate::diagnostics::TraceOptions {

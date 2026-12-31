@@ -398,10 +398,12 @@ mod tests {
                     .append_unique_simplex(simplex_key(id), &[hub, hub, hub])
                     .unwrap();
             }
+            let before = index.as_map().clone();
             let error = index
                 .append_unique_simplex(simplex_key(degree + 1), &[hub, vertex_key(2)])
                 .unwrap_err();
             assert_matches!(error, TdsError::VertexNotFound { .. });
+            assert_eq!(index.as_map(), &before);
             assert_eq!(
                 index.number_of_simplices(hub),
                 usize::try_from(degree).unwrap()

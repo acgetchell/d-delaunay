@@ -75,6 +75,16 @@ def review(args: list[str], mode: str, report: str, status: int) -> int:
     return status
 
 
+def git_cli() -> None:
+    """Supply a clean repository through a native Git entry point."""
+    git(sys.argv[1:], diverged=False)
+
+
+def review_cli() -> int:
+    """Propagate the selected provider status through a native entry point."""
+    return review(sys.argv[1:], "review", "AGENTS.md", int(os.environ["REVIEW_STATUS"]))
+
+
 def main(args: list[str]) -> int:
     """Dispatch one checked fixture mode with data from the adjacent file."""
     config = json.loads(Path(__file__).with_suffix(".json").read_bytes())

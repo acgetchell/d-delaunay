@@ -528,11 +528,12 @@ mod tests {
     use crate::core::collections::FastHashMap;
     use crate::core::tds::rollback::test_support::NonClonePayload;
     use crate::core::tds::{TdsBuilder, TdsSnapshot};
+    use crate::core::traits::DataSerialize;
     use crate::geometry::point::Point;
     use crate::vertex;
     use std::sync::atomic::AtomicUsize;
 
-    #[derive(Debug)]
+    #[derive(Debug, serde::Serialize)]
     struct PanicsOnDrop;
 
     impl Drop for PanicsOnDrop {
@@ -563,6 +564,8 @@ mod tests {
     fn rollback_restores_metadata_before_dropping_inserted_payloads() {
         for retry in [false, true] {
             let mut tds = Tds::<PanicsOnDrop, (), 2>::empty();
+            tds.validate().unwrap();
+            let before = owner_snapshot(&tds);
             let initial = tds.generation();
             let vertex = vertex![0.0, 0.0; data = PanicsOnDrop].unwrap();
             let uuid = vertex.uuid();
@@ -583,7 +586,7 @@ mod tests {
             assert_eq!(tds.vertex_key_from_uuid(&uuid), None);
             assert_eq!(tds.number_of_vertices(), 0);
             assert_eq!(tds.generation(), initial);
-            tds.validate().unwrap();
+            assert_owner_restored(&tds, &before);
             // The same UUID must be available for an immediate retry.
             let replacement =
                 Vertex::try_new_with_uuid(Point::try_new([1.0, 2.0]).unwrap(), uuid, None).unwrap();
@@ -595,7 +598,7 @@ mod tests {
             assert_eq!(next.tds_mut().vertex_key_from_uuid(&uuid), Some(key));
             next.rollback();
             assert_eq!(tds.vertex_key_from_uuid(&uuid), None);
-            tds.validate().unwrap();
+            assert_owner_restored(&tds, &before);
         }
     }
 
@@ -640,8 +643,8 @@ mod tests {
         identity: Arc<Uuid>,
     }
 
-    fn owner_snapshot<const D: usize>(
-        tds: &Tds<NonClonePayload, NonClonePayload, D>,
+    fn owner_snapshot<U: DataSerialize, V: DataSerialize, const D: usize>(
+        tds: &Tds<U, V, D>,
     ) -> OwnerStateEvidence {
         OwnerStateEvidence {
             serialized: serde_json::to_value(tds).unwrap(),
@@ -664,8 +667,8 @@ mod tests {
         }
     }
 
-    fn assert_owner_restored<const D: usize>(
-        tds: &Tds<NonClonePayload, NonClonePayload, D>,
+    fn assert_owner_restored<U: DataSerialize, V: DataSerialize, const D: usize>(
+        tds: &Tds<U, V, D>,
         before: &OwnerStateEvidence,
     ) {
         assert!(Arc::ptr_eq(tds.identity(), &before.identity));

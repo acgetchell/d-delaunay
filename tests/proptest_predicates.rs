@@ -10,6 +10,7 @@
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 
+use delaunay::prelude::geometry::Orientation::{DEGENERATE, NEGATIVE, POSITIVE};
 use delaunay::prelude::geometry::*;
 use proptest::prelude::*;
 
@@ -327,8 +328,6 @@ repo_proptest! {
         base in prop::array::uniform3(finite_coordinate()),
         side_lengths in prop::array::uniform3(well_conditioned_edge_length()),
     ) {
-        use Orientation::{DEGENERATE, NEGATIVE, POSITIVE};
-
         // With a trailing column of ones the initial determinant is -dx * dy * dz.
         // Moving the first row to the end takes three swaps, reversing its sign.
         let tetrahedron = axis_aligned_simplex(base, side_lengths);

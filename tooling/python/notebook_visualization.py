@@ -48,7 +48,7 @@ class Visualization3D:
         coordinates = {key: point3(list(value)) for key, value in self.coordinates.items()}
         object.__setattr__(self, "coordinates", MappingProxyType(coordinates))
         if display_window is None:
-            limits = coordinate_axis_limits(list(coordinates.values()))
+            limits = coordinate_axis_limits(list(coordinates.values()), point_cloud=not self.simplices)
         else:
             if not coordinates:
                 msg = "an explicit display window requires a nonempty point cloud"
@@ -57,6 +57,7 @@ class Visualization3D:
             if any(not low <= value <= high for point in coordinates.values() for value, (low, high) in zip(point, limits, strict=True)):
                 msg = "explicit display window must contain every vertex"
                 raise ValueError(msg)
+        _plot_scale(limits)
         object.__setattr__(self, "axis_limits", limits)
         for name in ("simplices", "neighbors"):
             object.__setattr__(self, name, MappingProxyType({key: tuple(value) for key, value in getattr(self, name).items()}))
@@ -518,7 +519,7 @@ def _checked_display_limits(lower: float, upper: float, context: str) -> tuple[f
     return (lower, upper)
 
 
-def coordinate_axis_limits(points: list[Point3]) -> AxisLimits:
+def coordinate_axis_limits(points: list[Point3], *, point_cloud: bool = True) -> AxisLimits:
     """Return equal-scale 3D plot limits, rejecting unrepresentable bounds."""
     if not points:
         message = "cannot compute display limits for an empty point cloud"
@@ -536,7 +537,13 @@ def coordinate_axis_limits(points: list[Point3]) -> AxisLimits:
     for axis, minimum, span in zip("xyz", minima, spans, strict=True):
         # The checked span avoids overflowing the sum of same-sign endpoints.
         center = minimum + span / 2.0
-        limits.append(_checked_display_limits(center - half_span, center + half_span, f"derived display limits for axis {axis}"))
+        lower, upper = center - half_span, center + half_span
+        # A bare point cloud can be planar. Pad just its constant axis
+        # when the shared margin is below one representable step. A
+        # full-dimensional tetrahedral mesh still needs a valid 3D extent.
+        if point_cloud and span == 0.0 and lower == upper:
+            lower, upper = math.nextafter(center, -math.inf), math.nextafter(center, math.inf)
+        limits.append(_checked_display_limits(lower, upper, f"derived display limits for axis {axis}"))
     return (limits[0], limits[1], limits[2])
 
 
@@ -703,19 +710,30 @@ def edge_sort_key(edge: Edge, point_map: Mapping[str, Point3]) -> tuple[float, f
     return (*_edge_midpoint(edge, point_map), math.dist(point_map[edge[0]], point_map[edge[1]]))
 
 
+def _plot_scale(limits: AxisLimits) -> tuple[Fraction, list[float]]:
+    """Require one common divisor that keeps every normalized axis open."""
+    spans = [Fraction(high) - Fraction(low) for low, high in limits]
+    width = max(spans)
+    half = [float(span / (2 * width)) for span in spans]
+    for axis, radius in zip("xyz", half, strict=True):
+        if radius == 0.0:
+            raise ValueError(f"normalized display limits collapse on axis {axis}")
+    return width, half
+
+
 def plot_geometry(visualization: Visualization3D, hull_facets: Sequence[HullFacet] = ()) -> tuple[Visualization3D, list[HullFacet]]:
     """Move the mesh and its view into the same local coordinates before zooming.
 
-    Matplotlib widens limits that are tiny relative to their offset. Subtract
-    the lower bound first so even a midpoint between adjacent floats survives.
-    One common divisor preserves lengths and angles across all three axes.
+    Matplotlib widens limits that are tiny relative to their offset. Center
+    and scale exactly before rounding so small displacements near the center
+    and midpoints between adjacent floats survive the translation.
     """
     limits = visualization.axis_limits
-    width = max(high - low for low, high in limits)
-    half = [(high - low) / width / 2 for low, high in limits]
+    width, half = _plot_scale(limits)
+    centers = [(Fraction(low) + Fraction(high)) / 2 for low, high in limits]
 
     def local(point: Point3) -> Point3:
-        values = [(value - low) / width - radius for value, (low, _), radius in zip(point, limits, half, strict=True)]
+        values = [float((Fraction(value) - center) / width) for value, center in zip(point, centers, strict=True)]
         return (values[0], values[1], values[2])
 
     window = ((-half[0], half[0]), (-half[1], half[1]), (-half[2], half[2]))

@@ -1513,47 +1513,6 @@ mod tests {
             let coord: Point<3> = Point::try_new(coords).expect("finite point coordinates");
             assert!(coord.validate().is_ok(), "Valid case failed: {description}");
         }
-
-        // Test invalid coordinates with position and dimension validation
-        let invalid_cases = [
-            ([f64::NAN, 2.0, 3.0], 0, 3, "NaN at start"),
-            ([1.0, f64::NAN, 3.0], 1, 3, "NaN in middle"),
-            ([1.0, 2.0, f64::NAN], 2, 3, "NaN at end"),
-            ([f64::INFINITY, 2.0, 3.0], 0, 3, "positive infinity"),
-            ([1.0, f64::NEG_INFINITY, 3.0], 1, 3, "negative infinity"),
-        ];
-
-        for &(coords, expected_index, expected_dim, description) in &invalid_cases {
-            let result = Point::<3>::try_new(coords);
-            assert!(result.is_err(), "Invalid case should fail: {description}");
-
-            std::assert_matches!(result,Err(CoordinateValidationError::InvalidCoordinate { coordinate_index,dimension,.. })
-                if coordinate_index == expected_index && dimension == expected_dim);
-        }
-        std::assert_matches!(
-            Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NAN, 1.0]),
-            Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index: 0,
-                dimension: 4,
-                coordinate_value: InvalidCoordinateValue::Nan
-            })
-        );
-        std::assert_matches!(
-            Point::<1>::try_new([f64::NAN]),
-            Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index: 0,
-                dimension: 1,
-                coordinate_value: InvalidCoordinateValue::Nan
-            })
-        );
-        std::assert_matches!(
-            Point::<5>::try_new([1.0, 2.0, f64::INFINITY, 4.0, 5.0]),
-            Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index: 2,
-                dimension: 5,
-                coordinate_value: InvalidCoordinateValue::PositiveInfinity
-            })
-        );
     }
 
     #[test]

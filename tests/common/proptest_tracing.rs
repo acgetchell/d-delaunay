@@ -2,26 +2,30 @@
 
 #![forbid(unsafe_code)]
 
+use std::{fmt::Debug, sync::Once};
+use tracing_subscriber::{EnvFilter, fmt};
+
+/// Install a filtered test writer at most once per property test binary.
 pub fn init_tracing() {
-    static INIT: std::sync::Once = std::sync::Once::new();
+    static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+        let _ = fmt().with_env_filter(filter).with_test_writer().try_init();
     });
 }
 
 /// Keep failure context available even when the subscriber filters every event.
+///
+/// # Panics
+///
+/// Panics with the rejection summary and original error when the property fails.
 pub fn report_cases(
     property: &str,
     target_cases: u32,
     generated: usize,
     accepted: usize,
-    stats: &impl std::fmt::Debug,
-    result: Result<(), impl std::fmt::Debug>,
+    stats: &impl Debug,
+    result: Result<(), impl Debug>,
 ) {
     let rate = (accepted as u128 * 10_000) / generated.max(1) as u128;
     let rejected_total = generated.saturating_sub(accepted);

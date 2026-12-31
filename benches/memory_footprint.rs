@@ -31,6 +31,11 @@ use profiling_fixtures::{
 use profiling_fixtures::{
     bench_time, criterion_config, measure_construction_with_memory, scale_cases, seed_for_case,
 };
+#[cfg(feature = "bench-logging")]
+use profiling_fixtures::{
+    benchmark_logging::{setup_filter, with_setup_logging},
+    log_memory_sample,
+};
 #[cfg(feature = "count-allocations")]
 use std::env;
 
@@ -63,10 +68,7 @@ where
             let sample =
                 measure_construction_with_memory::<D, true>(n_points, seed, memory_usage_kib);
             #[cfg(feature = "bench-logging")]
-            profiling_fixtures::benchmark_logging::with_setup_logging(
-                profiling_fixtures::benchmark_logging::setup_filter(),
-                || profiling_fixtures::log_memory_sample(&sample),
-            );
+            with_setup_logging(setup_filter(), || log_memory_sample(&sample));
             black_box(sample);
         });
 

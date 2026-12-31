@@ -850,6 +850,8 @@ where
 mod tests {
     use std::assert_matches;
 
+    use crate::core::simplex::Simplex;
+    use crate::prelude::validation::ValidationPolicy;
     use crate::tds::Tds;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use slotmap::KeyData;
@@ -994,6 +996,83 @@ mod tests {
                 (first == *a && second == *b) || (first == *b && second == *a)
             })
             .expect("reported k=2 inserted edge should be live")
+    }
+
+    fn flip_t2_diagonal(shift: i8) -> (RobustTri2, [VertexKey; 12]) {
+        // The diagonal 4--1 flips to 0--5. In triangle [0, 4, 5] the
+        // determinant is 2^-52, but rounding the image at x + 32 loses it.
+        let mut tds = Tds::<(), (), 2>::empty();
+        let keys: [_; 12] = std::array::from_fn(|index| {
+            let point = match index {
+                4 => [0.25 + 2.0_f64.powi(-50), 0.125],
+                1 => [0.25, 0.375],
+                _ => [
+                    [0.0, 0.5, 0.75][index / 4],
+                    [0.0, 0.25, 0.625, 0.8125][index % 4],
+                ],
+            };
+            tds.insert_vertex_with_mapping(vertex!(point).unwrap())
+                .unwrap()
+        });
+        for i in 0..3 {
+            for j in 0..4 {
+                for slots in [
+                    [(i, j), (i + 1, j), (i, j + 1)],
+                    [(i + 1, j), (i + 1, j + 1), (i, j + 1)],
+                ] {
+                    let vertices = slots.map(|(x, y)| keys[(x % 3) * 4 + y % 4]);
+                    let offsets = slots.map(|(x, y)| [shift + i8::from(x == 3), i8::from(y == 4)]);
+                    tds.insert_simplex_with_mapping(
+                        Simplex::try_new_periodic(vertices.as_slice(), offsets.as_slice()).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        tds.assign_neighbors().unwrap();
+        tds.assign_incident_simplices().unwrap();
+        let topology =
+            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap();
+        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
+            .global_topology(topology)
+            .validation_policy(ValidationPolicy::ExplicitOnly)
+            .build()
+            .unwrap();
+        tri.validate_realization().unwrap();
+        let facet = tri
+            .simplices()
+            .find_map(|(key, simplex)| {
+                (simplex.vertices() == [keys[0], keys[4], keys[1]])
+                    .then(|| tri.facet_handle(key, 0).unwrap())
+            })
+            .expect("first grid triangle");
+        let result = tri
+            .propose_pachner(PachnerMove::K2 { facet })
+            .expect("strictly positive replacement in either chart")
+            .attempt_on(&mut tri)
+            .unwrap();
+        assert_eq!(result.direction, FlipDirection::Forward);
+        tri.validate_realization().unwrap();
+        (tri, keys)
+    }
+
+    fn flipped_t2_grid(shift: i8) -> Vec<[usize; 3]> {
+        let (tri, keys) = flip_t2_diagonal(shift);
+        let mut triangles: Vec<[usize; 3]> = tri
+            .simplices()
+            .map(|(_, simplex)| {
+                let mut face = std::array::from_fn(|i| {
+                    keys.iter()
+                        .position(|&k| k == simplex.vertices()[i])
+                        .unwrap()
+                });
+                face.sort_unstable();
+                face
+            })
+            .collect();
+        triangles.sort_unstable();
+        triangles
     }
 
     #[test]
@@ -1166,86 +1245,6 @@ mod tests {
             .expect("k=1 inverse should preserve Levels 1-3");
         dt.validate_realization()
             .expect("k=1 inverse should preserve Level 4");
-    }
-
-    fn flip_t2_diagonal(shift: i8) -> (RobustTri2, [VertexKey; 12]) {
-        use crate::core::simplex::Simplex;
-        use crate::prelude::validation::ValidationPolicy;
-
-        // The diagonal 4--1 flips to 0--5. In triangle [0, 4, 5] the
-        // determinant is 2^-52, but rounding the image at x + 32 loses it.
-        let mut tds = Tds::<(), (), 2>::empty();
-        let keys: [_; 12] = std::array::from_fn(|index| {
-            let point = match index {
-                4 => [0.25 + 2.0_f64.powi(-50), 0.125],
-                1 => [0.25, 0.375],
-                _ => [
-                    [0.0, 0.5, 0.75][index / 4],
-                    [0.0, 0.25, 0.625, 0.8125][index % 4],
-                ],
-            };
-            tds.insert_vertex_with_mapping(vertex!(point).unwrap())
-                .unwrap()
-        });
-        for i in 0..3 {
-            for j in 0..4 {
-                for slots in [
-                    [(i, j), (i + 1, j), (i, j + 1)],
-                    [(i + 1, j), (i + 1, j + 1), (i, j + 1)],
-                ] {
-                    let vertices = slots.map(|(x, y)| keys[(x % 3) * 4 + y % 4]);
-                    let offsets = slots.map(|(x, y)| [shift + i8::from(x == 3), i8::from(y == 4)]);
-                    tds.insert_simplex_with_mapping(
-                        Simplex::try_new_periodic(vertices.as_slice(), offsets.as_slice()).unwrap(),
-                    )
-                    .unwrap();
-                }
-            }
-        }
-        tds.assign_neighbors().unwrap();
-        tds.assign_incident_simplices().unwrap();
-        let topology =
-            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
-                .unwrap();
-        let mut tri = TriangulationBuilder::new(tds, RobustKernel::new())
-            .global_topology(topology)
-            .validation_policy(ValidationPolicy::ExplicitOnly)
-            .build()
-            .unwrap();
-        tri.validate_realization().unwrap();
-        let facet = tri
-            .simplices()
-            .find_map(|(key, simplex)| {
-                (simplex.vertices() == [keys[0], keys[4], keys[1]])
-                    .then(|| tri.facet_handle(key, 0).unwrap())
-            })
-            .expect("first grid triangle");
-        let result = tri
-            .propose_pachner(PachnerMove::K2 { facet })
-            .expect("strictly positive replacement in either chart")
-            .attempt_on(&mut tri)
-            .unwrap();
-        assert_eq!(result.direction, FlipDirection::Forward);
-        tri.validate_realization().unwrap();
-        (tri, keys)
-    }
-
-    fn flipped_t2_grid(shift: i8) -> Vec<[usize; 3]> {
-        let (tri, keys) = flip_t2_diagonal(shift);
-        let mut triangles: Vec<[usize; 3]> = tri
-            .simplices()
-            .map(|(_, simplex)| {
-                let mut face = std::array::from_fn(|i| {
-                    keys.iter()
-                        .position(|&k| k == simplex.vertices()[i])
-                        .unwrap()
-                });
-                face.sort_unstable();
-                face
-            })
-            .collect();
-        triangles.sort_unstable();
-        triangles
     }
 
     #[test]

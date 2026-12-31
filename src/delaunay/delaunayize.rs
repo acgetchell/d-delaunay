@@ -1181,6 +1181,8 @@ mod tests {
     };
     use crate::geometry::kernel::{AdaptiveKernel, RobustKernel};
     use crate::tds::{Tds, TdsError, VertexKey};
+    use crate::triangulation::builder::TriangulationBuilder;
+    use crate::triangulation::pachner::{PachnerMove, PachnerMoves};
     use crate::validation::DelaunayVerificationError;
     use crate::vertex;
     use slotmap::KeyData;
@@ -1353,9 +1355,6 @@ mod tests {
 
     #[test]
     fn periodic_payload_restoration_does_not_copy_to_a_new_parallel_lift() {
-        use crate::triangulation::builder::TriangulationBuilder;
-        use crate::triangulation::pachner::{PachnerMove, PachnerMoves};
-
         let (mut tds, keys) = Tds::periodic_grid_t2_for_test(false);
         let cell = |vertices: [usize; 3]| {
             let corners = vertices.map(|i| keys[i]);

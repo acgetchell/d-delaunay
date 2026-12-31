@@ -3851,7 +3851,72 @@ mod tests {
     use crate::triangulation::Triangulation;
     use crate::triangulation::flips::BistellarFlips;
     use crate::vertex;
+    use ciborium::tag::Required;
     use std::{assert_matches, cell::Cell, collections::BTreeMap};
+
+    type TaggedPayload<const T: u64> = Vec<Required<Value, T>>;
+    type TaggedOwner<const T: u64> =
+        DelaunayTriangulation<RobustKernel<f64>, TaggedPayload<T>, TaggedPayload<T>, 2>;
+
+    struct Nested<'a>(usize, &'a Cell<usize>);
+    impl Serialize for Nested<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 {
+                self.1.set(self.1.get() + 1);
+                return serializer.serialize_u8(1);
+            }
+            let child = Nested(self.0 - 1, self.1);
+            if self.0.is_multiple_of(2) {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&child)?;
+                seq.end()
+            } else {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("child", &child)?;
+                map.end()
+            }
+        }
+    }
+
+    fn check_bignum_tag<const TAG: u64>() {
+        for length in [1, 16, 17] {
+            let data = vec![Required::<_, TAG>(Value::Bytes(vec![1; length]))];
+            for vertex_slot in [true, false] {
+                let mut owner: TaggedOwner<TAG> =
+                    serde_json::from_value(triangle_checkpoint()).unwrap();
+                if vertex_slot {
+                    let key = owner.vertices().next().unwrap().0;
+                    owner.set_vertex_data(key, Some(data.clone())).unwrap();
+                } else {
+                    let key = owner.simplices().next().unwrap().0;
+                    owner.set_simplex_data(key, Some(data.clone())).unwrap();
+                }
+                let mut cbor = Vec::new();
+                if length <= 16 {
+                    assert_eq!(
+                        owner.checkpoint_manifest().unwrap_err(),
+                        DelaunayCheckpointError::AmbiguousBignumTag { tag: TAG, length }
+                    );
+                    assert!(serde_json::to_vec(&owner).is_err());
+                    assert!(ciborium::ser::into_writer(&owner, &mut cbor).is_err());
+                } else {
+                    let json = serde_json::to_vec(&owner).unwrap();
+                    ciborium::ser::into_writer(&owner, &mut cbor).unwrap();
+                    for restored in [
+                        serde_json::from_slice::<TaggedOwner<TAG>>(&json).unwrap(),
+                        ciborium::de::from_reader::<TaggedOwner<TAG>, _>(cbor.as_slice()).unwrap(),
+                    ] {
+                        let actual = if vertex_slot {
+                            restored.vertices().find_map(|(_, v)| v.data())
+                        } else {
+                            restored.simplices().find_map(|(_, s)| s.data())
+                        };
+                        assert_eq!(actual, Some(&data));
+                    }
+                }
+            }
+        }
+    }
 
     /// Establishes the proof before encoding a test fixture.
     fn encode_tds_for_test<U, V, const D: usize>(
@@ -4522,27 +4587,8 @@ mod tests {
 
     #[test]
     fn checkpoint_depth_stops_before_visiting_over_budget_child() {
-        struct Nested<'a>(usize, &'a std::cell::Cell<usize>);
-        impl Serialize for Nested<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                if self.0 == 0 {
-                    self.1.set(self.1.get() + 1);
-                    return serializer.serialize_u8(1);
-                }
-                let child = Nested(self.0 - 1, self.1);
-                if self.0.is_multiple_of(2) {
-                    let mut seq = serializer.serialize_seq(Some(1))?;
-                    seq.serialize_element(&child)?;
-                    seq.end()
-                } else {
-                    let mut map = serializer.serialize_map(Some(1))?;
-                    map.serialize_entry("child", &child)?;
-                    map.end()
-                }
-            }
-        }
-        let visits = std::cell::Cell::new(0);
-        let wrapped_visits = std::cell::Cell::new(0);
+        let visits = Cell::new(0);
+        let wrapped_visits = Cell::new(0);
         PreparedPayload::capture(&Some(Nested(248, &wrapped_visits))).unwrap();
         assert_eq!(wrapped_visits.get(), 1);
         PreparedPayload::capture(&Nested(248, &visits)).unwrap();
@@ -4614,51 +4660,8 @@ mod tests {
 
     #[test]
     fn explicit_bignum_tags_cannot_change_identity_after_capture() {
-        fn check<const TAG: u64>() {
-            use ciborium::tag::Required;
-            type Payload<const T: u64> = Vec<Required<Value, T>>;
-            type Owner<const T: u64> =
-                DelaunayTriangulation<RobustKernel<f64>, Payload<T>, Payload<T>, 2>;
-            for length in [1, 16, 17] {
-                let data = vec![Required::<_, TAG>(Value::Bytes(vec![1; length]))];
-                for vertex_slot in [true, false] {
-                    let mut owner: Owner<TAG> =
-                        serde_json::from_value(triangle_checkpoint()).unwrap();
-                    if vertex_slot {
-                        let key = owner.vertices().next().unwrap().0;
-                        owner.set_vertex_data(key, Some(data.clone())).unwrap();
-                    } else {
-                        let key = owner.simplices().next().unwrap().0;
-                        owner.set_simplex_data(key, Some(data.clone())).unwrap();
-                    }
-                    let mut cbor = Vec::new();
-                    if length <= 16 {
-                        assert_eq!(
-                            owner.checkpoint_manifest().unwrap_err(),
-                            DelaunayCheckpointError::AmbiguousBignumTag { tag: TAG, length }
-                        );
-                        assert!(serde_json::to_vec(&owner).is_err());
-                        assert!(ciborium::ser::into_writer(&owner, &mut cbor).is_err());
-                    } else {
-                        let json = serde_json::to_vec(&owner).unwrap();
-                        ciborium::ser::into_writer(&owner, &mut cbor).unwrap();
-                        for restored in [
-                            serde_json::from_slice::<Owner<TAG>>(&json).unwrap(),
-                            ciborium::de::from_reader::<Owner<TAG>, _>(cbor.as_slice()).unwrap(),
-                        ] {
-                            let actual = if vertex_slot {
-                                restored.vertices().find_map(|(_, v)| v.data())
-                            } else {
-                                restored.simplices().find_map(|(_, s)| s.data())
-                            };
-                            assert_eq!(actual, Some(&data));
-                        }
-                    }
-                }
-            }
-        }
-        check::<2>();
-        check::<3>();
+        check_bignum_tag::<2>();
+        check_bignum_tag::<3>();
     }
 
     #[test]

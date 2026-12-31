@@ -2,10 +2,13 @@
 
 //! Public API roundtrip tests for Pachner/bistellar flips.
 
+#[path = "common/owner_snapshot.rs"]
+mod owner_snapshot;
+
 use delaunay::flips::{BistellarFlips, FlipFailureKind, FlipFeasibility, FlipMutationError};
 use delaunay::prelude::construction::{
     ConstructionOptions, DelaunayError, DelaunayResult, DelaunayTriangulationBuilder,
-    GlobalTopology, InsertionOrderStrategy, TopologyGuarantee, Vertex,
+    InsertionOrderStrategy, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::geometry::{ExactPredicates, RobustKernel};
 #[cfg(feature = "slow-tests")]
@@ -16,8 +19,8 @@ use delaunay::prelude::pachner::{
     TopologyOwner, TriangleHandle, VertexKey,
 };
 use delaunay::prelude::triangulation::Triangulation;
-use delaunay::prelude::validation::ValidationPolicy;
 use delaunay::{DelaunayRefinementBuilder, TdsConstructionFailure, vertex};
+use owner_snapshot::snapshot_failure_state;
 use std::assert_matches;
 use uuid::Uuid;
 
@@ -82,73 +85,6 @@ const STABLE_POINTS_4D: &[[f64; 4]] = &[
 struct TopologySnapshot {
     vertex_uuids: Vec<Uuid>,
     simplex_vertex_uuids: Vec<Vec<Uuid>>,
-}
-
-/// Failed attempts must preserve live identities, geometry, and owner metadata,
-/// unlike successful roundtrips that may legitimately replace simplex keys.
-#[derive(Debug, PartialEq)]
-struct FailureSnapshot {
-    owner: delaunay::tds::TopologyOwnerId,
-    generation: u64,
-    global_topology: GlobalTopology<4>,
-    topology_guarantee: TopologyGuarantee,
-    validation_policy: ValidationPolicy,
-    vertices: Vec<VertexFailureSnapshot>,
-    simplices: Vec<SimplexFailureSnapshot>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct VertexFailureSnapshot {
-    key: VertexKey,
-    uuid: Uuid,
-    coordinates: [u64; 4],
-    data: Option<()>,
-    hint: Option<SimplexKey>,
-    incident: Vec<SimplexKey>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct SimplexFailureSnapshot {
-    key: SimplexKey,
-    uuid: Uuid,
-    vertices: Vec<VertexKey>,
-    neighbors: Option<Vec<Option<SimplexKey>>>,
-    periodic_offsets: Option<Vec<[i8; 4]>>,
-    data: Option<()>,
-}
-
-fn snapshot_failure_state(tri: &Tri4) -> FailureSnapshot {
-    FailureSnapshot {
-        owner: tri.topology_owner_id(),
-        generation: tri.topology_generation(),
-        global_topology: tri.global_topology(),
-        topology_guarantee: tri.topology_guarantee(),
-        validation_policy: tri.validation_policy(),
-        vertices: tri
-            .vertices()
-            .map(|(key, vertex)| VertexFailureSnapshot {
-                key,
-                uuid: vertex.uuid(),
-                coordinates: vertex.point().coords().map(f64::to_bits),
-                data: vertex.data().copied(),
-                hint: vertex.incident_simplex(),
-                incident: tri.adjacent_simplices(key).collect(),
-            })
-            .collect(),
-        simplices: tri
-            .simplices()
-            .map(|(key, simplex)| SimplexFailureSnapshot {
-                key,
-                uuid: simplex.uuid(),
-                vertices: simplex.vertices().to_vec(),
-                // Preserve unassigned slots rather than requiring the stricter
-                // checkpoint serialization contract for a single simplex.
-                neighbors: simplex.neighbors().map(Iterator::collect),
-                periodic_offsets: simplex.periodic_vertex_offsets().map(<[_]>::to_vec),
-                data: simplex.data().copied(),
-            })
-            .collect(),
-    }
 }
 
 fn topology_and_delaunay_valid<const D: usize>(
@@ -812,12 +748,12 @@ fn assert_pachner_rejection_preserves_topology<const D: usize>(
     assert_error: impl Fn(&FlipError),
 ) {
     assert_valid_realized_topology(&tri, "state before rejected Pachner request");
-    let before = snapshot_topology_generic(&tri);
+    let before = snapshot_failure_state(&tri);
     let feasibility = tri
         .propose_pachner(pachner_move)
         .expect_err("Pachner proposal parsing should reject invalid request");
     assert_error(&feasibility);
-    assert_eq!(snapshot_topology_generic(&tri), before);
+    assert_eq!(snapshot_failure_state(&tri), before);
     assert_valid_realized_topology(&tri, "state after Pachner feasibility rejection");
 
     // No proposal exists after rejection. Exercise its mutating primitive directly.
@@ -836,7 +772,7 @@ fn assert_pachner_rejection_preserves_topology<const D: usize>(
     }
     .expect_err("mutating primitive must also reject the invalid request");
     assert_error(&attempted);
-    assert_eq!(snapshot_topology_generic(&trial), before);
+    assert_eq!(snapshot_failure_state(&trial), before);
     assert_valid_realized_topology(&trial, "state after rejected Pachner attempt");
 }
 

@@ -88,7 +88,9 @@ use crate::core::vertex::Vertex;
 use crate::delaunay_model::{DelaunayTriangulation, EuclideanDelaunayReportDomain};
 use crate::delaunay_property_validation::DelaunayValidationError;
 use crate::deletion::DeleteVertexError;
-use crate::diagnostics::{BatchLocalRepairTrigger, ConstructionTelemetry, LocalRepairSample};
+use crate::diagnostics::{
+    BatchLocalRepairTrigger, ConstructionTelemetry, LocalRepairSample, TraceOptions,
+};
 use crate::draft::DelaunayTriangulationDraft;
 use crate::geometry::coordinate_range::CoordinateRange;
 use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
@@ -708,8 +710,8 @@ pub enum FinalDelaunayValidationContext {
     PeriodicQuotientDelaunay,
 }
 
-impl std::fmt::Display for FinalDelaunayValidationContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FinalDelaunayValidationContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ConstructionFinalize => {
                 f.write_str("Delaunay validation failed after construction")
@@ -3072,7 +3074,7 @@ fn affine_basis_indices<const D: usize>(coords: &[[f64; D]], preferred: &[usize]
     let exact = |x| BigRational::from_float(x).expect("validated finite coordinate");
     for index in preferred.iter().copied().chain(0..coords.len()) {
         let mut row: [BigRational; D] =
-            core::array::from_fn(|axis| exact(coords[index][axis]) - exact(coords[origin][axis]));
+            from_fn(|axis| exact(coords[index][axis]) - exact(coords[origin][axis]));
         for (pivot, vector) in &basis {
             let factor = row[*pivot].clone();
             for (x, y) in row.iter_mut().zip(vector) {
@@ -5931,7 +5933,7 @@ fn bulk_progress_every() -> Option<usize> {
         bulk_processed, bulk_vertices, bulk_inserted, bulk_skipped, simplices,
         elapsed, total_rate_pts_per_s, recent_rate_pts_per_s
     )
-    .then(|| crate::diagnostics::TraceOptions::current().bulk_progress_every)
+    .then(|| TraceOptions::current().bulk_progress_every)
     .filter(|&every| every != 0)
 }
 
@@ -6117,6 +6119,7 @@ mod tests {
     };
     use crate::core::tds::{EntityKind, GeometricError, TriangulationConstructionState, VertexKey};
     use crate::delaunay_test_support::init_tracing;
+    use crate::diagnostics::DuplicateDetectionCollector;
     use crate::geometry::coordinate_range::{CoordinateRangeError, CoordinateRangeOrdering};
     use crate::geometry::kernel::{FastKernel, RobustKernel};
     use crate::geometry::traits::coordinate::{CoordinateConversionValue, InvalidCoordinateValue};
@@ -6127,8 +6130,36 @@ mod tests {
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;
+    use std::cell::Cell;
+    use tracing_subscriber::filter::filter_fn;
 
     type TestDelaunay<const D: usize> = DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>;
+
+    struct CountedError(Cell<usize>);
+
+    impl RetryDiagnostic for CountedError {
+        fn category(&self) -> &'static str {
+            "test_category"
+        }
+    }
+
+    impl fmt::Display for CountedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.set(self.0.get() + 1);
+            f.write_str("retry failed")
+        }
+    }
+
+    fn bulk_trace_vertices() -> [Vertex<(), 2>; 6] {
+        [
+            vertex!([0.0, 0.0]).unwrap(),
+            vertex!([4.0, 0.0]).unwrap(),
+            vertex!([0.0, 4.0]).unwrap(),
+            vertex!([0.25, 0.5]).unwrap(),
+            vertex!([1.0, 0.5]).unwrap(),
+            vertex!([0.5, 2.5]).unwrap(),
+        ]
+    }
 
     /// Supplies distinct orders so retry tests can inject failures without geometry hooks.
     fn preprocess_retry_fixture() -> (Vec<Vertex<(), 2>>, PreprocessVertices<(), 2>) {
@@ -6389,6 +6420,40 @@ mod tests {
             dt_from_tds.topology_guarantee(),
             TopologyGuarantee::PLManifold
         );
+    }
+
+    #[test]
+    fn completion_repair_invalidates_hints_only_for_live_seeds() {
+        let vertices = bulk_trace_vertices();
+        let mesh = DelaunayTriangulation::builder(&vertices).build().unwrap();
+        mesh.validate().unwrap();
+        let mut workspace = into_batch_workspace(mesh);
+        let live = workspace.tri.tds.simplex_keys().next().unwrap();
+        let stale = SimplexKey::from(KeyData::from_ffi(u64::MAX));
+        assert!(!workspace.tri.tds.contains_simplex(stale));
+        for with_live_seed in [false, true] {
+            workspace.insertion_state.last_inserted_simplex = Some(live);
+            let mut telemetry = ConstructionTelemetry::default();
+            let retry = if with_live_seed { live } else { stale };
+            workspace
+                .finalize_bulk_construction(
+                    ValidationPolicy::OnSuspicion,
+                    DelaunayRepairPolicy::EveryInsertion,
+                    FinalDelaunayEnforcement::Strict {
+                        batch_repair_policy: DelaunayRepairPolicy::EveryInsertion,
+                        use_global_repair_fallback: false,
+                    },
+                    &[stale],
+                    &[retry, retry],
+                    Some(&mut telemetry),
+                )
+                .unwrap();
+            assert_eq!(
+                workspace.insertion_state.last_inserted_simplex,
+                (!with_live_seed).then_some(live)
+            );
+            workspace.tri.validate_realization().unwrap();
+        }
     }
 
     #[test]
@@ -6727,23 +6792,6 @@ mod tests {
 
     #[test]
     fn shuffled_retry_trace_formats_only_requested_errors() {
-        use std::cell::Cell;
-
-        struct CountedError(Cell<usize>);
-
-        impl RetryDiagnostic for CountedError {
-            fn category(&self) -> &'static str {
-                "test_category"
-            }
-        }
-
-        impl fmt::Display for CountedError {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.set(self.0.get() + 1);
-                f.write_str("retry failed")
-            }
-        }
-
         let stats = ConstructionStatistics::default();
         for statistics in [None, Some(&stats)] {
             let error = CountedError(Cell::new(0));
@@ -7138,21 +7186,8 @@ mod tests {
         );
     }
 
-    fn bulk_trace_vertices() -> [Vertex<(), 2>; 6] {
-        [
-            vertex!([0.0, 0.0]).unwrap(),
-            vertex!([4.0, 0.0]).unwrap(),
-            vertex!([0.0, 4.0]).unwrap(),
-            vertex!([0.25, 0.5]).unwrap(),
-            vertex!([1.0, 0.5]).unwrap(),
-            vertex!([0.5, 2.5]).unwrap(),
-        ]
-    }
-
     #[test]
     fn bulk_progress_respects_event_and_field_filters() {
-        use tracing_subscriber::filter::filter_fn;
-
         let vertices = bulk_trace_vertices();
         for require_field in [false, true] {
             let filter = filter_fn(move |meta| {
@@ -7215,9 +7250,72 @@ mod tests {
             }
         }
 
+        type Mesh2 = DelaunayTriangulation<WitnessKernel, (), (), 2>;
+
+        /// Count real predicate work independently of whether any event is emitted.
+        #[derive(Clone)]
+        struct CountingKernel<'a>(&'a Cell<usize>);
+
+        impl ExactPredicates<2> for CountingKernel<'_> {}
+
+        impl Kernel<2> for CountingKernel<'_> {
+            type Scalar = f64;
+
+            fn orientation(&self, points: &[Point<2>]) -> Result<i32, CoordinateConversionError> {
+                AdaptiveKernel::<f64>::new().orientation(points)
+            }
+
+            fn in_sphere(
+                &self,
+                simplex: &[Point<2>],
+                query: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                self.0.set(self.0.get() + 1);
+                AdaptiveKernel::<f64>::new().in_sphere(simplex, query)
+            }
+
+            fn in_sphere_positive_oriented(
+                &self,
+                simplex: &[Point<2>],
+                query: &Point<2>,
+            ) -> Result<i32, CoordinateConversionError> {
+                self.0.set(self.0.get() + 1);
+                AdaptiveKernel::<f64>::new().in_sphere_positive_oriented(simplex, query)
+            }
+        }
+
+        type Mesh = Vec<(SimplexKey, Vec<VertexKey>, Vec<Option<SimplexKey>>)>;
+
+        fn build(
+            vertices: &[Vertex<(), 2>],
+            filter: impl Layer<Registry> + Send + Sync + 'static,
+        ) -> ((usize, Mesh), String) {
+            let calls = Cell::new(0);
+            let (dt, output) = crate::tests::capture_filtered_trace(filter, || {
+                DelaunayTriangulationBuilder::new(vertices)
+                    .build_with_kernel(&CountingKernel(&calls))
+                    .unwrap()
+            });
+            let count = calls.get();
+            assert_eq!(dt.number_of_vertices(), vertices.len());
+            assert_eq!(dt.number_of_simplices(), 7);
+            dt.validate().unwrap();
+            let mesh = dt
+                .simplices()
+                .map(|(key, simplex)| {
+                    let neighbors = simplex.neighbor_keys().into_iter().flatten().collect();
+                    (key, simplex.vertices().to_vec(), neighbors)
+                })
+                .collect();
+            ((count, mesh), output)
+        }
+
+        fn events_only(meta: &tracing::Metadata<'_>) -> bool {
+            meta.is_event()
+        }
+
         #[test]
         fn shuffled_retry_trace_keeps_nested_witnesses_out_of_debug() {
-            type Mesh2 = DelaunayTriangulation<WitnessKernel, (), (), 2>;
             let vertices = [
                 vertex![0.0, 0.0].unwrap(),
                 vertex![1.0, 0.0].unwrap(),
@@ -7284,64 +7382,6 @@ mod tests {
             }
         }
 
-        /// Count real predicate work independently of whether any event is emitted.
-        #[derive(Clone)]
-        struct CountingKernel<'a>(&'a Cell<usize>);
-
-        impl ExactPredicates<2> for CountingKernel<'_> {}
-
-        impl Kernel<2> for CountingKernel<'_> {
-            type Scalar = f64;
-
-            fn orientation(&self, points: &[Point<2>]) -> Result<i32, CoordinateConversionError> {
-                AdaptiveKernel::<f64>::new().orientation(points)
-            }
-
-            fn in_sphere(
-                &self,
-                simplex: &[Point<2>],
-                query: &Point<2>,
-            ) -> Result<i32, CoordinateConversionError> {
-                self.0.set(self.0.get() + 1);
-                AdaptiveKernel::<f64>::new().in_sphere(simplex, query)
-            }
-
-            fn in_sphere_positive_oriented(
-                &self,
-                simplex: &[Point<2>],
-                query: &Point<2>,
-            ) -> Result<i32, CoordinateConversionError> {
-                self.0.set(self.0.get() + 1);
-                AdaptiveKernel::<f64>::new().in_sphere_positive_oriented(simplex, query)
-            }
-        }
-
-        type Mesh = Vec<(SimplexKey, Vec<VertexKey>, Vec<Option<SimplexKey>>)>;
-
-        fn build(
-            vertices: &[Vertex<(), 2>],
-            filter: impl Layer<Registry> + Send + Sync + 'static,
-        ) -> ((usize, Mesh), String) {
-            let calls = Cell::new(0);
-            let (dt, output) = crate::tests::capture_filtered_trace(filter, || {
-                DelaunayTriangulationBuilder::new(vertices)
-                    .build_with_kernel(&CountingKernel(&calls))
-                    .unwrap()
-            });
-            let count = calls.get();
-            assert_eq!(dt.number_of_vertices(), vertices.len());
-            assert_eq!(dt.number_of_simplices(), 7);
-            dt.validate().unwrap();
-            let mesh = dt
-                .simplices()
-                .map(|(key, simplex)| {
-                    let neighbors = simplex.neighbor_keys().into_iter().flatten().collect();
-                    (key, simplex.vertices().to_vec(), neighbors)
-                })
-                .collect();
-            ((count, mesh), output)
-        }
-
         #[test]
         fn test_verify_conflict_region_completeness_bfs_filter_keeps_walk_local() {
             let vertices = bulk_trace_vertices();
@@ -7384,10 +7424,6 @@ mod tests {
 
         #[test]
         fn test_verify_conflict_region_completeness_follows_event_interest() {
-            fn events_only(meta: &tracing::Metadata<'_>) -> bool {
-                meta.is_event()
-            }
-
             let vertices = bulk_trace_vertices();
             let (baseline, _) = build(&vertices, EnvFilter::new("off"));
             let (rejected, silent) = build(&vertices, filter_fn(|meta| !meta.is_event()));
@@ -7415,7 +7451,6 @@ mod tests {
 
     #[test]
     fn bulk_sampling_and_metrics_preserve_construction() {
-        use crate::diagnostics::{DuplicateDetectionCollector, TraceOptions};
         let vertices = bulk_trace_vertices();
         let build = || {
             let dt: TestDelaunay<2> = DelaunayTriangulationBuilder::new(&vertices)

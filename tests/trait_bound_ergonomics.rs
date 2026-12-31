@@ -22,7 +22,7 @@ use delaunay::prelude::tds::{
     SimplexFacetsIter, SimplexKey, Tds, TdsBuilder, VertexKey, verify_facet_index_consistency,
 };
 use delaunay::prelude::topology::validation::validate_triangulation_euler;
-use delaunay::prelude::triangulation::TriangulationBuilder;
+use delaunay::prelude::triangulation::{TriangulationBuilder, build_initial_simplex};
 use delaunay::prelude::validation::InvariantError;
 use delaunay::prelude::{dedup_vertices_exact, filter_vertices_excluding};
 use delaunay::{DelaunayRefinementBuilder, DelaunayTriangulation};
@@ -67,9 +67,7 @@ fn kernel_independent_build_and_queries() {
         delaunay::vertex![1.0, 0.0; data = 2.0].unwrap(),
         delaunay::vertex![0.0, 1.0; data = 3.0].unwrap(),
     ];
-    let tds =
-        delaunay::prelude::triangulation::build_initial_simplex::<f64, OpaquePayload, 2>(&vertices)
-            .unwrap();
+    let tds = build_initial_simplex::<f64, OpaquePayload, 2>(&vertices).unwrap();
     assert_eq!(tds.number_of_vertices(), 3);
     let _ = NotAKernelTriangulation::duplicate_detection_metrics();
     let _ = NotAKernelDelaunay::try_set_topology_guarantee;

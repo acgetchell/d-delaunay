@@ -2483,6 +2483,55 @@ pub mod prelude {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::prelude::*;
+
+    use crate::geometry::matrix::LaError;
+    use crate::{
+        DelaunayTriangulation, PlManifoldRepairConfig, PlManifoldRepairError,
+        PlManifoldRepairStage, PlManifoldRepairStats, PlManifoldTdsRepairResult,
+        TriangulationBuildFailure, TriangulationBuilder,
+        core::{
+            adjacency::TriangulationAdjacency, edge::EdgeKey, simplex::Simplex, tds::Tds,
+            vertex::Vertex,
+        },
+        geometry::{
+            Point, algorithms::convex_hull::ConvexHull, kernel::FastKernel, util::CircumcenterError,
+        },
+        prelude::delaunayize::{
+            DelaunayTriangulationConstructionError, DelaunayizeError, DelaunayizeOutcome,
+            DelaunayizeRefinementError, SimplexDataRestoreError, SimplexValidationError,
+        },
+        prelude::repair::{
+            DelaunayCheckPolicy, DelaunayRepairError, DelaunayRepairPolicy, DelaunayRepairStats,
+            DelaunayTriangulation as RepairDelaunayTriangulation, FlipContextError, FlipError,
+            RepairQueueOrder, TopologyGuarantee,
+        },
+        prelude::*,
+        triangulation::Triangulation,
+        vertex,
+    };
+    use std::assert_matches;
+
+    #[cfg(feature = "count-allocations")]
+    use allocation_counter::measure;
+    #[cfg(feature = "count-allocations")]
+    use std::hint::black_box;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// Capture only the requested target for synchronous diagnostic assertions.
     pub fn capture_trace<R>(
         target: &'static str,
@@ -2498,23 +2547,6 @@ mod tests {
         filter: impl tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
         operation: impl FnOnce() -> R,
     ) -> (R, String) {
-        use std::io::{self, Write};
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::prelude::*;
-
-        #[derive(Clone, Default)]
-        struct Log(Arc<Mutex<Vec<u8>>>);
-        impl Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::registry().with(filter).with(
@@ -2563,38 +2595,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    use crate::geometry::matrix::LaError;
-    use crate::{
-        DelaunayTriangulation, PlManifoldRepairConfig, PlManifoldRepairError,
-        PlManifoldRepairStage, PlManifoldRepairStats, PlManifoldTdsRepairResult,
-        TriangulationBuildFailure, TriangulationBuilder,
-        core::{
-            adjacency::TriangulationAdjacency, edge::EdgeKey, simplex::Simplex, tds::Tds,
-            vertex::Vertex,
-        },
-        geometry::{
-            Point, algorithms::convex_hull::ConvexHull, kernel::FastKernel, util::CircumcenterError,
-        },
-        prelude::delaunayize::{
-            DelaunayTriangulationConstructionError, DelaunayizeError, DelaunayizeOutcome,
-            DelaunayizeRefinementError, SimplexDataRestoreError, SimplexValidationError,
-        },
-        prelude::repair::{
-            DelaunayCheckPolicy, DelaunayRepairError, DelaunayRepairPolicy, DelaunayRepairStats,
-            DelaunayTriangulation as RepairDelaunayTriangulation, FlipContextError, FlipError,
-            RepairQueueOrder, TopologyGuarantee,
-        },
-        prelude::*,
-        triangulation::Triangulation,
-        vertex,
-    };
-    use std::assert_matches;
-
-    #[cfg(feature = "count-allocations")]
-    use allocation_counter::measure;
-    #[cfg(feature = "count-allocations")]
-    use std::hint::black_box;
 
     // =============================================================================
     // TYPE SAFETY TESTS

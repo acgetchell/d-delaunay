@@ -101,6 +101,8 @@ the corresponding bibliography entries in this file:
 - [8] Moon, B., et al. (2001), locality properties of Hilbert ordering.
 - [9] Skilling, J. (2004), the Hilbert-index algorithm used by the crate.
 - [10] Minemyer, B. (2015 preprint), the Gram-determinant formula for Euclidean simplex volume.
+- [11] Freudenthal, H. (1942), subdivision of the n-cube into n! simplices.
+- [12] Kuhn, H. W. (1960), cube triangulation by coordinate orderings.
 
 ## Advanced Computational Geometry Topics
 
@@ -145,6 +147,13 @@ decompositions used in topology, numerical methods, and periodic triangulations 
 - Munkres, J. R. *Elements of Algebraic Topology*. Addison–Wesley, 1984.
   (Simplicial complexes and triangulations of product spaces.)
 
+### Grid Generation and Mixed-Radix Counters
+
+- Knuth, D. E. "The Art of Computer Programming, Vol. 4A: Combinatorial Algorithms." Boston: Addison-Wesley, 2011.
+  ISBN: 978-0-201-03804-0
+- Nijenhuis, A., and Wilf, H. S. "Combinatorial Algorithms for Computers and Calculators." 2nd ed. New York: Academic Press, 1978.
+  ISBN: 978-0-12-519260-6
+
 ### Minimum-distance and spherical sampling
 
 - Bridson, R. [Fast Poisson Disk Sampling in Arbitrary Dimensions](https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf).
@@ -158,13 +167,6 @@ decompositions used in topology, numerical methods, and periodic triangulations 
   The spherical figure uses the base grid with midpoint heights and successive
   golden-angle azimuths. The [empty-cap criterion](#spherical-delaunay-facets)
   governs triangulation after sampling.
-
-### Grid Generation and Mixed-Radix Counters
-
-- Knuth, D. E. "The Art of Computer Programming, Vol. 4A: Combinatorial Algorithms." Boston: Addison-Wesley, 2011.
-  ISBN: 978-0-201-03804-0
-- Nijenhuis, A., and Wilf, H. S. "Combinatorial Algorithms for Computers and Calculators." 2nd ed. New York: Academic Press, 1978.
-  ISBN: 978-0-12-519260-6
 
 ## Convex Hull Algorithms
 

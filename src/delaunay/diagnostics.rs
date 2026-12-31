@@ -948,9 +948,11 @@ pub(crate) use count_diagnostic_work;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::{panic::catch_unwind, thread::spawn};
+
     #[test]
     fn trace_budgets_are_independent_and_restore_after_unwind() {
-        use super::TraceOptions;
         let outer = TraceOptions {
             ridge_limit: 2,
             ..TraceOptions::default()
@@ -959,7 +961,7 @@ mod tests {
             assert!(TraceOptions::claim_ridge_fan());
             assert!(!TraceOptions::claim_ridge_fan());
             assert!(
-                std::panic::catch_unwind(|| TraceOptions::default().scope(|| {
+                catch_unwind(|| TraceOptions::default().scope(|| {
                     assert!(TraceOptions::claim_ridge_fan());
                     panic!("exercise restoration");
                 }))
@@ -969,14 +971,12 @@ mod tests {
             assert!(!TraceOptions::claim_ridge_fan());
             assert!(TraceOptions::claim_cavity_reduction());
             assert!(!TraceOptions::claim_cavity_reduction());
-            std::thread::spawn(|| assert_eq!(TraceOptions::current(), TraceOptions::default()))
+            spawn(|| assert_eq!(TraceOptions::current(), TraceOptions::default()))
                 .join()
                 .unwrap();
         });
         assert_eq!(TraceOptions::current(), TraceOptions::default());
     }
-
-    use super::*;
 
     #[test]
     #[expect(

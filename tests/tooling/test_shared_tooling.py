@@ -28,6 +28,7 @@ from .fixture_png import fixture_png
 
 if TYPE_CHECKING:
     import subprocess
+    from collections.abc import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -434,21 +435,38 @@ def test_public_recipe_arguments(recording_recipes: Path, recipe: str, arguments
     assert not (recording_recipes / "SHOULD_NOT_EXIST").exists()
 
 
+@pytest.fixture
+def review_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native_console_scripts: Callable[[Path, str, dict[str, str]], Path],
+) -> tuple[Path, Path]:
+    """Expose native Git and review commands and return their argument logs."""
+    tmp_path = tmp_path / "tools café %USERNAME%"
+    tmp_path.mkdir()
+    # cmd.exe expands percent expressions even in quoted batch paths. Use
+    # native launchers for both tools so the literal path reaches the OS.
+    scripts = native_console_scripts(
+        tmp_path,
+        Path(__file__).with_name("fixture_commands.py").read_text(encoding="utf-8"),
+        {"git": "git_cli", "coderabbit": "review_cli"},
+    )
+    git_log = tmp_path / "git.jsonl"
+    monkeypatch.setenv("GIT_LOG", str(git_log))
+    log = tmp_path / "review.json"
+    monkeypatch.setenv("REVIEW_LOG", str(log))
+    monkeypatch.setenv("PATH", str(scripts) + os.pathsep + os.environ["PATH"])
+    return git_log, log
+
+
 @pytest.mark.parametrize(("scope", "base"), [("branch", "origin/main"), ("branch", "topic/local"), ("uncommitted", None)])
 @pytest.mark.parametrize("status", [0, 23])
 def test_installed_review_discovers_consumer_instructions_and_propagates_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, base: str | None, status: int
+    review_logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, scope: str, base: str | None, status: int
 ) -> None:
     """Exercise the installed shared implementation without GitHub or CodeRabbit."""
-    tmp_path = tmp_path / "tools café %USERNAME%"
-    tmp_path.mkdir()
-    git_log = tmp_path / "git.jsonl"
-    monkeypatch.setenv("GIT_LOG", str(git_log))
-    write_stub(tmp_path, "git", "git")
-    log = tmp_path / "review.json"
-    monkeypatch.setenv("REVIEW_LOG", str(log))
-    write_stub(tmp_path, "coderabbit", "review", status=status)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    git_log, log = review_logs
+    monkeypatch.setenv("REVIEW_STATUS", str(status))
     options = ["--base", base] if base is not None else []
     assert main(["--root", str(ROOT), "review", scope, *options]) == status
     arguments = json.loads(log.read_text(encoding="utf-8"))

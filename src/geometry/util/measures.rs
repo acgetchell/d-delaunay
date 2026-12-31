@@ -356,7 +356,39 @@ fn homogeneous_volume<const N: usize, const D: usize>(
 
     // Divide before rounding so that overflow in the determinant or underflow
     // in a minor cannot erase a representable volume.
-    let det = matrix.det_exact()?;
+    volume_from_determinant(&matrix.det_exact()?, factorial, degeneracy)
+}
+
+/// Measure the simplex in its active chart. For triangles and tetrahedra
+/// crossing a seam, use exact lifts to avoid rounding the periodic edges.
+/// Higher dimensions retain the Gram rank policy of [`simplex_volume`].
+pub(in crate::geometry) fn quality_volume<const D: usize>(
+    points: &[Point<D>],
+    lifts: &mut [[BigRational; D]],
+) -> Result<f64, CircumcenterError> {
+    if lifts.is_empty() || !matches!(D, 2 | 3) {
+        return simplex_volume(points);
+    }
+    if lifts.len() != D + 1 {
+        return Err(CircumcenterError::InvalidSimplex {
+            actual: lifts.len(),
+            expected: D + 1,
+            dimension: D,
+        });
+    }
+    if D == 2 {
+        lifts.sort_unstable();
+        return exact_triangle_area::<D, 1>([[0, 1]], |i, axis| &lifts[i][axis] - &lifts[0][axis]);
+    }
+    let edges = RationalMatrix::<3>::try_from_fn(|i, j| &lifts[i + 1][j] - &lifts[0][j])?;
+    volume_from_determinant(&edges.det(), 6, DegenerateGeometry::CoplanarPoints)
+}
+
+fn volume_from_determinant(
+    det: &BigRational,
+    factorial: u32,
+    degeneracy: DegenerateGeometry,
+) -> Result<f64, CircumcenterError> {
     if det.is_zero() {
         return Err(CircumcenterError::InvalidMeasure {
             reason: CircumcenterFailureReason::DegenerateSimplex {
@@ -1216,7 +1248,7 @@ pub fn surface_measure<U, V, const D: usize>(
 /// ```
 /// use delaunay::prelude::geometry::{periodic_surface_measure, ToroidalDomain};
 /// let empty = periodic_surface_measure::<(), (), 2>(&[], &ToroidalDomain::unit())?;
-/// assert_eq!(empty, 0.0);
+/// assert_eq!(empty.to_bits(), 0.0_f64.to_bits());
 /// # Ok::<(), delaunay::geometry::util::SurfaceMeasureError>(())
 /// ```
 pub fn periodic_surface_measure<U, V, const D: usize>(
@@ -1327,12 +1359,86 @@ fn measure_facets<U, V, const D: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::simplex::Simplex;
+    use crate::tds::Tds;
     use crate::{
         core::vertex::Vertex, delaunay_model::DelaunayTriangulation, tds::TdsDraft, vertex,
     };
     use approx::assert_relative_eq;
     use la_stack::ArithmeticOperation;
     use std::assert_matches;
+
+    const TRIANGLE_ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    #[test]
+    fn quality_volume_rejects_incomplete_seam_lifts() {
+        let mut lifts = [[BigRational::zero(), BigRational::zero()]];
+        assert_matches!(
+            quality_volume(&[], &mut lifts),
+            Err(CircumcenterError::InvalidSimplex {
+                actual: 1,
+                expected: 3,
+                dimension: 2,
+            })
+        );
+    }
+
+    fn seam_triangle_areas(dx: f64) -> [Result<f64, SurfaceMeasureError>; 6] {
+        // In the lifted chart AB = (1/4, 1/4, 0) and AC = (1/2 + dx, 1/2, 0).
+        let coords = [
+            [0.75, 0.0, 0.0],
+            [0.0, 0.25, 0.0],
+            [0.25 + dx, 0.5, 0.0],
+            [0.75, 0.0, 0.5],
+        ];
+        let shifts = [0, 1, 1, 0];
+        TRIANGLE_ORDERS.map(|[a, b, c]| {
+            let mut tds = Tds::<(), (), 3>::empty();
+            let slots = [a, b, c, 3];
+            let vertices = slots.map(|i| {
+                tds.insert_vertex_with_mapping(vertex!(coords[i]).unwrap())
+                    .unwrap()
+            });
+            let offsets = slots.map(|i| [shifts[i], 0, 0]);
+            let key = tds
+                .insert_simplex_with_mapping(Simplex::try_new_periodic(vertices, offsets).unwrap())
+                .unwrap();
+            let facet = tds
+                .try_simplex_facets(key)
+                .unwrap()
+                .nth(3)
+                .unwrap()
+                .unwrap();
+            periodic_surface_measure(&[facet], &ToroidalDomain::unit())
+        })
+    }
+
+    fn verify_gram_permutations(points: &mut [Point<4>; 5], first: usize, expected: f64) {
+        if first == points.len() {
+            assert_eq!(
+                simplex_volume(points).unwrap().to_bits(),
+                expected.to_bits()
+            );
+            let facet = points.map(|p| {
+                let [a, b, c, d] = *p.coords();
+                Point::try_new([a, b, c, d, 0.0]).unwrap()
+            });
+            assert_eq!(facet_measure(&facet).unwrap().to_bits(), expected.to_bits());
+            return;
+        }
+        for index in first..points.len() {
+            points.swap(index, first);
+            verify_gram_permutations(points, first + 1, expected);
+            points.swap(index, first);
+        }
+    }
 
     /// Axis lengths give independent volume and facet-measure oracles.
     fn scaled_axis_simplex<const D: usize>(scales: [f64; D]) -> Vec<Point<D>> {
@@ -3374,7 +3480,7 @@ mod tests {
 
     #[test]
     fn surface_measure_lifts_only_facet_slots_at_a_seam() {
-        let (tds, keys) = crate::tds::Tds::periodic_grid_t2_for_test(false);
+        let (tds, keys) = Tds::periodic_grid_t2_for_test(false);
         let (key, _) = tds
             .simplices()
             .find(|(_, s)| s.vertices() == [keys[2], keys[3], keys[0]])
@@ -3399,16 +3505,40 @@ mod tests {
     }
 
     #[test]
+    fn periodic_triangle_preserves_the_overflowing_axis_and_facet() {
+        let mut tds = Tds::<(), (), 3>::empty();
+        let vertices = [[0., 0., 0.], [0.5, 0., 0.], [0., 0.5, 0.], [0., 0., 0.5]].map(|coords| {
+            tds.insert_vertex_with_mapping(vertex!(coords).unwrap())
+                .unwrap()
+        });
+        let offsets = [[0; 3], [0; 3], [0, 2, 0], [0; 3]];
+        let key = tds
+            .insert_simplex_with_mapping(Simplex::try_new_periodic(vertices, offsets).unwrap())
+            .unwrap();
+        let face = tds
+            .try_simplex_facets(key)
+            .unwrap()
+            .nth(3)
+            .unwrap()
+            .unwrap();
+        let handle = face.handle();
+        let domain = ToroidalDomain::try_new([1., f64::MAX, 1.]).unwrap();
+        assert_matches!(
+            periodic_surface_measure(&[face], &domain),
+            Err(SurfaceMeasureError::PeriodicDisplacement { facet, axis: 1, .. }) if facet == handle
+        );
+    }
+
+    #[test]
     fn periodic_surface_measure_retains_seam_overflow() {
-        let mut tds = crate::tds::Tds::<(), (), 2>::empty();
+        let mut tds = Tds::<(), (), 2>::empty();
         let vertices = [[0., 0.], [0.5, 0.], [0., 0.5]].map(|coords| {
             tds.insert_vertex_with_mapping(vertex!(coords).unwrap())
                 .unwrap()
         });
         let key = tds
             .insert_simplex_with_mapping(
-                crate::core::simplex::Simplex::try_new_periodic(vertices, [[0, 0], [2, 0], [0, 0]])
-                    .unwrap(),
+                Simplex::try_new_periodic(vertices, [[0, 0], [2, 0], [0, 0]]).unwrap(),
             )
             .unwrap();
         let facet = tds
@@ -3419,8 +3549,10 @@ mod tests {
             .unwrap();
         let expected = facet.handle();
         let domain = ToroidalDomain::try_new([f64::MAX, 1.]).unwrap();
-        assert!(matches!(periodic_surface_measure(&[facet],&domain),
-            Err(SurfaceMeasureError::PeriodicDisplacement{facet,axis:0,..}) if facet == expected));
+        assert_matches!(
+            periodic_surface_measure(&[facet], &domain),
+            Err(SurfaceMeasureError::PeriodicDisplacement { facet, axis: 0, .. }) if facet == expected
+        );
     }
 
     #[test]
@@ -3449,48 +3581,6 @@ mod tests {
             epsilon = 0.0,
             max_relative = f64::EPSILON
         );
-    }
-
-    const TRIANGLE_ORDERS: [[usize; 3]; 6] = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-
-    fn seam_triangle_areas(dx: f64) -> [Result<f64, SurfaceMeasureError>; 6] {
-        use crate::core::simplex::Simplex;
-        use crate::tds::Tds;
-
-        // In the lifted chart AB = (1/4, 1/4, 0) and AC = (1/2 + dx, 1/2, 0).
-        let coords = [
-            [0.75, 0.0, 0.0],
-            [0.0, 0.25, 0.0],
-            [0.25 + dx, 0.5, 0.0],
-            [0.75, 0.0, 0.5],
-        ];
-        let shifts = [0, 1, 1, 0];
-        TRIANGLE_ORDERS.map(|[a, b, c]| {
-            let mut tds = Tds::<(), (), 3>::empty();
-            let slots = [a, b, c, 3];
-            let vertices = slots.map(|i| {
-                tds.insert_vertex_with_mapping(vertex!(coords[i]).unwrap())
-                    .unwrap()
-            });
-            let offsets = slots.map(|i| [shifts[i], 0, 0]);
-            let key = tds
-                .insert_simplex_with_mapping(Simplex::try_new_periodic(vertices, offsets).unwrap())
-                .unwrap();
-            let facet = tds
-                .try_simplex_facets(key)
-                .unwrap()
-                .nth(3)
-                .unwrap()
-                .unwrap();
-            periodic_surface_measure(&[facet], &ToroidalDomain::unit())
-        })
     }
 
     #[test]
@@ -3534,22 +3624,6 @@ mod tests {
 
     #[test]
     fn gram_rank_cutoff_is_independent_of_vertex_order() {
-        fn verify(points: &mut [Point<4>; 5], first: usize, expected: f64) {
-            if first == points.len() {
-                assert_eq!(simplex_volume(points).unwrap(), expected);
-                let facet = points.map(|p| {
-                    let [a, b, c, d] = *p.coords();
-                    Point::try_new([a, b, c, d, 0.0]).unwrap()
-                });
-                assert_eq!(facet_measure(&facet).unwrap(), expected);
-                return;
-            }
-            for index in first..points.len() {
-                points.swap(index, first);
-                verify(points, first + 1, expected);
-                points.swap(index, first);
-            }
-        }
         // The thin edge's squared length is strictly between the old cutoffs
         // at the origin and the opposite end of the first unit edge.
         let h = 5.0 * 2.0_f64.powi(-22);
@@ -3561,7 +3635,7 @@ mod tests {
             [0.0, 0.0, 0.0, h],
         ]
         .map(|p| Point::try_new(p).unwrap());
-        verify(&mut points, 0, h / 24.0);
+        verify_gram_permutations(&mut points, 0, h / 24.0);
     }
 
     #[test]
