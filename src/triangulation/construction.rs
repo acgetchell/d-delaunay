@@ -1,17 +1,16 @@
 //! Generic triangulation construction helpers.
 //!
 //! This module owns the generic construction vocabulary for
-//! [`Triangulation`]
+//! [`Triangulation`](crate::triangulation::Triangulation)
 //! and the initial-simplex bootstrap used before incremental insertion takes
 //! over. Mutation-heavy insertion and repair orchestration remain implemented
 //! with the triangulation type until they can be split into narrower modules.
 
 #![forbid(unsafe_code)]
 
-use crate::core::algorithms::flips::DelaunayRepairError;
 use crate::core::algorithms::insertion::{
-    CavityFillingError, DelaunayRepairFailureContext, HullExtensionReason, InsertionError,
-    InsertionTopologyValidationContext, NeighborWiringError, SpatialIndexConstructionFailure,
+    CavityFillingError, HullExtensionReason, InsertionError, InsertionTopologyValidationContext,
+    NeighborWiringError, SpatialIndexConstructionFailure,
 };
 use crate::core::algorithms::locate::{ConflictError, LocateError};
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer};
@@ -29,10 +28,8 @@ use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateValidationError, CoordinateValues,
 };
 use crate::topology::traits::topological_space::TopologyKind;
-use crate::triangulation::Triangulation;
 use crate::triangulation::realization::TriangulationRealizationValidationError;
 use crate::triangulation::validation::TriangulationValidationError;
-use crate::validation::DelaunayTriangulationValidationError;
 use crate::validation_report::InvariantError;
 use std::fmt;
 use thiserror::Error;
@@ -70,34 +67,6 @@ impl fmt::Display for FinalTopologyValidationContext {
     }
 }
 
-/// Classifies the construction phase that failed final Level 5 Delaunay validation.
-///
-/// This context is carried by
-/// [`TriangulationConstructionError::FinalDelaunayValidation`] so callers can
-/// distinguish ordinary construction finalization from periodic-quotient
-/// Delaunay checks without collapsing the typed source error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FinalDelaunayValidationContext {
-    /// Standard final Level 5 Delaunay validation after construction.
-    ConstructionFinalize,
-    /// Final Level 5 Delaunay validation for a periodic quotient.
-    PeriodicQuotientDelaunay,
-}
-
-impl fmt::Display for FinalDelaunayValidationContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ConstructionFinalize => {
-                f.write_str("Delaunay validation failed after construction")
-            }
-            Self::PeriodicQuotientDelaunay => {
-                f.write_str("periodic quotient failed final Level 5 Delaunay validation")
-            }
-        }
-    }
-}
-
 /// Errors that can occur during triangulation construction.
 ///
 /// # Examples
@@ -121,7 +90,7 @@ impl fmt::Display for FinalDelaunayValidationContext {
 ///     delaunay::vertex![0.0, 1.0]?,
 /// ];
 /// let result: Result<_, TriangulationConstructionError> =
-///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices);
+///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices);
 /// assert!(result.is_ok());
 /// # Ok(())
 /// # }
@@ -190,16 +159,6 @@ pub enum TriangulationConstructionError {
         /// Underlying neighbor-wiring error.
         #[source]
         source: NeighborWiringError,
-    },
-
-    /// Flip-based Delaunay repair failed during incremental construction.
-    #[error("Delaunay repair failed during insertion ({context}): {source}")]
-    InsertionDelaunayRepair {
-        /// Operational context describing the repair path that failed.
-        context: DelaunayRepairFailureContext,
-        /// Underlying typed repair failure.
-        #[source]
-        source: Box<DelaunayRepairError>,
     },
 
     /// Perturbation retry generated coordinates that violate point invariants.
@@ -491,14 +450,6 @@ pub enum TriangulationConstructionError {
         reason: HullExtensionReason,
     },
 
-    /// Level 5 Delaunay validation failed during incremental construction.
-    #[error("Delaunay validation failed during insertion: {source}")]
-    InsertionDelaunayValidation {
-        /// Underlying Delaunay validation error.
-        #[source]
-        source: DelaunayTriangulationValidationError,
-    },
-
     /// Level 4 realization validation failed during incremental construction.
     #[error("Realization validation failed during insertion: {source}")]
     InsertionRealizationValidation {
@@ -541,16 +492,6 @@ pub enum TriangulationConstructionError {
         source: Box<InvariantError>,
     },
 
-    /// Final Delaunay validation failed after construction.
-    #[error("{context}: {source}")]
-    FinalDelaunayValidation {
-        /// Finalization phase that produced the validation failure.
-        context: FinalDelaunayValidationContext,
-        /// Underlying Delaunay validation error.
-        #[source]
-        source: DelaunayTriangulationValidationError,
-    },
-
     /// Attempted to insert a vertex with coordinates that already exist.
     #[error(
         "Duplicate coordinates: vertex with coordinates {coordinates} already exists in the triangulation"
@@ -579,169 +520,164 @@ pub enum TriangulationConstructionError {
     },
 }
 
-impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
-where
-    U: Clone,
-{
-    /// Build initial D-simplex from D+1 vertices with degeneracy validation.
-    ///
-    /// This creates a TDS with a single simplex containing all D+1 vertices,
-    /// with explicit boundary neighbor slots. The simplex is validated to
-    /// ensure it is non-degenerate (vertices span full D-dimensional space).
-    ///
-    /// **Design Note**: This method uses [`robust_orientation`] directly \[1]
-    /// (Shewchuk robust predicates; see `REFERENCES.md`) for
-    /// the non-degeneracy check, bypassing the kernel. This avoids `SoS`
-    /// tie-breaking that would mask truly degenerate input and keeps the
-    /// method independent of kernel state.
-    ///
-    /// # Arguments
-    ///
-    /// - `vertices`: Exactly D+1 vertices to form the initial simplex
-    ///
-    /// # Returns
-    ///
-    /// A TDS containing one D-simplex with all vertices, ready for incremental insertion.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the vertex count is not exactly D+1, if the
-    /// vertices are geometrically degenerate, if vertex/simplex insertion
-    /// fails, or if duplicate UUIDs are detected.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
-    ///
-    /// # #[derive(Debug, thiserror::Error)]
-    /// # enum ExampleError {
-    /// #     #[error(transparent)]
-    /// #     Construction(#[from] delaunay::prelude::triangulation::TriangulationConstructionError),
-    /// #     #[error(transparent)]
-    /// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
-    /// # }
-    /// # fn main() -> Result<(), ExampleError> {
-    /// let vertices = vec![
-    ///     delaunay::vertex![0.0, 0.0]?,
-    ///     delaunay::vertex![1.0, 0.0]?,
-    ///     delaunay::vertex![0.0, 1.0]?,
-    /// ];
-    /// let tds = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
-    /// assert_eq!(tds.number_of_vertices(), 3);
-    /// assert_eq!(tds.number_of_simplices(), 1);
-    /// assert_eq!(tds.dim(), 2);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn build_initial_simplex(
-        vertices: &[Vertex<U, D>],
-    ) -> Result<Tds<U, V, D>, TriangulationConstructionError> {
-        if vertices.len() < D + 1 {
-            return Err(TriangulationConstructionError::InsufficientVertices {
-                dimension: D,
-                source: SimplexValidationError::VertexCountMismatch {
-                    actual: vertices.len(),
-                    expected: D + 1,
-                    dimension: D,
-                },
-            });
-        }
-        if vertices.len() > D + 1 {
-            return Err(TriangulationConstructionError::ExcessVertices {
-                dimension: D,
-                expected: D + 1,
+/// Build initial D-simplex from D+1 vertices with degeneracy validation.
+///
+/// This creates a TDS with a single simplex containing all D+1 vertices,
+/// with explicit boundary neighbor slots. The simplex is validated to
+/// ensure it is non-degenerate (vertices span full D-dimensional space).
+///
+/// **Design Note**: This method uses [`robust_orientation`] directly \[1]
+/// (Shewchuk robust predicates; see `REFERENCES.md`) for
+/// the non-degeneracy check, bypassing the kernel. This avoids `SoS`
+/// tie-breaking that would mask truly degenerate input and keeps the
+/// method independent of kernel state.
+///
+/// # Arguments
+///
+/// - `vertices`: Exactly D+1 vertices to form the initial simplex
+///
+/// # Returns
+///
+/// A TDS containing one D-simplex with all vertices, ready for incremental insertion.
+///
+/// # Errors
+///
+/// Returns an error if the vertex count is not exactly D+1, if the
+/// vertices are geometrically degenerate, if vertex/simplex insertion
+/// fails, or if duplicate UUIDs are detected.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::triangulation::build_initial_simplex;
+///
+/// # #[derive(Debug, thiserror::Error)]
+/// # enum ExampleError {
+/// #     #[error(transparent)]
+/// #     Construction(#[from] delaunay::prelude::triangulation::TriangulationConstructionError),
+/// #     #[error(transparent)]
+/// #     Coordinate(#[from] delaunay::prelude::geometry::CoordinateConversionError),
+/// # }
+/// # fn main() -> Result<(), ExampleError> {
+/// let vertices = vec![
+///     delaunay::vertex![0.0, 0.0]?,
+///     delaunay::vertex![1.0, 0.0]?,
+///     delaunay::vertex![0.0, 1.0]?,
+/// ];
+/// let tds = build_initial_simplex::<(), (), 2>(&vertices)?;
+/// assert_eq!(tds.number_of_vertices(), 3);
+/// assert_eq!(tds.number_of_simplices(), 1);
+/// assert_eq!(tds.dim(), 2);
+/// # Ok(())
+/// # }
+/// ```
+pub fn build_initial_simplex<U: Clone, V, const D: usize>(
+    vertices: &[Vertex<U, D>],
+) -> Result<Tds<U, V, D>, TriangulationConstructionError> {
+    if vertices.len() < D + 1 {
+        return Err(TriangulationConstructionError::InsufficientVertices {
+            dimension: D,
+            source: SimplexValidationError::VertexCountMismatch {
                 actual: vertices.len(),
+                expected: D + 1,
+                dimension: D,
+            },
+        });
+    }
+    if vertices.len() > D + 1 {
+        return Err(TriangulationConstructionError::ExcessVertices {
+            dimension: D,
+            expected: D + 1,
+            actual: vertices.len(),
+        });
+    }
+
+    for vertex in vertices {
+        vertex
+            .is_valid()
+            .map_err(|source| TriangulationConstructionError::Tds {
+                source: TdsConstructionError::ValidationError {
+                    source: TdsError::InvalidVertex {
+                        vertex_id: vertex.uuid(),
+                        source,
+                    },
+                },
+            })?;
+    }
+
+    let points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
+        vertices.iter().map(|v| *v.point()).collect();
+
+    let exact_orientation = robust_orientation(&points[..]).map_err(|source| {
+        TriangulationConstructionError::InitialSimplexOrientationPredicate { source }
+    })?;
+
+    if matches!(exact_orientation, Orientation::DEGENERATE) {
+        return Err(TriangulationConstructionError::GeometricDegeneracy {
+            message: format!(
+                "Degenerate initial simplex: vertices are collinear/coplanar in {}D space. \
+                 The {} input vertices do not span a full {}-dimensional simplex. \
+                 Provide non-degenerate vertices to create a valid triangulation.",
+                D,
+                D + 1,
+                D
+            ),
+        });
+    }
+
+    let orientation = match exact_orientation {
+        Orientation::POSITIVE => 1,
+        Orientation::NEGATIVE => -1,
+        Orientation::DEGENERATE => {
+            return Err(TriangulationConstructionError::GeometricDegeneracy {
+                message: format!("Degenerate initial simplex in {D}D (unreachable)"),
             });
         }
+    };
 
-        for vertex in vertices {
-            vertex
-                .is_valid()
-                .map_err(|source| TriangulationConstructionError::Tds {
-                    source: TdsConstructionError::ValidationError {
-                        source: TdsError::InvalidVertex {
-                            vertex_id: vertex.uuid(),
-                            source,
-                        },
-                    },
-                })?;
+    let mut draft = TdsDraft::new();
+    let mut vertex_keys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
+    for vertex in vertices {
+        let vkey = draft.insert_vertex(vertex.clone())?;
+        vertex_keys.push(vkey);
+    }
+
+    if orientation < 0 {
+        if vertex_keys.len() >= 2 {
+            vertex_keys.swap(0, 1);
+        } else {
+            return Err(
+                TriangulationConstructionError::InitialSimplexOrientationBookkeeping {
+                    dimension: D,
+                    vertex_key_count: vertex_keys.len(),
+                    minimum_vertex_key_count: 2,
+                },
+            );
         }
+    }
 
-        let points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
-            vertices.iter().map(|v| *v.point()).collect();
-
-        let exact_orientation = robust_orientation(&points[..]).map_err(|source| {
-            TriangulationConstructionError::InitialSimplexOrientationPredicate { source }
+    let _simplex_key = draft
+        .insert_simplex(vertex_keys)
+        .map_err(|source| match source {
+            TdsDraftInsertionError::SimplexCreation { source } => {
+                TriangulationConstructionError::FailedToCreateSimplex { source }
+            }
+            TdsDraftInsertionError::SimplexInsertion { source } => {
+                TriangulationConstructionError::Tds { source: *source }
+            }
         })?;
 
-        if matches!(exact_orientation, Orientation::DEGENERATE) {
-            return Err(TriangulationConstructionError::GeometricDegeneracy {
-                message: format!(
-                    "Degenerate initial simplex: vertices are collinear/coplanar in {}D space. \
-                     The {} input vertices do not span a full {}-dimensional simplex. \
-                     Provide non-degenerate vertices to create a valid triangulation.",
-                    D,
-                    D + 1,
-                    D
-                ),
-            });
-        }
-
-        let orientation = match exact_orientation {
-            Orientation::POSITIVE => 1,
-            Orientation::NEGATIVE => -1,
-            Orientation::DEGENERATE => {
-                return Err(TriangulationConstructionError::GeometricDegeneracy {
-                    message: format!("Degenerate initial simplex in {D}D (unreachable)"),
-                });
-            }
+    draft.finish().map_err(|source| {
+        let source = match source {
+            TdsDraftError::NeighborAssignment { source }
+            | TdsDraftError::OrientationNormalization { source }
+            | TdsDraftError::Validation { source } => *source,
+            TdsDraftError::IncidentAssignment { source } => (*source).into(),
         };
-
-        let mut draft = TdsDraft::new();
-        let mut vertex_keys = SmallBuffer::<VertexKey, MAX_PRACTICAL_DIMENSION_SIZE>::new();
-        for vertex in vertices {
-            let vkey = draft.insert_vertex(vertex.clone())?;
-            vertex_keys.push(vkey);
+        TriangulationConstructionError::Tds {
+            source: TdsConstructionError::ValidationError { source },
         }
-
-        if orientation < 0 {
-            if vertex_keys.len() >= 2 {
-                vertex_keys.swap(0, 1);
-            } else {
-                return Err(
-                    TriangulationConstructionError::InitialSimplexOrientationBookkeeping {
-                        dimension: D,
-                        vertex_key_count: vertex_keys.len(),
-                        minimum_vertex_key_count: 2,
-                    },
-                );
-            }
-        }
-
-        let _simplex_key = draft
-            .insert_simplex(vertex_keys)
-            .map_err(|source| match source {
-                TdsDraftInsertionError::SimplexCreation { source } => {
-                    TriangulationConstructionError::FailedToCreateSimplex { source }
-                }
-                TdsDraftInsertionError::SimplexInsertion { source } => {
-                    TriangulationConstructionError::Tds { source: *source }
-                }
-            })?;
-
-        draft.finish().map_err(|source| {
-            let source = match source {
-                TdsDraftError::NeighborAssignment { source }
-                | TdsDraftError::OrientationNormalization { source }
-                | TdsDraftError::Validation { source } => *source,
-                TdsDraftError::IncidentAssignment { source } => (*source).into(),
-            };
-            TriangulationConstructionError::Tds {
-                source: TdsConstructionError::ValidationError { source },
-            }
-        })
-    }
+    })
 }
 
 #[cfg(test)]
@@ -749,7 +685,6 @@ mod tests {
     use super::*;
     use crate::core::simplex::NeighborSlot;
     use crate::core::tds::TriangulationConstructionState;
-    use crate::geometry::kernel::FastKernel;
     use crate::geometry::traits::coordinate::InvalidCoordinateValue;
     use crate::vertex;
     use std::assert_matches;
@@ -787,18 +722,6 @@ mod tests {
         for (context, expected) in cases {
             assert_eq!(context.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn final_delaunay_validation_context_display() {
-        assert_eq!(
-            FinalDelaunayValidationContext::ConstructionFinalize.to_string(),
-            "Delaunay validation failed after construction"
-        );
-        assert_eq!(
-            FinalDelaunayValidationContext::PeriodicQuotientDelaunay.to_string(),
-            "periodic quotient failed final Level 5 Delaunay validation"
-        );
     }
 
     #[test]
@@ -889,7 +812,7 @@ mod tests {
                     let expected_vertices = vertices.len();
                     assert_eq!(expected_vertices, $dim + 1);
 
-                    let tds = Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                    let tds = crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                         .unwrap();
 
                     assert_eq!(tds.number_of_vertices(), expected_vertices);
@@ -958,7 +881,8 @@ mod tests {
             vertex!([1.0, 0.0, 0.0]).unwrap(),
         ];
 
-        let result = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices);
+        let result =
+            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices);
 
         assert_matches!(
             result,
@@ -975,7 +899,8 @@ mod tests {
             vertex!([0.5, 0.5]).unwrap(),
         ];
 
-        let result = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices);
+        let result =
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices);
 
         assert_matches!(
             result,
@@ -1020,8 +945,9 @@ mod tests {
         let v3 = vertex!([0.0, 1.0]; data = 44_usize).unwrap();
 
         let vertices = vec![v1, v2, v3];
-        let tds = Triangulation::<FastKernel<f64>, usize, (), 2>::build_initial_simplex(&vertices)
-            .unwrap();
+        let tds =
+            crate::triangulation::construction::build_initial_simplex::<usize, (), 2>(&vertices)
+                .unwrap();
 
         assert_eq!(tds.number_of_vertices(), 3);
         assert_eq!(tds.number_of_simplices(), 1);
@@ -1045,7 +971,8 @@ mod tests {
             vertex!([2.0, 0.0]).unwrap(),
         ];
 
-        let result = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices);
+        let result =
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices);
 
         assert_matches!(
             result,
@@ -1062,7 +989,8 @@ mod tests {
             vertex!([0.5, 0.5, 0.0]).unwrap(),
         ];
 
-        let result = Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices);
+        let result =
+            crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices);
 
         assert_matches!(
             result,

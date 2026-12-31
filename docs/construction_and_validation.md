@@ -121,8 +121,8 @@ nondegeneracy, and global supporting-hyperplane convexity, and only then returns
 later `validate(source)` call; its facet identifiers are derived from sorted
 vertex UUIDs rather than source-local slot keys. By contrast, derived topology used immediately by
 another operation remains borrowed: `ConflictRegion<'tri>` binds read-only
-conflict and cavity views to one triangulation, and `LocalFacetRepairGuard<'tri>`
-retains a mutable owner borrow from detection through transactional repair.
+conflict and cavity views to one triangulation. Mutations handle local facet
+repair internally before publishing the validated triangulation.
 
 ## Notebook-generated validation gallery
 
@@ -241,9 +241,9 @@ support it without hiding useful failures:
 - **Repair/retry diagnostic**: `*_diagnostic` returns the first actionable
   layer-local diagnostic with keys, UUIDs, or other repair context where the
   layer can provide it.
-- **Aggregate report**: `*_report` collects every checkable layer-local failure.
-  If an early failure makes later checks meaningless, the report includes the
-  blocking failure rather than guessing at downstream errors.
+- **Aggregate reports** collect the layer-local diagnostics reached by each
+  check. Topology can report connectedness and one further failure.
+  Realization setup can block later checks. Revalidate after each repair.
 - **Cumulative validation**: `validate()` and `validation_report()` roll lower
   layers up through the owning abstraction.
 
@@ -252,7 +252,7 @@ Report names identify the layer being checked: `structure_report`,
 
 Higher-level reports roll up lower-level diagnostics as structured enum values,
 not strings. This keeps `DelaunayTriangulation::validation_report()` useful both
-as a full audit and as input to future repair workflows.
+for diagnosing failures and as input to future repair workflows.
 
 ---
 
@@ -281,8 +281,10 @@ bootstrap, and unsupported degenerate insertion locations return an error.
 General cavity editing currently accepts Euclidean geometry. Toroidal callers
 use `PachnerMove::K1Insert { simplex_key, vertex }` to choose a simplex in its
 lifted chart and `PachnerMove::K1Remove { vertex_key }` for the inverse stellar
-deletion. Obtain a canonical interior point with `simplex_barycenter`, construct
-the proposal with `propose_pachner`, then consume it with `attempt_on`. Other
+deletion. Use `simplex_barycenter` for a candidate. The rounded mean can land on
+a facet even when the exact mean is interior. Check strict containment with
+[`propose_pachner`](USING_TRIANGULATIONS.md#pachner-move-api-simplex-barycenter-insert-point) and consume a successful proposal with
+`attempt_on`. Other
 Pachner moves can reshape the vertex star before an inverse stellar deletion.
 Each proposal execution is failure-atomic; a sequence of separately committed
 proposals is not one transaction. Use a detached trial owner and publish it only
@@ -547,15 +549,22 @@ predicate family before reuse.
 - **Toroidal image quotient.** The image cover supplies candidates. The
   quotient pairs lifted facets by translation-normalized signatures and proves
   its own topology and lifted realization through `TriangulationBuilder`.
+  When a lattice shift would round a coordinate, Level 4 uses the exact sum
+  of the stored coordinate and the integer multiple of the period. Translating
+  a whole simplex by one lattice vector preserves its orientation.
   The refinement terminal checks each lifted simplex against the nearest
   periodic images of the vertices using an exact empty-circumsphere test
   before returning `DelaunayTriangulation`.
 - **Spherical prototype (`S^2` and `S^3`).** `SphericalDelaunayBuilder`
   establishes point and simplex validity, closed intrinsic manifold topology,
   and nondegenerate center-separated simplices from the ambient convex hull.
-  Each simplex must support the point set with the center on the interior
-  side, certifying the empty-cap predicate. `SphericalDelaunayTriangulation`
-  retains the hull-construction provenance.
+  Each simplex must support the unit directions with the center on the
+  interior side, certifying the [empty-cap predicate](../REFERENCES.md#spherical-delaunay-facets).
+  The support test uses homogeneous rows `[x, ‖x‖]` for each stored vector
+  `x`. If interval bounds cannot determine the sign, the test compares
+  the resulting square roots exactly. If a direction violates a candidate
+  facet, the builder rebuilds the hull from the directions and validates it
+  again before returning `SphericalDelaunayTriangulation`.
 
 For affine and periodic workflows that need only Levels 1–4, use
 `Triangulation`; topology surgery also has unpublished draft storage. The
@@ -908,7 +917,7 @@ fn main() -> DelaunayResult<()> {
     // Quick Combinatorial Consistency check (Level 2)
     assert!(dt.is_valid_structure().is_ok());
 
-    // Detailed report showing all violations across Levels 1–5 (on failure)
+    // Report showing detected violations across Levels 1–5 (on failure)
     match dt.validation_report() {
         Ok(()) => println!("✓ All invariants satisfied"),
         Err(report) => {
@@ -1512,7 +1521,7 @@ unpublished candidate needs repair that cannot converge within its budget.
 Successful mutation of a published Delaunay owner certifies Levels 1–5; failure
 returns a typed error and restores the prior owner.
 **Fix**: Handle the typed construction or mutation error, inspect its geometric
-diagnostics, and select the kernel whose tie-handling and diagnostic policy
+diagnostics, and select the kernel whose tie-handling policy
 matches the workflow. Flip-repair refinement requires `K: ExactPredicates`; `AdaptiveKernel`,
 `RobustKernel`, and `FastKernel` satisfy that bound through D ≤ 6. If conversion
 fails to converge, enable the opt-in rebuild through

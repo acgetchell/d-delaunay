@@ -25,6 +25,30 @@ use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateValues, ExactPredica
 use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
 use delaunay::prelude::tds::TdsDraft;
 
+#[test]
+fn incremental_boundary_retry_preserves_identity_and_reports_changed_point() {
+    let mut builder =
+        DelaunayIncrementalBuilder::<AdaptiveKernel<f64>, u32, (), 3>::with_kernel_and_topology_guarantee(
+            AdaptiveKernel::new(), TopologyGuarantee::PLManifold,
+        );
+    for coords in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
+        builder
+            .insert_vertex(vertex!(coords; data = 0).unwrap())
+            .unwrap();
+    }
+    let input = vertex![0.25, 0.25, 0.; data = 42].unwrap();
+    let (inserted, stats) = builder.insert_with_statistics(input).unwrap();
+    let stored = builder.vertex(inserted.vertex_key).unwrap();
+    assert_eq!(stored.uuid(), input.uuid());
+    assert_eq!(stored.data(), input.data());
+    assert!(stats.used_perturbation(), "{stats:?}");
+    assert_ne!(
+        stored.point().coords().map(f64::to_bits),
+        input.point().coords().map(f64::to_bits)
+    );
+    builder.finish().unwrap().validate().unwrap();
+}
+
 fn unit_simplex_vertices<const D: usize>() -> Vec<Vertex<(), D>> {
     let mut vertices = vec![vertex!([0.0; D]).unwrap()];
     for axis in 0..D {
@@ -170,7 +194,7 @@ fn delaunay_insert_with_statistics_basic_2d() {
         .insert_with_statistics(vertex!([0.0, 0.0]).unwrap())
         .expect("insertion should succeed");
 
-    assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    assert!(dt.vertex(outcome.vertex_key).is_some());
     assert_eq!(stats.attempts, 1);
     assert!(!stats.used_perturbation());
     assert!(!stats.skipped());
@@ -184,7 +208,7 @@ fn delaunay_insert_with_statistics_basic_2d() {
         .insert_with_statistics(vertex!([1.0, 0.0]).unwrap())
         .expect("insertion should succeed");
 
-    assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+    assert!(dt.vertex(outcome.vertex_key).is_some());
     assert_eq!(stats.attempts, 1);
     assert_eq!(dt.number_of_vertices(), 2);
 
@@ -193,7 +217,7 @@ fn delaunay_insert_with_statistics_basic_2d() {
         .insert_with_statistics(vertex!([0.5, 1.0]).unwrap())
         .expect("insertion should succeed");
 
-    assert_matches!(outcome, InsertionOutcome::Inserted { hint, .. } if hint.is_some());
+    assert!(outcome.hint.is_some());
     assert_eq!(stats.attempts, 1);
     assert!(stats.success());
     assert_eq!(dt.number_of_vertices(), 3);
@@ -217,14 +241,14 @@ fn delaunay_insert_with_statistics_hint_caching_3d() {
         .unwrap();
 
     // After simplex creation, hint should be available
-    assert_matches!(outcome, InsertionOutcome::Inserted { hint: Some(_), .. });
+    assert!(outcome.hint.is_some());
 
     // Insert interior point - should benefit from hint
     let (outcome, stats) = dt
         .insert_with_statistics(vertex!([0.25, 0.25, 0.25]).unwrap())
         .unwrap();
 
-    assert_matches!(outcome, InsertionOutcome::Inserted { hint: Some(_), .. });
+    assert!(outcome.hint.is_some());
     assert_eq!(stats.attempts, 1);
     assert!(stats.success());
     assert_eq!(dt.number_of_vertices(), 5);
@@ -451,7 +475,7 @@ fn delaunay_insert_with_statistics_statistics_fields_3d() {
         let (outcome, stats) = dt.insert_with_statistics(vertex!(coords).unwrap()).unwrap();
 
         // Verify all statistics fields
-        assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+        assert!(dt.vertex(outcome.vertex_key).is_some());
         assert!(stats.attempts >= 1);
         assert!(!stats.skipped());
         assert!(stats.success());
@@ -486,41 +510,25 @@ fn statistics_invariants() {
     for v in vertices {
         let (outcome, stats) = dt.insert_with_statistics(v).unwrap();
 
-        match outcome {
-            InsertionOutcome::Inserted { .. } => {
-                // Invariant: success => attempts >= 1
-                assert!(
-                    stats.attempts >= 1,
-                    "successful insertion must have ≥1 attempt"
-                );
+        assert!(dt.vertex(outcome.vertex_key).is_some());
+        // Invariant: success => attempts >= 1
+        assert!(
+            stats.attempts >= 1,
+            "successful insertion must have ≥1 attempt"
+        );
 
-                // Invariant: success => success flag set
-                assert!(
-                    stats.success(),
-                    "successful insertion must set success flag"
-                );
+        // Invariant: success => success flag set
+        assert!(
+            stats.success(),
+            "successful insertion must set success flag"
+        );
 
-                // Invariant: success => not skipped
-                assert!(!stats.skipped(), "successful insertion must not be skipped");
+        // Invariant: success => not skipped
+        assert!(!stats.skipped(), "successful insertion must not be skipped");
 
-                // Invariant: used_perturbation => attempts > 1
-                if stats.used_perturbation() {
-                    assert!(stats.attempts > 1, "perturbation implies multiple attempts");
-                }
-            }
-            InsertionOutcome::Skipped { .. } => {
-                // Invariant: skipped => skipped flag set
-                assert!(stats.skipped(), "skipped outcome must set skipped flag");
-
-                // Invariant: skipped => not success
-                assert!(!stats.success(), "skipped insertion must not be successful");
-
-                // Invariant: skipped => attempts >= 1
-                assert!(
-                    stats.attempts >= 1,
-                    "skipped insertion must have ≥1 attempt"
-                );
-            }
+        // Invariant: used_perturbation => attempts > 1
+        if stats.used_perturbation() {
+            assert!(stats.attempts > 1, "perturbation implies multiple attempts");
         }
     }
 }

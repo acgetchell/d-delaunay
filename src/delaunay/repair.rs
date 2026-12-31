@@ -119,6 +119,8 @@ impl DelaunayRepairPolicy {
 /// set must check all vertices after each insertion that leaves simplices,
 /// even under [`Self::EndOnly`]. For example, after vertex deletion a local
 /// cavity check can miss a conflict across a nonconvex boundary.
+/// Toroidal insertion always certifies the result through Level 5 before
+/// committing, including when the schedule is [`Self::EndOnly`].
 ///
 /// # ⚠️ Performance Warning
 ///

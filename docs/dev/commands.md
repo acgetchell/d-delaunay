@@ -110,8 +110,12 @@ the matching recipes once each; for example, run `just test-doc` and
 `just test-integration` for doctest plus integration-test changes. Broad Rust
 correctness workflows compose `just test-unit`, `just test-integration`,
 `just test-cli`, `just test-doc`, and `just test-features` through `just test-rust`.
-For changes confined to optional-feature tests, use `just test-unit-features`
-or `just test-doc-features` for the affected target class.
+The unit, integration and doctest rows cover default features. For optional
+unit tests and doctests use `just test-unit-features` and `just test-doc-features`
+respectively. Run `just test-cli` for CLI integrations, `just test-allocation`
+for allocation tests, `just test-diagnostics-prelude` for the diagnostics
+prelude and `just test-slow` for cases gated by `slow-tests`. Combine the
+matching recipes when a file contains both default and gated cases.
 
 During fast code-writing cycles, start with the smallest changed test or
 doctest rather than the whole focused bucket. For single-item rustdoc edits, run
@@ -477,9 +481,10 @@ nextest profiles and timeout exceptions.
 
 `test-features` composes `test-unit-features`, `test-doc-features`,
 `test-allocation`, and `test-diagnostics-prelude`. The unit and doctest lanes use
-`diagnostics,count-allocations,count-calls,bench`. The unit lane uses a focused nextest
-filter in debug and release modes. The doctest lane selects allocation
-measurement, call counting and diagnostics examples. These selections exclude default tests
+`diagnostics,count-allocations,count-calls,bench`. The unit lane adds `bench-logging` and runs the library and
+`regressions` targets through a focused filter in debug and release. It checks
+predicate counts, diagnostic privacy, allocation costs and subscriber isolation. The doctest lane selects allocation
+measurement, call counting, benchmark fixture and diagnostics examples. These selections exclude default tests
 and leave `slow-tests` in its existing bucket. Adding or moving feature-gated
 tests requires checking nextest discovery with and without these features and
 updating `_feature_unit_filter` to cover the difference. Likewise, update the
@@ -506,10 +511,10 @@ profile. Debug-mode exact-predicate arithmetic can make high-dimensional tests
 look like hangs, so slow correctness timing should be measured with the release
 recipe. Deterministic slow tests should use `#[cfg(feature = "slow-tests")]`,
 not `#[ignore]`. The recipe is the maintained execution path for every test
-hidden by that feature and includes feature-gated doctests after the nextest
-run. When adding or removing a gate, compare nextest discovery with and without
-`--features slow-tests` so the slow-only case is demonstrably owned by this
-lane.
+hidden by that feature. It compares default and feature-enabled nextest
+catalogs and verifies the filtered selection before running the added tests.
+Default doctests run in `just test-doc`. There are currently no slow-only
+doctests. Add a focused doctest command if introducing the first one.
 
 ---
 
@@ -533,7 +538,7 @@ ThinLTO with one codegen unit. Keep scientific checks intact in every run.
 | Profile one source and compiler | `just profile [TOOLCHAIN] [REF]` |
 
 `just profile` runs `ci_performance_suite` in the current checkout. Use
-`just profile v0.8.2` to select a revision and its declared Rust channel,
+`just profile '' v0.8.2` to select a revision and its declared Rust channel,
 or `just profile stable v0.8.2` to choose the compiler explicitly. RRT
 exports committed files without registering a Git worktree. Each attempt
 gets a separate directory in `target/profile-runs/` with a short commit ID
@@ -569,6 +574,10 @@ Use `just bench-latest` after measured inputs change. It runs
 `just bench-perf-summary` only renders retained, validated measurements into
 `benches/PERFORMANCE_RESULTS.md`. Missing or incompatible evidence fails the
 render. For the manual topology suite, use `just bench-save-baseline <tag> topology`.
+
+Use the [explicit construction tools](debug_env_vars.md#ci-performance-suite) to discover seeds
+or export metrics separately. `just python-sync` installs the development and
+notebook groups needed by the standalone `just test-python` recipe.
 
 `just bench-preflight [bench_timeout]` executes fixture setup and one operation
 for every case in every curated target using Criterion `--test`, without

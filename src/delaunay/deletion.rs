@@ -132,6 +132,10 @@ where
 {
     /// Deletes a vertex by clipping a supporting hull corner or retriangulating its cavity.
     ///
+    /// Use a key from this owner. Diverged clones can assign the same slot
+    /// and generation to unrelated vertices. For a detached edit, resolve the
+    /// vertex on this owner and verify its UUID before deletion.
+    ///
     /// This operation delegates to the core triangulation layer, which:
     /// 1. Finds all simplices containing the vertex
     /// 2. Deletes those simplices (creating a cavity)

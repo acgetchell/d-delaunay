@@ -12,9 +12,11 @@ use delaunay::prelude::construction::{
 use delaunay::prelude::generators::generate_random_points_in_range_seeded;
 use delaunay::prelude::geometry::{AdaptiveKernel, CoordinateRange, ExactPredicates, Point};
 pub use delaunay::vertices_from_points;
-use std::{env, num::NonZeroUsize, sync::OnceLock, time::Duration};
+use std::{env, hint::black_box, num::NonZeroUsize, sync::OnceLock, time::Duration};
 #[cfg(feature = "bench-logging")]
-use tracing_subscriber::EnvFilter;
+pub mod benchmark_logging;
+#[cfg(feature = "bench-logging")]
+use benchmark_logging::{setup_filter, with_setup_logging};
 
 pub const DEFAULT_SEED: u64 = 42;
 /// Builds a benchmark point from hard-coded finite coordinates.
@@ -65,7 +67,7 @@ pub fn is_large_scale_mode() -> bool {
 pub fn benchmark_seed() -> u64 {
     static SEED: OnceLock<u64> = OnceLock::new();
     *SEED.get_or_init(|| {
-        let seed = env::var("DELAUNAY_BENCH_SEED")
+        env::var("DELAUNAY_BENCH_SEED")
             .ok()
             .and_then(|s| {
                 let s = s.trim();
@@ -73,14 +75,7 @@ pub fn benchmark_seed() -> u64 {
                     .or_else(|| s.strip_prefix("0X"))
                     .map_or_else(|| s.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
             })
-            .unwrap_or(DEFAULT_SEED);
-
-        if env::var("PRINT_BENCH_SEED").is_ok() {
-            #[cfg(feature = "bench-logging")]
-            tracing::info!("Benchmark seed: 0x{seed:X} ({seed})");
-        }
-
-        seed
+            .unwrap_or(DEFAULT_SEED)
     })
 }
 
@@ -203,13 +198,81 @@ pub fn gen_points<const D: usize>(
     }
 }
 
-/// Configures manual diagnostics without changing the curated release experiment.
-pub fn criterion_config() -> Criterion {
-    #[cfg(feature = "bench-logging")]
-    {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+/// Process RSS and construction deltas in KiB.
+#[derive(Debug, Clone)]
+pub struct MemoryInfo {
+    pub before: u64,
+    pub after: u64,
+    pub delta: i64,
+    pub tds_delta: i64,
+}
+
+/// Measure memory delta during triangulation construction.
+pub fn measure_construction_with_memory<const D: usize, const CERTIFY: bool>(
+    n_points: usize,
+    seed: u64,
+    mut memory_usage_kib: impl FnMut() -> u64,
+) -> MemoryInfo
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let mem_before = memory_usage_kib();
+    let points = generated_points_in_range::<D>(n_points, wide_bounds(), seed);
+    let vertices = vertices_from_points(&points);
+
+    let mem_before_tds = memory_usage_kib();
+    let dt = construct_triangulation::<D>(&vertices, seed);
+    let mem_after = memory_usage_kib();
+    black_box(&dt);
+    if CERTIFY {
+        assert_eq!(dt.number_of_vertices(), n_points);
+        dt.validate().or_abort();
     }
+
+    let delta_i128 = i128::from(mem_after) - i128::from(mem_before);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to i64 range before casting"
+    )]
+    let delta = delta_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+
+    let tds_delta_i128 = i128::from(mem_after) - i128::from(mem_before_tds);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to i64 range before casting"
+    )]
+    let tds_delta = tds_delta_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+
+    MemoryInfo {
+        before: mem_before,
+        after: mem_after,
+        delta,
+        tds_delta,
+    }
+}
+
+/// Emit a completed sample. Construction and certification precede filtering.
+#[cfg(feature = "bench-logging")]
+pub fn log_memory_sample(mem_info: &MemoryInfo) {
+    tracing::debug!(
+        target: "delaunay::bench::memory",
+        before_kib = mem_info.before,
+        after_kib = mem_info.after,
+        delta_kib = mem_info.delta,
+        tds_delta_kib = mem_info.tds_delta,
+        "memory sample"
+    );
+}
+
+/// Keep Criterion configuration independent of logging.
+pub fn criterion_config() -> Criterion {
+    // The untimed call profiler shares the seed calculation but writes only CSV.
+    #[cfg(feature = "bench-logging")]
+    with_setup_logging(setup_filter(), || {
+        let seed = benchmark_seed();
+        tracing::debug!(target: "delaunay::bench::seed", seed, hex = %format_args!("0x{seed:X}"), "benchmark seed");
+    });
+
     let sample_size = env::var("BENCH_SAMPLE_SIZE")
         .ok()
         .and_then(|v| v.parse().ok())

@@ -787,6 +787,9 @@ impl<V, const D: usize> Simplex<V, D> {
 
     /// Checks if this simplex has any vertex in common with another simplex.
     ///
+    /// Both simplices must come from the same live TDS. Keys are owner-local.
+    /// Across owners, resolve vertices in their own TDS and compare UUIDs.
+    ///
     /// This is a cheap operation that only compares keys.
     ///
     /// # Arguments
@@ -1274,7 +1277,7 @@ impl<V, const D: usize> Simplex<V, D> {
     ///     delaunay::vertex![0.0, 0.0, 1.0]?,
     /// ];
     /// let tds =
-    ///     Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 3>(&vertices)?;
     /// let Some((simplex_key, _)) = tds.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -1336,7 +1339,7 @@ impl<V, const D: usize> Simplex<V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let tds =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let Some((simplex_key, _)) = tds.simplices().next() else {
     ///     return Ok(());
     /// };
@@ -1718,9 +1721,9 @@ impl<V, const D: usize> Simplex<V, D> {
     ///     delaunay::vertex![0.0, 1.0]?,
     /// ];
     /// let tds1 =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     /// let tds2 =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
     ///
     /// let Some((_, simplex1)) = tds1.simplices().next() else {
     ///     return Ok(());
@@ -1752,9 +1755,9 @@ impl<V, const D: usize> Simplex<V, D> {
     ///     delaunay::vertex![0.0, 2.0]?,  // Different coordinate
     /// ];
     /// let tds1 =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices1)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices1)?;
     /// let tds2 =
-    ///     Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices2)?;
+    ///     delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices2)?;
     ///
     /// let Some((_, simplex1)) = tds1.simplices().next() else {
     ///     return Ok(());

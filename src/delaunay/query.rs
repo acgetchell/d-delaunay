@@ -2065,7 +2065,10 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + '_ {
+    ///
+    /// The owned keys describe the topology at collection time. Payload changes
+    /// do not invalidate them. Resolve them again after topology changes.
+    pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + use<K, U, V, D> {
         self.as_triangulation().edges()
     }
 
@@ -2189,7 +2192,13 @@ impl<K, U, V, const D: usize> DelaunayTriangulation<K, U, V, D> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn incident_edges(&self, v: VertexKey) -> impl Iterator<Item = EdgeKey<D>> + '_ {
+    ///
+    /// The owned keys describe the topology at collection time. Payload changes
+    /// do not invalidate them. Resolve them again after topology changes.
+    pub fn incident_edges(
+        &self,
+        v: VertexKey,
+    ) -> impl Iterator<Item = EdgeKey<D>> + use<K, U, V, D> {
         self.as_triangulation().incident_edges(v)
     }
 
@@ -2540,10 +2549,12 @@ impl<K, U, V> DelaunayTriangulation<K, U, V, 2> {
     /// # }
     /// ```
     #[inline]
+    ///
+    /// The returned handles are owned snapshots of the original topology.
     pub fn try_incident_facets_to_edge_2d(
         &self,
         edge: EdgeKey<2>,
-    ) -> Result<impl Iterator<Item = FacetHandle>, EdgeKeyError> {
+    ) -> Result<impl Iterator<Item = FacetHandle> + use<K, U, V>, EdgeKeyError> {
         self.as_triangulation().try_incident_facets_to_edge_2d(edge)
     }
 }

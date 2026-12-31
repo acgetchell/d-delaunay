@@ -534,9 +534,11 @@ Known limitations should be asserted explicitly or tracked outside the routine
 test suite rather than hidden behind `#[ignore]`.
 
 `just test-slow` is the maintained execution path for every test hidden by the
-`slow-tests` feature, including feature-gated doctests. When changing a gate,
-compare nextest discovery with and without `--features slow-tests`; a test is
-not owned by the slow lane unless it appears in the feature-enabled catalog.
+`slow-tests` feature. Its release catalog must extend the default catalog.
+The recipe runs only added cases and checks that the filter selects every
+one. Keep the feature additive. If an existing test changes behavior under
+that feature, give the slow case its own name. Add a focused rustdoc
+invocation if introducing a slow-only doctest.
 
 Run all default test buckets:
 

@@ -238,6 +238,7 @@ def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_pa
     repository = Path(__file__).parents[2]
     wheel_path, configuration = support_wheel
     assert set(configuration["project"]["optional-dependencies"]["notebooks"]) == {
+        "pillow>=13.0.0",
         f"research-repo-tools[notebooks,python-tools]=={version('research-repo-tools')}",
     }
     with zipfile.ZipFile(wheel_path) as wheel:
@@ -332,5 +333,11 @@ def test_installed_notebook_extra_supports_default_lint_and_execute_modes(tmp_pa
     assert "OK executed" in execute.stdout
     report = json.loads((consumer / "target/notebooks/notebooks/smoke.report.json").read_bytes())
     assert report["status"] == "passed"
-    assert (consumer / "target/notebooks/notebooks/smoke.ipynb").is_file()
+    executed = json.loads((consumer / "target/notebooks/notebooks/smoke.ipynb").read_bytes())
+    (cell,) = executed["cells"]
+    assert cell["id"] == "installed-smoke"
+    assert cell["execution_count"] == 1
+    (output,) = cell["outputs"]
+    assert (output["output_type"], output["name"]) == ("stream", "stdout")
+    assert "".join(output["text"]) == "1\n"
     assert json.loads(notebook.read_bytes())["cells"][0]["outputs"] == []

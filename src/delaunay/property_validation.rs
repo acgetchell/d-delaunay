@@ -14,12 +14,15 @@ use crate::core::collections::{
 };
 use crate::core::simplex::{NeighborSlot, Simplex, SimplexValidationError};
 use crate::core::tds::{SimplexKey, Tds, TdsError, VertexKey};
+#[cfg(feature = "diagnostics")]
+use crate::core::vertex::Vertex;
 use crate::geometry::matrix::{BigRational, LaError, RationalVector};
+#[cfg(feature = "diagnostics")]
+use crate::geometry::periodic::ToroidalDomain;
+use crate::geometry::periodic::minimum_image_delta;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::{InSphere, Orientation, circumsphere_coordinate_bounds};
-use crate::geometry::robust_predicates::{
-    robust_insphere, robust_orientation, strict_insphere_consistency_enabled,
-};
+use crate::geometry::robust_predicates::{robust_insphere_positive_oriented, robust_orientation};
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::geometry::util::circumsphere::exact_circumsphere_from_coordinates;
 use crate::topology::traits::global_topology_model::{
@@ -263,23 +266,6 @@ pub struct DelaunayViolationDetail {
 // DELAUNAY PROPERTY VALIDATION
 // =============================================================================
 
-/// Internal helper: Check if a single simplex violates the Delaunay property.
-///
-/// Returns `Ok(None)` if the simplex satisfies the Delaunay property,
-/// `Ok(Some(simplex_key))` if it violates (has an external vertex inside its circumsphere),
-/// or `Err(...)` if validation fails due to structural or numeric issues.
-fn validate_simplex_delaunay<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    simplex_key: SimplexKey,
-    simplex_vertex_points: &mut SimplexVertexBuffer<Point<D>>,
-    use_bounds: bool,
-) -> Result<Option<SimplexKey>, DelaunayValidationError> {
-    Ok(
-        first_delaunay_violation_witness(tds, simplex_key, simplex_vertex_points, use_bounds)?
-            .map(|_| simplex_key),
-    )
-}
-
 /// Finds one external vertex that witnesses a simplex's Delaunay violation.
 fn first_delaunay_violation_witness<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
@@ -320,16 +306,21 @@ fn first_delaunay_violation_witness<U, V, const D: usize>(
 
     // A bare TDS carries no realization proof. Even an empty external
     // vertex set cannot certify an undefined circumsphere.
-    if robust_orientation(simplex_vertex_points).map_err(|source| {
+    let orientation = robust_orientation(simplex_vertex_points).map_err(|source| {
         DelaunayValidationError::Orientation {
             simplex_key,
             source,
         }
-    })? == Orientation::DEGENERATE
-    {
+    })?;
+    if orientation == Orientation::DEGENERATE {
         return Err(DelaunayValidationError::DegenerateSimplex { simplex_key });
     }
 
+    // Normalize the scratch copy once for the exact determinant path.
+    // Leave the higher-dimensional distance fallback in its original order.
+    if D <= 6 && orientation == Orientation::NEGATIVE {
+        simplex_vertex_points.swap(0, 1);
+    }
     let bounds = use_bounds
         .then(|| circumsphere_coordinate_bounds(simplex_vertex_points))
         .flatten();
@@ -351,9 +342,10 @@ fn first_delaunay_violation_witness<U, V, const D: usize>(
         }) {
             continue;
         }
+        crate::diagnostics::count_diagnostic_work!(PREDICATE_CALLS);
 
         // Test if this vertex is inside the simplex's circumsphere using ROBUST predicates
-        match robust_insphere(simplex_vertex_points, test_vertex.point()) {
+        match robust_insphere_positive_oriented(simplex_vertex_points, test_vertex.point()) {
             Ok(InSphere::INSIDE) => return Ok(Some(test_vkey)),
             Ok(InSphere::BOUNDARY | InSphere::OUTSIDE) => {
                 // Vertex is outside/on boundary; continue checking other vertices
@@ -372,14 +364,13 @@ fn first_delaunay_violation_witness<U, V, const D: usize>(
     Ok(None)
 }
 
-/// Preserve numeric-error and opt-in diagnostic behavior of exhaustive scans.
+/// Preserve numeric-error behavior of exhaustive scans.
 fn can_bound_circumsphere_scan<U, V, const D: usize>(tds: &Tds<U, V, D>) -> bool {
     // D<=6 is the exact predicate envelope. This conservative coordinate cap
     // ensures every relative squared norm is representable (<=24e300), so
     // the broad phase stays within its binary64 envelope. Extreme coordinates
     // use the exhaustive scan and the predicate's exact rational cold path.
     (1..=6).contains(&D)
-        && !strict_insphere_consistency_enabled()
         && tds.vertices().all(|(_, vertex)| {
             vertex
                 .point()
@@ -407,20 +398,14 @@ pub fn is_delaunay_property_only<U, V, const D: usize>(
     let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
     let use_bounds = can_bound_circumsphere_scan(tds);
 
-    // Check each simplex using the shared validation helper
     for simplex_key in tds.simplex_keys() {
-        if let Some(violating_simplex) =
-            validate_simplex_delaunay(tds, simplex_key, &mut simplex_vertex_points, use_bounds)?
-        {
-            let detail = build_violation_detail(tds, violating_simplex).unwrap_or_else(|| {
-                DelaunayViolationDetail {
-                    simplex_key: violating_simplex,
-                    simplex_vertices: SimplexVertexKeyBuffer::new(),
-                    offending_vertex: None,
-                    neighbor_simplices: NeighborBuffer::new(),
-                }
-            });
-            return Err(detail.into());
+        if let Some(witness) = first_delaunay_violation_witness(
+            tds,
+            simplex_key,
+            &mut simplex_vertex_points,
+            use_bounds,
+        )? {
+            return Err(build_violation_detail(tds, simplex_key, witness)?.into());
         }
     }
 
@@ -491,6 +476,16 @@ pub fn find_delaunay_violations<U, V, const D: usize>(
                 .violating_simplices,
         );
     }
+    scan_euclidean_violations(tds, simplices_to_check, None)
+}
+
+/// Keep the original witness when a report is requested. Key-only queries
+/// avoid allocating details, and both paths visit the same predicate prefix.
+fn scan_euclidean_violations<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    simplices_to_check: Option<&[SimplexKey]>,
+    mut details: Option<&mut Vec<DelaunayViolationDetail>>,
+) -> Result<ViolationBuffer, DelaunayValidationError> {
     let mut violating_simplices = ViolationBuffer::new();
     let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
     let use_bounds = can_bound_circumsphere_scan(tds);
@@ -515,10 +510,16 @@ pub fn find_delaunay_violations<U, V, const D: usize>(
             processed_simplices += 1;
         }
 
-        if let Some(violating_simplex) =
-            validate_simplex_delaunay(tds, simplex_key, &mut simplex_vertex_points, use_bounds)?
-        {
-            violating_simplices.push(violating_simplex);
+        if let Some(witness) = first_delaunay_violation_witness(
+            tds,
+            simplex_key,
+            &mut simplex_vertex_points,
+            use_bounds,
+        )? {
+            violating_simplices.push(simplex_key);
+            if let Some(details) = details.as_deref_mut() {
+                details.push(build_violation_detail(tds, simplex_key, witness)?);
+            }
         }
         Ok(())
     };
@@ -598,17 +599,15 @@ pub fn delaunay_violation_report<U, V, const D: usize>(
     topology: &GlobalTopology<D>,
     simplices_to_check: Option<&[SimplexKey]>,
 ) -> Result<DelaunayViolationReport, DelaunayValidationError> {
+    validate_report_model(tds, topology)?;
     if matches!(topology, GlobalTopology::Toroidal { .. }) {
-        validate_report_model(tds, topology)?;
         return periodic_delaunay_violation_report(tds, &topology.model(), simplices_to_check);
     }
-    let violating_simplices = find_delaunay_violations(tds, topology, simplices_to_check)?;
+    let mut violation_details = Vec::new();
+    let violating_simplices =
+        scan_euclidean_violations(tds, simplices_to_check, Some(&mut violation_details))?;
     let checked_simplices =
         simplices_to_check.map_or_else(|| tds.number_of_simplices(), <[_]>::len);
-    let violation_details: Vec<_> = violating_simplices
-        .iter()
-        .filter_map(|&simplex_key| build_violation_detail(tds, simplex_key))
-        .collect();
 
     Ok(DelaunayViolationReport {
         number_of_vertices: tds.number_of_vertices(),
@@ -654,47 +653,54 @@ fn periodic_delaunay_violation_report<U, V, const D: usize>(
     model: &GlobalTopologyModelAdapter<D>,
     simplices_to_check: Option<&[SimplexKey]>,
 ) -> Result<DelaunayViolationReport, DelaunayValidationError> {
-    let mut report = DelaunayViolationReport {
-        number_of_vertices: tds.number_of_vertices(),
-        number_of_simplices: tds.number_of_simplices(),
-        checked_simplices: simplices_to_check.map_or_else(|| tds.number_of_simplices(), <[_]>::len),
-        violating_simplices: ViolationBuffer::new(),
-        violation_details: Vec::new(),
-    };
-    let periods = model
-        .periodic_domain()
-        .expect("periodic report requires a periodic model")
-        .into_periods()
-        .map(|value| BigRational::from_float(value).expect("validated finite period"));
-    // This report borrows immutable storage, so one exact conversion per vertex
-    // remains valid for every simplex and candidate image in the scan.
-    let exact_points: KeyBasedVertexMap<[BigRational; D]> = tds
-        .vertices()
-        .map(|(key, vertex)| {
-            let coordinates = vertex
-                .point()
-                .coords()
-                .map(|value| BigRational::from_float(value).expect("validated finite point"));
-            (key, coordinates)
-        })
-        .collect();
-    let mut scan_simplex = |simplex_key| -> Result<(), DelaunayValidationError> {
-        let Some(simplex) = tds.simplex(simplex_key) else {
-            return Ok(());
-        };
-        simplex
-            .is_valid()
-            .map_err(|source| DelaunayValidationError::InvalidSimplex {
-                simplex_key,
-                source,
-            })?;
+    scan_periodic_violations(tds, model, simplices_to_check, None)
+}
+
+/// Exact chart geometry shared by certification and periodic Bowyer–Watson insertion.
+/// Each sphere lives in its own cell's lift, including arbitrary lattice translations.
+pub struct PeriodicCoordinates<const D: usize> {
+    pub(crate) periods: [BigRational; D],
+    pub(crate) points: KeyBasedVertexMap<[BigRational; D]>,
+}
+
+impl<const D: usize> PeriodicCoordinates<D> {
+    pub(crate) fn new<U, V>(tds: &Tds<U, V, D>, model: &GlobalTopologyModelAdapter<D>) -> Self {
+        let periods = model
+            .periodic_domain()
+            .expect("periodic coordinates require a periodic model")
+            .into_periods()
+            .map(|value| BigRational::from_float(value).expect("validated finite period"));
+        // The scan borrows immutable storage, so one exact conversion per vertex
+        // remains valid for every simplex and candidate image in the scan.
+        let exact_points: KeyBasedVertexMap<[BigRational; D]> =
+            tds.vertices()
+                .map(|(key, vertex)| {
+                    let coordinates = vertex.point().coords().map(|value| {
+                        BigRational::from_float(value).expect("validated finite point")
+                    });
+                    (key, coordinates)
+                })
+                .collect();
+        Self {
+            periods,
+            points: exact_points,
+        }
+    }
+
+    pub(crate) fn sphere<U, V>(
+        &self,
+        tds: &Tds<U, V, D>,
+        simplex_key: SimplexKey,
+        simplex: &Simplex<V, D>,
+        model: &GlobalTopologyModelAdapter<D>,
+    ) -> Result<(RationalVector<D>, BigRational), DelaunayValidationError> {
         let mut points = exact_periodic_simplex_points(
             tds,
             simplex_key,
             simplex,
             model,
-            &periods,
-            &exact_points,
+            &self.periods,
+            &self.points,
         )?
         .into_iter();
         let reference = points
@@ -714,16 +720,61 @@ fn periodic_delaunay_violation_report<U, V, const D: usize>(
         let (center, offset) =
             exact_circumsphere_from_coordinates(&reference, points).map_err(sphere_error)?;
         let radius_squared = offset.dot(&offset);
+        Ok((center, radius_squared))
+    }
+
+    fn nearest_residual(
+        &self,
+        center: &RationalVector<D>,
+        point: &[BigRational; D],
+    ) -> Result<RationalVector<D>, LaError> {
+        RationalVector::try_from_fn(|axis| {
+            let delta = &center.as_array()[axis] - &point[axis];
+            minimum_image_delta(&delta, &self.periods[axis])
+        })
+    }
+}
+
+fn scan_periodic_violations<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    model: &GlobalTopologyModelAdapter<D>,
+    simplices_to_check: Option<&[SimplexKey]>,
+    mut first_image: Option<&mut Option<[BigRational; D]>>,
+) -> Result<DelaunayViolationReport, DelaunayValidationError> {
+    let mut report = DelaunayViolationReport {
+        number_of_vertices: tds.number_of_vertices(),
+        number_of_simplices: tds.number_of_simplices(),
+        checked_simplices: simplices_to_check.map_or_else(|| tds.number_of_simplices(), <[_]>::len),
+        violating_simplices: ViolationBuffer::new(),
+        violation_details: Vec::new(),
+    };
+    let geometry = PeriodicCoordinates::new(tds, model);
+    let mut scan_simplex = |simplex_key| -> Result<(), DelaunayValidationError> {
+        let Some(simplex) = tds.simplex(simplex_key) else {
+            return Ok(());
+        };
+        simplex
+            .is_valid()
+            .map_err(|source| DelaunayValidationError::InvalidSimplex {
+                simplex_key,
+                source,
+            })?;
+        let (center, radius_squared) = geometry.sphere(tds, simplex_key, simplex, model)?;
         for vertex_key in tds.vertex_keys() {
-            let point = &exact_points[&vertex_key];
-            let residual = RationalVector::<D>::try_from_fn(|axis| {
-                let delta = &center.as_array()[axis] - &point[axis];
-                let image = (&delta / &periods[axis]).round();
-                delta - &periods[axis] * image
-            })
-            .map_err(sphere_error)?;
+            let residual = geometry
+                .nearest_residual(&center, &geometry.points[&vertex_key])
+                .map_err(|source| DelaunayValidationError::Circumsphere {
+                    simplex_key,
+                    source: Box::new(source),
+                })?;
             if residual.dot(&residual) >= radius_squared {
                 continue;
+            }
+            if let Some(image) = first_image.take() {
+                // Recover the exact nearest image from this predicate's residual.
+                *image = Some(from_fn(|axis| {
+                    &center.as_array()[axis] - &residual.as_array()[axis]
+                }));
             }
             report.violating_simplices.push(simplex_key);
             report.violation_details.push(DelaunayViolationDetail {
@@ -796,40 +847,31 @@ fn exact_periodic_simplex_points<U, V, const D: usize>(
         .collect()
 }
 
-/// Builds the compact detail record for a violating simplex that still exists in the TDS.
+/// Attach the observed vertex and neighbor slots without replaying predicates.
 fn build_violation_detail<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     simplex_key: SimplexKey,
-) -> Option<DelaunayViolationDetail> {
-    let simplex = tds.simplex(simplex_key)?;
+    witness: VertexKey,
+) -> Result<DelaunayViolationDetail, DelaunayValidationError> {
+    let simplex =
+        tds.simplex(simplex_key)
+            .ok_or_else(|| DelaunayValidationError::TriangulationState {
+                source: TdsError::SimplexNotFound {
+                    simplex_key,
+                    context: "building Delaunay violation detail".to_owned(),
+                },
+            })?;
     let simplex_vertices = simplex.vertices().iter().copied().collect();
     let neighbor_simplices = simplex
         .neighbor_slots()
         .map_or_else(NeighborBuffer::new, |slots| slots.iter().copied().collect());
-    let offending_vertex = first_offending_vertex(tds, simplex_key);
 
-    Some(DelaunayViolationDetail {
+    Ok(DelaunayViolationDetail {
         simplex_key,
         simplex_vertices,
-        offending_vertex,
+        offending_vertex: Some(witness),
         neighbor_simplices,
     })
-}
-
-/// Finds one external vertex that witnesses a simplex's Delaunay violation, if available.
-fn first_offending_vertex<U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    simplex_key: SimplexKey,
-) -> Option<VertexKey> {
-    let mut simplex_vertex_points = SimplexVertexBuffer::with_capacity(D + 1);
-    first_delaunay_violation_witness(
-        tds,
-        simplex_key,
-        &mut simplex_vertex_points,
-        can_bound_circumsphere_scan(tds),
-    )
-    .ok()
-    .flatten()
 }
 
 impl From<DelaunayViolationDetail> for DelaunayValidationError {
@@ -843,18 +885,11 @@ impl From<DelaunayViolationDetail> for DelaunayValidationError {
     }
 }
 
-/// Debug helper: print detailed information about the first detected Delaunay
-/// violation (or all vertices if none are found) to aid in debugging.
+/// Logs a summary and the first violation's keys at DEBUG.
 ///
-/// This function is intended for diagnostics-enabled debugging workflows. It uses the
-/// same robust predicates as [`find_delaunay_violations`] (and the crate-private Delaunay-property-only check)
-/// and prints:
-/// - A triangulation summary (vertex and simplex counts)
-/// - All vertices (keys, UUIDs, coordinates)
-/// - All violating simplices' vertices
-/// - For the first violating simplex:
-///   - At least one offending external vertex (if found)
-///   - Neighbor information for each facet
+/// TRACE includes coordinates for that simplex and its witness. A clean report
+/// emits no geometry. Use [`delaunay_violation_report`] for all violations
+/// or typed scan failures.
 ///
 /// # Examples
 ///
@@ -868,170 +903,98 @@ impl From<DelaunayViolationDetail> for DelaunayValidationError {
 /// ```
 #[cfg(feature = "diagnostics")]
 #[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Debug-only helper with intentionally verbose logging"
-)]
 pub fn debug_print_first_delaunay_violation<U, V, const D: usize>(
     tds: &Tds<U, V, D>,
     topology: &GlobalTopology<D>,
     simplices_subset: Option<&[SimplexKey]>,
 ) {
-    // First, build the structured report used by downstream diagnostics.
-    let report = match delaunay_violation_report(tds, topology, simplices_subset) {
+    const TARGET: &str = "delaunay::validation::violation";
+    let geometry =
+        tracing::event_enabled!(target: TARGET, tracing::Level::TRACE, message, vkey, point);
+    let periodic_geometry = matches!(topology, GlobalTopology::Toroidal { .. })
+        && tracing::event_enabled!(target: TARGET, tracing::Level::TRACE, message, vkey, point, offset, periods);
+    if !tracing::event_enabled!(target: TARGET, tracing::Level::DEBUG, message, vertices, simplices, checked, violations)
+        && !tracing::event_enabled!(target: TARGET, tracing::Level::DEBUG, message, simplex_key, vkey, neighbors)
+        && !geometry
+        && !periodic_geometry
+        && !tracing::event_enabled!(target: TARGET, tracing::Level::WARN, message, error)
+    {
+        return;
+    }
+    let mut image = None;
+    let scan =
+        if (geometry || periodic_geometry) && matches!(topology, GlobalTopology::Toroidal { .. }) {
+            validate_report_model(tds, topology).and_then(|()| {
+                scan_periodic_violations(tds, &topology.model(), simplices_subset, Some(&mut image))
+            })
+        } else {
+            delaunay_violation_report(tds, topology, simplices_subset)
+        };
+    let report = match scan {
         Ok(report) => report,
-        Err(e) => {
-            tracing::warn!(
-                "[Delaunay debug] debug_print_first_delaunay_violation: error while finding violations: {e}"
-            );
+        Err(error) => {
+            tracing::warn!(target: TARGET, %error, "Delaunay violation scan failed");
             return;
         }
     };
-    let violations = &report.violating_simplices;
-    tracing::debug!(
-        "[Delaunay debug] Triangulation summary: {} vertices, {} simplices, {} checked simplices",
-        report.number_of_vertices,
-        report.number_of_simplices,
-        report.checked_simplices,
-    );
-
-    // Dump all input vertices once for reproducibility.
-    for (vkey, vertex) in tds.vertices() {
-        tracing::debug!(
-            "[Delaunay debug] Vertex {:?}: uuid={}, point={:?}",
-            vkey,
-            vertex.uuid(),
-            vertex.point()
-        );
-    }
-
-    if violations.is_empty() {
-        tracing::debug!(
-            "[Delaunay debug] No Delaunay violations detected for requested simplex subset"
-        );
-        return;
-    }
-    tracing::debug!(
-        "[Delaunay debug] Delaunay violations detected in {} simplex(s):",
-        violations.len()
-    );
-
-    // Dump each violating simplex with its vertices.
-    for simplex_key in violations {
-        match tds.simplex(*simplex_key) {
-            Some(simplex) => {
-                tracing::debug!(
-                    "[Delaunay debug]  Simplex {:?}: uuid={}, vertices:",
-                    simplex_key,
-                    simplex.uuid()
-                );
-                for &vkey in simplex.vertices() {
-                    match tds.vertex(vkey) {
-                        Some(v) => {
-                            tracing::debug!(
-                                "[Delaunay debug]    vkey={:?}, uuid={}, point={:?}",
-                                vkey,
-                                v.uuid(),
-                                v.point()
-                            );
-                        }
-                        None => {
-                            tracing::debug!("[Delaunay debug]    vkey={vkey:?} (missing in TDS)");
-                        }
-                    }
-                }
-            }
-            None => {
-                tracing::debug!(
-                    "[Delaunay debug]  Simplex {simplex_key:?} not found in TDS during violation dump"
-                );
-            }
-        }
-    }
-
-    // Focus on the first violating simplex to identify at least one offending
-    // external vertex and neighbor information.
-    let first_simplex_key = violations[0];
-    let Some(simplex) = tds.simplex(first_simplex_key) else {
-        tracing::debug!(
-            "[Delaunay debug] First violating simplex {first_simplex_key:?} not found in TDS"
-        );
+    tracing::debug!(target: TARGET,
+        vertices = report.number_of_vertices, simplices = report.number_of_simplices,
+        checked = report.checked_simplices, violations = report.violating_simplices.len(),
+        "Delaunay validation summary");
+    let Some(detail) = report.first_violation() else {
         return;
     };
-
-    let offending = report.first_violation().and_then(|detail| detail.offending_vertex).and_then(|vkey| {
-        tds.vertex(vkey)
-            .map(|vertex| (vkey, *vertex.point()))
-            .or_else(|| {
-                tracing::warn!(
-                    "[Delaunay debug] First offending vertex {vkey:?} for simplex {first_simplex_key:?} was not found in TDS",
-                );
-                None
-            })
-    });
-
-    if let Some((off_vkey, off_point)) = offending {
-        tracing::debug!(
-            "[Delaunay debug]  Offending external vertex: vkey={off_vkey:?}, point={off_point:?}",
-        );
-    } else {
-        tracing::debug!(
-            "[Delaunay debug]  No offending external vertex found for first violating simplex (possible degeneracy or removed vertices)"
-        );
+    if let Some(vkey) = detail.offending_vertex {
+        tracing::debug!(target: TARGET, simplex_key = ?detail.simplex_key,
+            ?vkey, neighbors = ?detail.neighbor_simplices, "Offending external vertex");
     }
-
-    // Neighbor information for the first violating simplex.
-    if let Some(neighbors) = simplex.neighbor_slots() {
-        for (facet_idx, neighbor_slot) in neighbors.iter().copied().enumerate() {
-            match neighbor_slot {
-                NeighborSlot::Neighbor(neighbor_key) => {
-                    if let Some(neighbor_simplex) = tds.simplex(neighbor_key) {
-                        tracing::debug!(
-                            "[Delaunay debug]  facet {facet_idx}: slot=Assigned, neighbor simplex {neighbor_key:?}, uuid={}",
-                            neighbor_simplex.uuid()
-                        );
-                    } else {
-                        tracing::debug!(
-                            "[Delaunay debug]  facet {facet_idx}: slot=Assigned, neighbor simplex {neighbor_key:?} missing from TDS",
-                        );
-                    }
-                }
-                NeighborSlot::Boundary => {
-                    tracing::debug!(
-                        "[Delaunay debug]  facet {facet_idx}: slot=Boundary (hull facet)"
-                    );
-                }
-                NeighborSlot::Unassigned => {
-                    tracing::debug!(
-                        "[Delaunay debug]  facet {facet_idx}: slot=Unassigned (missing neighbor wiring)"
-                    );
-                }
-            }
+    if let Some(image) = image {
+        let model = topology.model();
+        let periods = model.periodic_domain().map(ToroidalDomain::into_periods);
+        let offsets = tds
+            .simplex(detail.simplex_key)
+            .and_then(Simplex::periodic_vertex_offsets)
+            .filter(|_| model.supports_periodic_orientation_offsets());
+        for (slot, &vkey) in detail.simplex_vertices.iter().enumerate() {
+            tracing::trace!(target: TARGET, ?vkey, point = ?tds.vertex(vkey).map(Vertex::point),
+                offset = ?offsets.map_or([0; D], |values| values[slot]), ?periods,
+                "simplex image (base point plus offset times periods)");
         }
-    } else {
-        tracing::debug!(
-            "[Delaunay debug]  First violating simplex has no neighbors assigned (neighbors() == None)"
-        );
+        if let Some(vkey) = detail.offending_vertex {
+            tracing::trace!(target: TARGET, ?vkey,
+                point = %format_args!("[{}]", image.each_ref().map(ToString::to_string).join(", ")),
+                "offending periodic image");
+        }
+    } else if geometry {
+        for &vkey in detail
+            .simplex_vertices
+            .iter()
+            .chain(detail.offending_vertex.iter())
+        {
+            tracing::trace!(target: TARGET, ?vkey, point = ?tds.vertex(vkey).map(Vertex::point),
+                "first violation geometry");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::tds::TdsBuilder;
+    #[cfg(not(feature = "diagnostics"))]
     use crate::core::vertex::Vertex;
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::delaunay_test_support::init_tracing;
-    use crate::geometry::kernel::FastKernel;
     use crate::geometry::traits::coordinate::InvalidCoordinateValue;
     use crate::geometry::util::circumsphere::CircumcenterError;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
-    use crate::triangulation::Triangulation;
+    use crate::triangulation::construction::build_initial_simplex;
     use crate::vertex;
     use slotmap::KeyData;
     use std::{
         assert_matches,
+        cell::Cell,
         error::Error,
         mem::{align_of, size_of},
         ptr,
@@ -1041,6 +1004,9 @@ mod tests {
         io::{self, Write},
         sync::{Arc, Mutex},
     };
+    thread_local! {
+        pub(super) static PREDICATE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[test]
     fn euclidean_property_rejects_a_singular_simplex_without_external_vertices() {
@@ -1236,7 +1202,16 @@ mod tests {
         let report = delaunay_violation_report(&tds, &topology, None).unwrap();
         let detail = report.first_violation().unwrap();
         let offending = detail.offending_vertex.unwrap();
-        assert_eq!(first_offending_vertex(&tds, detail.simplex_key), None);
+        assert_eq!(
+            first_delaunay_violation_witness(
+                &tds,
+                detail.simplex_key,
+                &mut SimplexVertexBuffer::new(),
+                false
+            )
+            .unwrap(),
+            None
+        );
 
         let output = DiagnosticBuffer::default();
         let writer = output.clone();
@@ -1251,10 +1226,21 @@ mod tests {
         });
         let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         assert!(
-            text.contains(&format!("Offending external vertex: vkey={offending:?}")),
+            text.contains("Offending external vertex")
+                && text.contains(&format!("vkey={offending:?}")),
             "{text}"
         );
         assert!(!text.contains("No offending external vertex"));
+        assert!(!text.contains("point="), "{text}");
+        let ((), trace) = crate::tests::capture_trace(
+            "delaunay::validation::violation",
+            tracing::Level::TRACE,
+            || debug_print_first_delaunay_violation(&tds, &topology, None),
+        );
+        // The center is (3/8, -64 + 1/2048). The origin's nearest image
+        // lies 64 periods below the unshifted vertex.
+        assert!(trace.contains("point=[0, -64]"), "{trace}");
+        assert!(trace.contains("simplex image"), "{trace}");
     }
 
     #[test]
@@ -1426,6 +1412,35 @@ mod tests {
     gen_bounded_scan_tests!(4);
     gen_bounded_scan_tests!(5);
     gen_bounded_scan_tests!(6);
+
+    #[test]
+    fn diagnostic_switch_preserves_bounded_insphere_scan() {
+        crate::tests::check_retired_switch("DELAUNAY_STRICT_INSPHERE_CONSISTENCY", || {
+            let mut tds: Tds<(), (), 2> = Tds::empty();
+            let points = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+            let keys: Vec<_> = points
+                .into_iter()
+                .map(|coords| tds.insert_vertex_with_mapping(test_vertex(coords)).unwrap())
+                .collect();
+            let simplex = tds
+                .insert_simplex_with_mapping(Simplex::try_new_with_data(keys, None).unwrap())
+                .unwrap();
+            let inside = tds
+                .insert_vertex_with_mapping(test_vertex([0.2, 0.3]))
+                .unwrap();
+            assert!(can_bound_circumsphere_scan(&tds));
+            assert_eq!(
+                first_delaunay_violation_witness(
+                    &tds,
+                    simplex,
+                    &mut SimplexVertexBuffer::new(),
+                    true
+                )
+                .unwrap(),
+                Some(inside)
+            );
+        });
+    }
 
     #[test]
     fn bounded_scan_retains_exhaustive_path_for_extreme_coordinates() {
@@ -1674,10 +1689,26 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn debug_print_first_delaunay_violation_handles_violations() {
-        init_tracing();
         let (tds, _, _) = build_non_delaunay_quad_2d();
-
-        debug_print_first_delaunay_violation(&tds, &GlobalTopology::Euclidean, None);
+        for level in [tracing::Level::DEBUG, tracing::Level::TRACE] {
+            let ((), output) = crate::tests::capture_trace("delaunay", level, || {
+                debug_print_first_delaunay_violation(&tds, &GlobalTopology::Euclidean, None);
+            });
+            assert!(output.contains("Offending external vertex"), "{output}");
+            assert_eq!(
+                output.contains("point="),
+                level == tracing::Level::TRACE,
+                "{output}"
+            );
+            assert!(!output.contains("uuid="), "{output}");
+            let ((), clean) = crate::tests::capture_trace("delaunay", level, || {
+                debug_print_first_delaunay_violation(&tds, &GlobalTopology::Euclidean, Some(&[]));
+            });
+            assert!(
+                !clean.contains("point=") && !clean.contains("uuid="),
+                "{clean}"
+            );
+        }
     }
 
     #[test]
@@ -1705,8 +1736,15 @@ mod tests {
         init_tracing();
         let (tds, simplex_1, simplex_2) = build_non_delaunay_quad_2d();
 
+        let before = PREDICATE_CALLS.get();
+        let keys = find_delaunay_violations(&tds, &GlobalTopology::Euclidean, None).unwrap();
+        let key_calls = PREDICATE_CALLS.get() - before;
+        assert!(key_calls > 0);
+        let before = PREDICATE_CALLS.get();
         let report = delaunay_violation_report(&tds, &GlobalTopology::Euclidean, None).unwrap();
 
+        assert_eq!(PREDICATE_CALLS.get() - before, key_calls);
+        assert_eq!(report.violating_simplices, keys);
         assert!(!report.is_valid());
         assert_eq!(report.violating_simplices.len(), 1);
         let detail = report
@@ -1756,7 +1794,10 @@ mod tests {
             simplex.ensure_neighbors_buffer_mut()[1] = NeighborSlot::Unassigned;
         }
 
-        let detail = build_violation_detail(&tds, simplex_key).unwrap();
+        let witness = tds
+            .insert_vertex_with_mapping(test_vertex([0.2, 0.2]))
+            .unwrap();
+        let detail = build_violation_detail(&tds, simplex_key, witness).unwrap();
 
         assert_eq!(
             detail.neighbor_simplices.as_slice(),
@@ -1798,8 +1839,7 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let mut tds = build_initial_simplex::<(), (), 3>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let original_vertices = {
             let simplex = tds.simplex(simplex_key).unwrap();
@@ -1841,8 +1881,7 @@ mod tests {
             test_vertex([0.0, 1.0]),
         ];
 
-        let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let mut tds = build_initial_simplex::<(), (), 2>(&vertices).unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let simplex = tds.simplex_mut(simplex_key).unwrap();
         simplex.ensure_neighbors_buffer_mut().truncate(2); // wrong length (expected 3)

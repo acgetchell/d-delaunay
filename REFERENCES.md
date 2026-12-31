@@ -101,6 +101,8 @@ the corresponding bibliography entries in this file:
 - [8] Moon, B., et al. (2001), locality properties of Hilbert ordering.
 - [9] Skilling, J. (2004), the Hilbert-index algorithm used by the crate.
 - [10] Minemyer, B. (2015 preprint), the Gram-determinant formula for Euclidean simplex volume.
+- [11] Freudenthal, H. (1942), subdivision of the n-cube into n! simplices.
+- [12] Kuhn, H. W. (1960), cube triangulation by coordinate orderings.
 
 ## Advanced Computational Geometry Topics
 
@@ -151,6 +153,20 @@ decompositions used in topology, numerical methods, and periodic triangulations 
   ISBN: 978-0-201-03804-0
 - Nijenhuis, A., and Wilf, H. S. "Combinatorial Algorithms for Computers and Calculators." 2nd ed. New York: Academic Press, 1978.
   ISBN: 978-0-12-519260-6
+
+### Minimum-distance and spherical sampling
+
+- Bridson, R. [Fast Poisson Disk Sampling in Arbitrary Dimensions](https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf).
+  SIGGRAPH 2007. The point generator uses the introductory dart-throwing
+  rejection rule with a finite attempt budget.
+- Marques, R., Bouville, C., Bouatouch, K., and Blat, J.
+  [Extensible Spherical Fibonacci Grids](https://diposit.ub.edu/server/api/core/bitstreams/c187fc65-9708-420d-803d-e0defca07203/content#page=3).
+  *IEEE Transactions on Visualization and Computer Graphics* 27(4), 2341–2354
+  (2021). [Published article](https://doi.org/10.1109/TVCG.2019.2952131).
+  The title links to page 3 of the University of Barcelona repository copy.
+  The spherical figure uses the base grid with midpoint heights and successive
+  golden-angle azimuths. The [empty-cap criterion](#spherical-delaunay-facets)
+  governs triangulation after sampling.
 
 ## Convex Hull Algorithms
 

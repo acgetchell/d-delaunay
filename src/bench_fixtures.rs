@@ -28,6 +28,14 @@ pub mod pl_manifold {
     use thiserror::Error;
 
     /// Fixture for benchmarking facet over-sharing repair plus orphan cleanup in 3D.
+    /// The invalid intermediate storage stays private even with `bench` enabled.
+    ///
+    /// ```compile_fail
+    /// use delaunay::bench_fixtures::pl_manifold::OversharedFacetOrphanCleanupFixture3d;
+    /// fn extract(fixture: &OversharedFacetOrphanCleanupFixture3d) {
+    ///     let invalid = fixture.repair_input_storage();
+    /// }
+    /// ```
     #[derive(Clone, Debug)]
     #[must_use]
     pub struct OversharedFacetOrphanCleanupFixture3d {
@@ -38,12 +46,6 @@ pub mod pl_manifold {
     }
 
     impl OversharedFacetOrphanCleanupFixture3d {
-        /// Returns the structurally coherent TDS used as repair benchmark input.
-        #[must_use]
-        pub const fn repair_input_storage(&self) -> &Tds<(), (), 3> {
-            &self.tds
-        }
-
         /// Returns the number of independent over-shared clusters.
         #[must_use]
         pub const fn cluster_count(&self) -> usize {
@@ -64,12 +66,6 @@ pub mod pl_manifold {
     }
 
     impl<const D: usize> TargetedTopologyRepairFixture<D> {
-        /// Returns the structurally coherent TDS used as repair benchmark input.
-        #[must_use]
-        pub const fn repair_input_storage(&self) -> &Tds<(), (), D> {
-            &self.tds
-        }
-
         /// Returns the number of independent targeted-violation clusters.
         #[must_use]
         pub const fn cluster_count(&self) -> usize {
@@ -268,7 +264,7 @@ pub mod pl_manifold {
         cluster_count: usize,
     ) -> Result<OversharedFacetOrphanCleanupFixture3d, PlManifoldRepairFixtureError> {
         let fixture = overshared_facet_orphan_cleanup_3d(cluster_count)?;
-        let mut repaired = fixture.tds.clone();
+        let mut repaired = fixture.clone();
         let stats = repair_overshared_facet_orphan_cleanup_3d(&mut repaired)
             .map_err(|source| PlManifoldRepairFixtureError::Repair { source })?;
 
@@ -347,9 +343,9 @@ pub mod pl_manifold {
     /// Returns [`PlManifoldRepairError`] if the fixture is structurally invalid
     /// or the default repair budget is exhausted.
     pub fn repair_overshared_facet_orphan_cleanup_3d(
-        tds: &mut Tds<(), (), 3>,
+        fixture: &mut OversharedFacetOrphanCleanupFixture3d,
     ) -> Result<PlManifoldRepairStats<(), (), 3>, PlManifoldRepairError> {
-        repair_facet_oversharing(tds, &PlManifoldRepairConfig::default())
+        repair_facet_oversharing(&mut fixture.tds, &PlManifoldRepairConfig::default())
     }
 
     /// Repairs a targeted topology benchmark fixture using the default PL-manifold repair budget.
@@ -360,10 +356,10 @@ pub mod pl_manifold {
     /// targeted repair exhausts its default budget, or the postcondition
     /// validation fails.
     pub fn repair_targeted_pl_manifold_topology<const D: usize>(
-        tds: &mut Tds<(), (), D>,
+        fixture: &mut TargetedTopologyRepairFixture<D>,
     ) -> Result<PlManifoldRepairStats<(), (), D>, PlManifoldRepairError> {
         repair_pl_manifold_topology(
-            tds,
+            &mut fixture.tds,
             GlobalTopology::Euclidean,
             &PlManifoldRepairConfig::default(),
         )
@@ -439,7 +435,7 @@ pub mod pl_manifold {
     fn validate_targeted_fixture<const D: usize>(
         fixture: TargetedTopologyRepairFixture<D>,
     ) -> Result<TargetedTopologyRepairFixture<D>, PlManifoldRepairFixtureError> {
-        let mut repaired = fixture.tds.clone();
+        let mut repaired = fixture.clone();
         let stats = repair_targeted_pl_manifold_topology(&mut repaired)
             .map_err(|source| PlManifoldRepairFixtureError::Repair { source })?;
 

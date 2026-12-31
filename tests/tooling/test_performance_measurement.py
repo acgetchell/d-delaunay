@@ -78,7 +78,12 @@ def native_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str
 
     def preflight(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
         assert args[-1] == "--test"
-        events.append(f"gate:{args[args.index('--bench') + 1]}")
+        target = args[args.index("--bench") + 1]
+        expected = {f"Testing {name}\n".encode() for name in CASES if name.startswith("validation/") == (target == "ci_performance_suite")}
+        markers = _kwargs["stdout_markers"]
+        assert isinstance(markers, tuple)
+        assert set(markers) == expected | {b"Success"}
+        events.append(f"gate:{target}")
         return subprocess.CompletedProcess(args, 0)
 
     def sample(_command: str, args: tuple[str, ...], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -208,14 +213,35 @@ def test_successful_process_is_insufficient_measurement_evidence(
     if failure == "gate":
 
         def fail_gate(*_args: object, **_kwargs: object) -> None:
+            native_boundary.append("injected-gate")
             raise subprocess.CalledProcessError(101, ["cargo", "bench", "--test"])
 
         monkeypatch.setattr(benchmark_utils, "run_cargo_live", fail_gate)
-    with pytest.raises((ValueError, subprocess.CalledProcessError), match="runtime manifest" if failure == "short-manifest" else None):
-        benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
+        assert error.value.returncode == 101
+        assert error.value.cmd == ["cargo", "bench", "--test"]
+        assert native_boundary == [*(f"discover:{target}" for target in TARGETS), "injected-gate"]
+    else:
+        with pytest.raises(ValueError, match="runtime manifest" if failure == "short-manifest" else None):
+            benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
     assert not (tmp_path / "target/criterion/delaunay-evidence.json").exists()
     assert prior.read_bytes() == b"retain on failure\r\n"
     assert ("measure" in native_boundary) == (failure != "gate")
+
+
+def test_full_measurement_rejects_missing_group_before_sampling(tmp_path: Path, native_boundary: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the mixed two-suite fixture as the release plan, with one omitted group."""
+    monkeypatch.setattr(benchmark_utils, "RELEASE_SIGNAL_BENCH_TARGETS", TARGETS)
+    monkeypatch.setattr(benchmark_utils, "RELEASE_SIGNAL_GROUPS_BY_TARGET", {TARGETS[0]: ("validation", "incremental_insert"), TARGETS[1]: ("predicates",)})
+    prior = tmp_path / "target/criterion/previous"
+    prior.parent.mkdir(parents=True)
+    prior.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="Missing required benchmark group 'incremental_insert'"):
+        benchmark_utils.run_release_signal_measurement_plan(tmp_path)
+    assert native_boundary == [f"discover:{target}" for target in TARGETS]
+    assert list(prior.parent.iterdir()) == [prior]
+    assert prior.read_bytes() == b"keep"
 
 
 def test_duplicate_saved_identity_fails_before_discovery(tmp_path: Path, native_boundary: list[str]) -> None:
@@ -284,8 +310,10 @@ def test_preservation_verifies_copied_case_identities(tmp_path: Path, native_bou
     previous = {path: path.read_bytes() for path in criterion.glob("*/last/*")}
     copy = benchmark_utils._copy_criterion_sample
 
-    def substitute(*, source_criterion: Path, target_criterion: Path, source_sample: str, target_sample: str) -> int:
-        count = copy(source_criterion=source_criterion, target_criterion=target_criterion, source_sample=source_sample, target_sample=target_sample)
+    def substitute(*, source_criterion: Path, target_criterion: Path, source_sample: str, target_sample: str, paths: list[Path]) -> int:
+        count = copy(
+            source_criterion=source_criterion, target_criterion=target_criterion, source_sample=source_sample, target_sample=target_sample, paths=paths
+        )
         case = target_criterion / "validation_validate_3d_750" / target_sample / "benchmark.json"
         metadata = json.loads(case.read_bytes())
         metadata["full_id"] = "validation/validate_3d/999"
@@ -377,7 +405,7 @@ def test_saved_baseline_preservation_respects_filesystem_aliases(tmp_path: Path,
     aliases_reserved_name = sibling.exists() and sibling.samefile(preserved[0])
     native_boundary.clear()
 
-    if not aliases_reserved_name:
+    if not aliases_reserved_name or old_name == "Last":
         prior = {path.relative_to(criterion): path.read_bytes() for path in criterion.rglob("*") if path.is_file()}
         with pytest.raises(ValueError, match="Rename saved baseline"):
             benchmark_utils._measure_suite(tmp_path, TARGETS, save_baseline="last")
@@ -512,7 +540,7 @@ def test_controller_changes_reject_measurement(tmp_path: Path, native_boundary: 
         "CARGO_BUILD_RUSTFLAGS",
         "CARGO_PROFILE_PERF_OPT_LEVEL",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTDOCFLAGS",
-        "DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT",
+        "DELAUNAY_BENCH_RETRY_ATTEMPTS",
         ".cargo/config.toml",
         "justfile",
     ],
@@ -543,7 +571,7 @@ def test_configuration_changes_reject_measurement(
         elif mutation == "justfile":
             (tmp_path / mutation).write_bytes(b"bench:\n    echo changed\n")
         else:
-            monkeypatch.setenv(mutation, "1" if mutation in {"CARGO_PROFILE_PERF_OPT_LEVEL", "DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT"} else "-Copt-level=1")
+            monkeypatch.setenv(mutation, "1" if mutation in {"CARGO_PROFILE_PERF_OPT_LEVEL", "DELAUNAY_BENCH_RETRY_ATTEMPTS"} else "-Copt-level=1")
         return result
 
     monkeypatch.setattr(owner, name, change_configuration)
@@ -554,7 +582,7 @@ def test_configuration_changes_reject_measurement(
     # RRT detects Cargo drift within measure_checkout, before the local controls are rechecked.
     if stage != "sampling":
         diagnostic = "measurement inputs or host/tool identity changed during discovery or scientific preflight"
-    elif mutation in {"DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT", "justfile"}:
+    elif mutation in {"DELAUNAY_BENCH_RETRY_ATTEMPTS", "justfile"}:
         diagnostic = "measurement inputs, controller or host/tool identity changed during measurement"
     else:
         diagnostic = "measurement inputs or host/tool identity changed while the benchmark ran"

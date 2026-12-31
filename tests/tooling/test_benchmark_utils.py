@@ -73,6 +73,8 @@ from benchmark_utils import (
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
 
+    from research_repo_tools.complete_runs import CompleteCase
+
 
 CI_MANIFEST_STDOUT = (
     "api_benchmark group=boundary_facets public_api=DelaunayTriangulation::boundary_facets "
@@ -208,6 +210,18 @@ def write_estimate(target_dir: Path, path_parts: tuple[str, ...], mean_ns: float
     write_named_estimate(target_dir, path_parts, "base", mean_ns, stat="mean", group_id=path_parts[0], confidence_level=confidence_level)
 
 
+def criterion_statistic(point_ns: float, confidence_level: float | None = 0.95) -> dict[str, object]:
+    """Build one Criterion statistic for single-statistic and complete samples."""
+    return {
+        "point_estimate": point_ns,
+        "confidence_interval": {
+            "confidence_level": confidence_level,
+            "lower_bound": point_ns * 0.9,
+            "upper_bound": point_ns * 1.1,
+        },
+    }
+
+
 def write_named_estimate(  # noqa: PLR0913
     target_dir: Path,
     path_parts: tuple[str, ...],
@@ -222,16 +236,7 @@ def write_named_estimate(  # noqa: PLR0913
     """Write a minimal named Criterion sample estimates.json fixture."""
     estimates_dir = target_dir / "criterion" / Path(*path_parts) / sample
     estimates_dir.mkdir(parents=True)
-    estimates = {
-        stat: {
-            "point_estimate": point_ns,
-            "confidence_interval": {
-                "confidence_level": confidence_level,
-                "lower_bound": point_ns * 0.9,
-                "upper_bound": point_ns * 1.1,
-            },
-        },
-    }
+    estimates = {stat: criterion_statistic(point_ns, confidence_level)}
     (estimates_dir / "estimates.json").write_text(json.dumps(estimates), encoding="utf-8")
     (estimates_dir / "sample.json").write_text('{"iters": [1, 2], "times": [1000, 2000]}', encoding="utf-8")
     benchmark_id = full_id or "/".join(path_parts)
@@ -241,15 +246,63 @@ def write_named_estimate(  # noqa: PLR0913
     )
 
 
+def locate_case_ids(hint_modes: tuple[str, ...]) -> list[str]:
+    """Construct all the calibrated fixture IDs independently of the report generator."""
+    names = []
+    for dim, sizes in [(2, [100, 500, 2000]), (3, [50, 150, 500]), (4, [50, 100]), (5, [25, 40])]:
+        for vertices in sizes:
+            seed = (0x10CA000000000000 + dim) ^ ((vertices * 0x9E3779B97F4A7C15) % (1 << 64)) ^ (dim << 32)
+            for mode in hint_modes:
+                name = f"locate/{mode}/{dim}d/vertices_{vertices}_simplices_123_seed_{seed:016x}_input_hull_queries_v1_64"
+                names.append(name)
+    return names
+
+
 def write_complete_release_signal_coverage(project_root: Path) -> None:
-    """Write one valid Criterion estimate for every planned report group."""
+    """Write the required Criterion estimates for every planned report group."""
     for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN:
+        if measurement.target == "locate":
+            for name in locate_case_ids(("no_hint", "exact_hint")):
+                write_estimate(project_root / "target", tuple(name.split("/")), 1_000.0)
+            continue
         for prefix in measurement.required_group_prefixes:
             group = f"{prefix}fixture" if prefix.endswith("_") else prefix
             write_estimate(project_root / "target", (group, "fixture"), 1_000.0)
 
 
-def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str | None = "perf", sample_name: str = "new", swap_storage: bool = False) -> Path:
+def test_retired_benchmark_switches_cannot_change_measurement_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = benchmark_utils._sampling_plan_digest(benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS)
+    for key in benchmark_utils._RETIRED_BENCH_SWITCHES:
+        monkeypatch.setenv(key, "1")
+    assert benchmark_utils._RETIRED_BENCH_SWITCHES.isdisjoint(benchmark_utils._benchmark_env(tmp_path))
+    assert benchmark_utils._sampling_plan_digest(benchmark_utils.RELEASE_SIGNAL_BENCH_TARGETS) == before
+
+
+def test_inaccessible_benchmark_helpers_stop_provenance(tmp_path: Path) -> None:
+    (tmp_path / "benches/common").mkdir(parents=True)
+    with patch("os.scandir", side_effect=PermissionError("unreadable helper")), pytest.raises(PermissionError, match="unreadable helper"):
+        benchmark_utils._benchmark_harness_files_for_targets(tmp_path, ("locate",))
+
+
+def test_dangling_manifest_cannot_admit_stale_samples(tmp_path: Path) -> None:
+    manifest = benchmark_utils._ci_performance_manifest_ids_path(tmp_path)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        manifest.symlink_to("unavailable")
+    except OSError as error:
+        pytest.skip(f"File symlinks unavailable: {error}")
+    with pytest.raises(OSError, match="Dangling CI performance manifest"):
+        benchmark_utils._load_ci_performance_manifest_ids(tmp_path)
+
+
+def write_complete_summary_measurement(
+    project_root: Path,
+    *,
+    cargo_profile: str | None = "perf",
+    sample_name: str = "new",
+    swap_storage: bool = False,
+    hint_modes: tuple[str, ...] = ("no_hint", "exact_hint"),
+) -> Path:
     """Retain complete raw summary fixtures through the real evidence serializers."""
     ci_cases = (
         ("tds_new_2d/tds_new/10", 10),
@@ -277,20 +330,19 @@ def write_complete_summary_measurement(project_root: Path, *, cargo_profile: str
         for position in ("boundary_point", "far_point")
         for method in ("insphere", "distance", "lifted")
     )
-    cases.extend(
-        (("locate", "locate/no_hint/3d/case", "locate/no_hint/3d/case", 10),),
-    )
+    cases.extend(("locate", name, name, 10) for name in locate_case_ids(hint_modes))
     if swap_storage:
         exchanged = {"2d_insphere": "2d_insphere_lifted", "2d_insphere_lifted": "2d_insphere"}
         cases = [(target, exchanged.get(directory, directory), full_id, count) for target, directory, full_id, count in cases]
     criterion = project_root / "target" / "criterion"
     for _target, directory, full_id, count in cases:
         timing = 2_000.0 if swap_storage and full_id == "2d/insphere_lifted" else 1_000.0
-        write_named_estimate(project_root / "target", tuple(directory.split("/")), sample_name, timing, full_id=full_id)
         sample_dir = criterion / directory / sample_name
+        sample_dir.mkdir(parents=True)
+        meta = {"full_id": full_id, "group_id": full_id.split("/", maxsplit=1)[0]}
+        (sample_dir / "benchmark.json").write_text(json.dumps(meta), encoding=UTF8)
         (sample_dir / "sample.json").write_text(json.dumps({"iters": [1] * count, "times": [timing] * count}), encoding=UTF8)
-        estimates = json.loads((sample_dir / "estimates.json").read_bytes())
-        estimates["mean"] = estimates["median"]
+        estimates = {stat: criterion_statistic(timing) for stat in ("mean", "median")}
         (sample_dir / "estimates.json").write_text(json.dumps(estimates), encoding=UTF8)
     inventory = CriterionInventory(
         tuple(
@@ -410,7 +462,9 @@ def test_cargo_package_tag_requires_package_identity(tmp_path: Path) -> None:
         benchmark_utils._current_package_tag(tmp_path)
 
 
-def test_report_identifies_imported_directory_without_assuming_profile(tmp_path: Path) -> None:
+def test_report_identifies_imported_directory_without_assuming_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(benchmark_utils, "_get_git_info", lambda _: ("renderhash", "render-branch"))
+    monkeypatch.setattr(benchmark_utils, "capture_host", Mock(return_value=HostMetadata("render-os", "test", "render-cpu", 4, 8, 4096, (("rustc", "test"),))))
     (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.5"\n', encoding=UTF8)
     for sample in ("new", "last"):
         write_named_estimate(tmp_path / "other", ("validation", "fixture"), sample, 1_000.0)
@@ -420,6 +474,15 @@ def test_report_identifies_imported_directory_without_assuming_profile(tmp_path:
     content = output.read_text(encoding=UTF8)
     assert "Raw Criterion data**: `other/criterion/`" in content
     assert "Cargo profile**: unverified" in content
+    assert "Report generator checkout" in content
+    assert "renderhash" in content
+    assert "render-branch" in content
+    assert "Report generator environment" in content
+    assert "render-cpu" in content
+    assert "exploratory" in content
+    assert "measurement provenance and comparability are unverified" in content
+    assert "Latest" not in content
+    assert "improvement" not in content
 
 
 @pytest.mark.parametrize("retained", [True, False])
@@ -568,16 +631,77 @@ def test_release_measurement_plan_matches_workflow_and_just_recipe() -> None:
     )
 
 
+def test_download_records_are_independent_of_scratch_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def download(_root: Path, _repo: str, _tag: str, name: str, destination: Path) -> None:
+        assert destination.name == name
+        destination.write_bytes(b"identical archive")
+
+    monkeypatch.setattr(benchmark_utils, "download_release_asset", download)
+    records = []
+    for folder in ("first", "second"):
+        scratch = tmp_path / folder
+        scratch.mkdir()
+        asset = benchmark_utils._download_release_baseline(tag="v0.8.2", download_dir=scratch, repo_root=tmp_path)
+        assert asset.archive.parent == scratch
+        records.append((asset.archive.read_bytes(), json.dumps(asset.command).encode()))
+    assert records[0] == records[1]
+
+
+def test_release_preflight_rejects_missing_group_before_running(tmp_path: Path) -> None:
+    (target, cases), *rest = release_preflight_inventory().suites
+    incomplete = CriterionInventory(((target, cases[1:]), *rest))
+    with patch("benchmark_utils.discover_inventory", return_value=incomplete), patch("benchmark_utils.run_cargo_live") as live:
+        with pytest.raises(ValueError, match="Missing required benchmark group"):
+            benchmark_utils.run_release_signal_measurement_plan(tmp_path, preflight_only=True)
+        live.assert_not_called()
+
+
+def release_preflight_inventory() -> CriterionInventory:
+    return CriterionInventory(
+        tuple(
+            (plan.target, tuple(f"{prefix}case/test" if prefix.endswith("_") else f"{prefix}/test" for prefix in plan.required_group_prefixes))
+            for plan in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN
+        )
+    )
+
+
+@patch("benchmark_utils.discover_inventory", return_value=release_preflight_inventory())
 @patch("benchmark_utils.run_cargo_command")
 @patch("benchmark_utils.run_cargo_live")
-def test_release_preflight_runs_every_target_without_writing_evidence(mock_live: MagicMock, mock_cargo: MagicMock, tmp_path: Path) -> None:
+def test_release_preflight_runs_every_target_without_writing_evidence(mock_live: MagicMock, mock_cargo: MagicMock, discover: MagicMock, tmp_path: Path) -> None:
     mock_live.side_effect = mock_cargo
     mock_cargo.return_value = completed_process(stdout=CI_MANIFEST_STDOUT)
     assert benchmark_utils.run_release_signal_measurement_plan(tmp_path, preflight_only=True) == {}
     assert [call.args[0] for call in mock_cargo.call_args_list] == [
         [*measurement.command[1:], "--", "--test"] for measurement in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN
     ]
+    discover.assert_called_once()
+    for call, (_, cases) in zip(mock_live.call_args_list, release_preflight_inventory().suites, strict=True):
+        markers = call.kwargs["stdout_markers"]
+        assert b"Success" in markers
+        assert all(f"Testing {case}\n".encode() in markers for case in cases)
     assert list(tmp_path.iterdir()) == []
+
+
+@patch("benchmark_utils.discover_inventory", return_value=release_preflight_inventory())
+@patch("benchmark_utils.run_cargo_live")
+@pytest.mark.parametrize("variable", ["DELAUNAY_BENCH_DISCOVER_SEEDS", "DELAUNAY_BENCH_EXPORT_METRICS"])
+def test_release_preflight_cannot_inherit_diagnostic_mode(
+    mock_live: MagicMock, discover: MagicMock, variable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every target must execute --test even if the caller exported a legacy diagnostic mode."""
+    monkeypatch.setenv(variable, "1")
+    monkeypatch.setenv("RUST_LOG", "warn")
+    assert benchmark_utils.run_release_signal_measurement_plan(tmp_path, preflight_only=True) == {}
+    assert [call.args[0] for call in mock_live.call_args_list] == [
+        [*target.command[1:], "--", "--test"] for target in benchmark_utils.RELEASE_SIGNAL_MEASUREMENT_PLAN
+    ]
+    assert variable not in discover.call_args.kwargs["env"]
+    for call in mock_live.call_args_list:
+        child = call.kwargs.get("env") or os.environ
+        assert variable not in child
+        assert child["RUST_LOG"] == "warn"
+    assert os.environ[variable] == "1"
 
 
 @patch("benchmark_utils.run_cargo_live")
@@ -591,16 +715,12 @@ def test_preflight_cannot_be_saved_as_baseline(mock_cargo: MagicMock, tmp_path: 
 def test_benchmark_abort_prints_underlying_error_without_subscriber(tmp_path: Path, logging_enabled: bool) -> None:
     """Run the actual shared fatal adapter, including with tracing filtered off."""
     adapter = Path(__file__).resolve().parents[2] / "benches" / "common" / "bench_utils.rs"
+    if os.name != "nt":
+        tmp_path = tmp_path / 'quoted"checkout'
+        tmp_path.mkdir()
+    shutil.copyfile(adapter, tmp_path / "bench_utils.rs")
     source = tmp_path / "abort.rs"
-    source.write_text(
-        f'#[path = "{adapter.as_posix()}"] mod bench_utils;\n'
-        "use bench_utils::OrAbort;\n"
-        "fn main() {\n"
-        '    let result: Result<(), std::io::Error> = Err(std::io::Error::other("fixture contract failed"));\n'
-        "    result.or_abort();\n"
-        "}\n",
-        encoding="utf-8",
-    )
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "fixtures/benchmark_abort/abort.rs", source)
     binary = tmp_path / ("abort.exe" if os.name == "nt" else "abort")
     args = [str(source), "--edition", "2024", "-o", str(binary)]
     if logging_enabled:
@@ -632,6 +752,26 @@ def test_partial_estimates_cannot_disappear_from_a_report(tmp_path: Path, sample
     with pytest.raises(FileNotFoundError, match=r"estimates\.json"):
         benchmark_utils.write_criterion_comparison_report(tmp_path, request)
     assert output.read_bytes() == b"original"
+
+
+def test_archive_digest_aborts_on_partial_directory_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for case in ("readable", "unreadable"):
+        write_named_estimate(tmp_path, (case,), "new", 10.0)
+    tree = tmp_path / "criterion"
+    blocked = tree / "unreadable" / "new"
+    original = os.scandir
+
+    def fail(path: str | Path | int) -> object:
+        if not isinstance(path, int) and Path(path) == blocked:
+            message = "sample directory unreadable"
+            raise OSError(message)
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", fail)
+    with pytest.raises(OSError, match="sample directory unreadable"):
+        benchmark_utils._directory_digest(tree)
+    with pytest.raises(OSError, match="sample directory unreadable"):
+        benchmark_utils._criterion_sample_digest(tree, "new")
 
 
 def test_archive_digests_use_case_sensitive_relative_components(tmp_path: Path) -> None:
@@ -674,14 +814,19 @@ def test_measurement_child_routes_cargo_and_scientific_diagnostics_to_private_ou
     caller.mkdir()
     monkeypatch.chdir(caller)
     argument = criterion.relative_to(tmp_path) if relative else criterion
-    run = Mock(return_value=completed_process(CI_MANIFEST_STDOUT))
+    manifest, metrics = CI_MANIFEST_STDOUT.splitlines(keepends=True)
+    run = Mock(side_effect=[completed_process(manifest), completed_process(metrics)])
     monkeypatch.setattr(benchmark_utils, "run_cargo_command", run)
     args = create_argument_parser().parse_args(
         ["sample-suite", "--criterion-dir", str(argument), "--targets", "ci_performance_suite", "--save-baseline", "last"]
     )
     execute_command(args, tmp_path)
     assert run.call_args.kwargs["env"]["CRITERION_HOME"] == str(criterion)
-    assert run.call_args.args[0] == ["bench", "--profile", "perf", "--bench", "ci_performance_suite", "--", "--save-baseline=last"]
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["bench", "--profile", "perf", "--bench", "ci_performance_suite", "--", "--save-baseline=last"],
+        ["bench", "--profile", "perf", "--bench", "ci_performance_suite", "--", "--export-metrics"],
+    ]
+    assert all(call.kwargs["env"]["CRITERION_HOME"] == str(criterion) for call in run.call_args_list)
     assert json.loads((criterion / benchmark_utils.MEASUREMENT_OUTPUT_FILE).read_bytes()) == {"ci_performance_suite": CI_MANIFEST_STDOUT}
     assert benchmark_utils._load_ci_performance_metrics(criterion)
     assert benchmark_utils._load_ci_performance_manifest_ids(criterion) == {"boundary_facets/boundary_facets_3d/50"}
@@ -749,8 +894,12 @@ def test_measurement_child_rejects_failed_or_incomplete_targets(
     with pytest.raises(RuntimeError, match=message):
         execute_command(args, tmp_path)
 
-    run.assert_called_once()
-    assert run.call_args.args[0][-1] == "ci_performance_suite"
+    assert run.call_args_list[0].args[0][-1] == "ci_performance_suite"
+    if message == "no construction metrics":
+        assert run.call_count == 2
+        assert run.call_args.args[0][-1] == "--export-metrics"
+    else:
+        run.assert_called_once()
     captured = capsys.readouterr()
     assert stdout in captured.out
     assert "child diagnostic\n" in captured.err
@@ -1046,6 +1195,25 @@ def test_bench_compare_default_directory_explains_both_recovery_steps(tmp_path: 
     assert "just bench-latest" in message
 
 
+def test_comparison_and_sampling_preserve_live_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for sample in ("new", "last"):
+        write_named_estimate(tmp_path / "target", ("validation", "fixture"), sample, 1000.0)
+    tree = tmp_path / "target/criterion"
+    saved = tree / "validation/fixture/last/estimates.json"
+    before = benchmark_utils._directory_digest(tree)
+    args = create_argument_parser().parse_args(["bench-compare", "last", "--output", str(saved)])
+    with pytest.raises(SystemExit) as failure:
+        execute_command(args, tmp_path)
+    assert failure.value.code == 1
+    run = Mock(side_effect=[completed_process(CI_MANIFEST_STDOUT), completed_process("", returncode=1)])
+    monkeypatch.setattr(benchmark_utils, "run_cargo_command", run)
+    args = create_argument_parser().parse_args(["sample-suite", "--criterion-dir", str(tree), "--targets", "ci_performance_suite", "cold_path_predicates"])
+    with pytest.raises(ValueError, match="outside"):
+        execute_command(args, tmp_path)
+    run.assert_not_called()
+    assert benchmark_utils._directory_digest(tree) == before
+
+
 def test_default_bench_compare_preserves_paired_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "Cargo.toml").write_text('[package]\nname = "delaunay"\nversion = "0.8.0"\n', encoding=UTF8)
     monkeypatch.setattr(benchmark_utils, "_get_git_info", lambda _root: ("abc1234", "main"))
@@ -1298,9 +1466,12 @@ def test_renderer_hashes_exact_retained_bytes_including_json_whitespace(tmp_path
     assert hashlib.sha256(compact).hexdigest() not in updated
 
 
+@pytest.mark.parametrize("legacy_baseline", [False, True])
 def test_prepare_github_release_assets_copies_current_and_baseline_samples(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    legacy_baseline: bool,
 ) -> None:
     """GitHub Release asset reports should compare extracted raw Criterion samples."""
     archives: dict[str, benchmark_utils.DownloadedReleaseAsset] = {}
@@ -1308,7 +1479,10 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
     def write_asset(tag: str, point_ns: float) -> None:
         root = tmp_path / f"{tag}-asset-root"
         commit = ("a" if tag == "v0.8.0" else "b") * 40
-        write_versioned_release_asset_metadata(root, tag=tag, commit=commit, point_ns=point_ns, hashes=("e", "f", "a", "b"))
+        if legacy_baseline and tag == "v0.7.8":
+            write_legacy_release_asset_metadata(root, tag=tag, commit=commit, point_ns=point_ns)
+        else:
+            write_versioned_release_asset_metadata(root, tag=tag, commit=commit, point_ns=point_ns, hashes=("e", "f", "a", "b"))
         archive = tmp_path / f"delaunay-{tag}-criterion-baseline.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(root / "criterion", arcname="criterion")
@@ -1371,6 +1545,13 @@ def test_prepare_github_release_assets_copies_current_and_baseline_samples(
     assert "--dir" in current_evidence.acquisition_commands[0]
 
     check_historical_reader(tmp_path, monkeypatch, current.archive, archives["v0.7.8"].archive)
+    if legacy_baseline:
+        bundle = performance_artifacts.load_bundle(benchmark_utils._artifact_paths_for_output(tmp_path / "history.md"))
+        assert bundle.context.baseline_completed_targets == ()
+        assert bundle.rows[0].baseline is not None
+        assert bundle.rows[0].baseline.point == pytest.approx(2_000_000.0)
+        assert bundle.rows[0].coverage_status == "not-comparable"
+        assert bundle.promotion_blockers
 
 
 def test_candidate_cleanup_precedes_report_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1439,14 +1620,13 @@ def test_release_asset_rejects_ambiguous_or_nonfinite_json(tmp_path: Path, metad
         )
 
 
-def test_release_asset_evidence_loads_legacy_archive_as_limited_noncomparable_evidence(tmp_path: Path) -> None:
-    extracted = tmp_path / "legacy"
-    write_named_estimate(extracted, ("validation", "validate_3d", "750"), "new", 1_000_000.0)
-    commit = "a" * 40
+def write_legacy_release_asset_metadata(extracted: Path, *, tag: str, commit: str, point_ns: float) -> None:
+    """Write the pre-versioned archive with no completed-target claims."""
+    write_named_estimate(extracted, ("validation", "validate_3d", "750"), "new", point_ns)
     (extracted / "metadata.json").write_text(
         json.dumps(
             {
-                "tag": "v0.8.0",
+                "tag": tag,
                 "commit": commit,
                 "run_id": "12345",
                 "generated_at": "2026-08-01T00:00:00Z",
@@ -1460,6 +1640,12 @@ def test_release_asset_evidence_loads_legacy_archive_as_limited_noncomparable_ev
         ),
         encoding=UTF8,
     )
+
+
+def test_release_asset_evidence_loads_legacy_archive_as_limited_noncomparable_evidence(tmp_path: Path) -> None:
+    extracted = tmp_path / "legacy"
+    commit = "a" * 40
+    write_legacy_release_asset_metadata(extracted, tag="v0.8.0", commit=commit, point_ns=1_000_000.0)
     archive = tmp_path / "legacy.tar.gz"
     archive.write_bytes(b"legacy archive placeholder")
 
@@ -2031,14 +2217,17 @@ class TestPerformanceSummaryGenerator:
     @patch("benchmark_utils.run_git_command")
     def test_get_current_version_no_tags(self, mock_git_command: MagicMock) -> None:
         """Test version detection when no tags are found."""
-        mock_git_command.side_effect = RuntimeError("No tags found")
+        mock_git_command.side_effect = [subprocess.CalledProcessError(128, ["git", "describe"]), completed_process(stdout="")]
 
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir)
             generator = PerformanceSummaryGenerator(project_root)
 
-            version = generator._get_current_version()
-            assert version == "unknown"
+            assert generator.current_version == "unknown"
+            assert [entry.args[0] for entry in mock_git_command.call_args_list] == [
+                ["describe", "--tags", "--abbrev=0", "--match=v*"],
+                ["tag", "-l", "--sort=-version:refname"],
+            ]
 
     @patch("benchmark_utils.run_git_command")
     @patch("benchmark_utils.datetime")
@@ -2297,6 +2486,25 @@ class TestPerformanceSummaryGenerator:
             assert "Generated performance summary" in captured.out
         assert list(tmp_path.glob(".summary.md.*.tmp")) == []
 
+    def test_retained_summary_ranks_the_authenticated_observations(self, tmp_path: Path) -> None:
+        criterion = write_complete_summary_measurement(tmp_path)
+        path = criterion / "2d_insphere/new/estimates.json"
+        digest = benchmark_utils._criterion_sample_digest
+
+        def replace_after_digest(root: Path, name: str, *, cases: tuple[CompleteCase, ...] | None = None) -> str:
+            result = digest(root, name, cases=cases)
+            estimates = json.loads(path.read_bytes())
+            estimates["mean"] = criterion_statistic(90_000.0)
+            path.write_text(json.dumps(estimates), encoding=UTF8)
+            return result
+
+        with patch.object(benchmark_utils, "_criterion_sample_digest", side_effect=replace_after_digest):
+            evidence = PerformanceSummaryGenerator(tmp_path)._collect_summary_evidence(require_measurement_evidence=True)
+        assert not evidence.validation_errors()
+        case = next(case for case in evidence.circumsphere.test_cases if case.test_name == "Basic 2D")
+        assert case.methods["insphere"].time_ns == 1_000.0
+        assert json.loads(path.read_bytes())["mean"] == criterion_statistic(90_000.0)
+
     def test_retained_summary_uses_criterion_ids_even_when_storage_is_exchanged(self, tmp_path: Path) -> None:
         write_complete_summary_measurement(tmp_path, swap_storage=True)
         evidence = PerformanceSummaryGenerator(tmp_path)._collect_summary_evidence(require_measurement_evidence=True)
@@ -2345,6 +2553,8 @@ class TestPerformanceSummaryGenerator:
     @pytest.mark.parametrize(
         ("field", "value"),
         [
+            ("host", None),
+            ("host", "{}"),
             ("release", None),
             ("release", "vnot-a-version"),
             ("release", "0.8.3"),
@@ -2511,6 +2721,40 @@ class TestPerformanceSummaryGenerator:
         error = capsys.readouterr().err
         assert str(manifest) in error
         assert "inventory denied" in error
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_summary_rejects_output_inside_criterion_before_sampling(self, tmp_path: Path, *, fresh: bool) -> None:
+        tree = write_complete_summary_measurement(tmp_path)
+        generator = PerformanceSummaryGenerator(tmp_path)
+        output = tree / "tds_new_2d/tds_new/10/new/report.md"
+        if fresh:
+            output.write_bytes(b"previous report")
+        with patch("benchmark_utils.run_release_signal_measurement_plan") as sample:
+            assert not generator.generate_summary(output_path=output, run_benchmarks=fresh, strict=True)
+            assert not generator.generate_summary(output_path=tree / "delaunay-evidence.json", run_benchmarks=fresh, strict=True)
+            sample.assert_not_called()
+        if fresh:
+            assert output.read_bytes() == b"previous report"
+        else:
+            assert not output.exists()
+            assert generator.generate_summary(output_path=tmp_path / "report.md", strict=True)
+
+    def test_fresh_summary_rejects_case_alias_before_criterion_exists(self, tmp_path: Path) -> None:
+        report = tmp_path / "target" / "CRITERION" / "delaunay-evidence.json"
+        tree = tmp_path / "target" / "criterion"
+        assert not tree.exists()
+        with patch("benchmark_utils.run_release_signal_measurement_plan", side_effect=lambda root, **_: write_complete_summary_measurement(root)) as sample:
+            assert not PerformanceSummaryGenerator(tmp_path).generate_summary(output_path=report, run_benchmarks=True, strict=True)
+            sample.assert_not_called()
+        assert not tree.exists()
+        assert not report.parent.exists()
+
+    def test_strict_summary_requires_both_locate_families(self, tmp_path: Path) -> None:
+        write_complete_summary_measurement(tmp_path, hint_modes=("no_hint",))
+        output = tmp_path / "report.md"
+        output.write_bytes(b"previous report")
+        assert not PerformanceSummaryGenerator(tmp_path).generate_summary(output_path=output, strict=True)
+        assert output.read_bytes() == b"previous report"
 
     def test_strict_summary_is_repeatable_without_sampling_or_relabeling(self, tmp_path: Path) -> None:
         """Re-rendering uses the measured date, version, source and host, not today's environment."""

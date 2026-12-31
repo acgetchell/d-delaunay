@@ -31,50 +31,15 @@ use crate::core::util::canonical_points::{
     CanonicalFacetPointError, CanonicalSimplexPointError, sorted_facet_points_with_extra,
     sorted_simplex_points,
 };
+use crate::diagnostics::RIDGE_SAMPLE_LIMIT;
 use crate::geometry::kernel::{Kernel, RobustKernel};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
 use crate::topology::traits::topological_space::TopologyKind;
-use std::env;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(debug_assertions)]
 use std::time::Instant;
-
-#[cfg(debug_assertions)]
-#[derive(Debug, Clone, Copy)]
-struct ConflictDebugConfig {
-    log_conflict: bool,
-    progress_enabled: bool,
-    progress_every: usize,
-}
-
-#[cfg(debug_assertions)]
-fn conflict_debug_config() -> &'static ConflictDebugConfig {
-    static CONFIG: OnceLock<ConflictDebugConfig> = OnceLock::new();
-
-    CONFIG.get_or_init(|| ConflictDebugConfig {
-        log_conflict: env::var_os("DELAUNAY_DEBUG_CONFLICT").is_some(),
-        progress_enabled: env::var_os("DELAUNAY_DEBUG_CONFLICT_PROGRESS").is_some(),
-        progress_every: env::var("DELAUNAY_DEBUG_CONFLICT_PROGRESS_EVERY")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(5000),
-    })
-}
-
-static RIDGE_FAN_DUMP_ENABLED: OnceLock<bool> = OnceLock::new();
-// Relaxed swap elects one diagnostic caller, not a publisher of shared state.
-// A true flag means claimed, not that logging has finished on another thread.
-static RIDGE_FAN_DUMP_EMITTED: AtomicBool = AtomicBool::new(false);
-
-/// Returns whether a one-shot release-visible ridge-fan dump is enabled.
-fn ridge_fan_dump_enabled() -> bool {
-    *RIDGE_FAN_DUMP_ENABLED.get_or_init(|| env::var_os("DELAUNAY_DEBUG_RIDGE_FAN_ONCE").is_some())
-}
 
 /// Result of point location query.
 ///
@@ -551,13 +516,7 @@ fn format_simplex_vertices<U, V, const D: usize>(
     format_vertex_refs(tds, simplex.vertices())
 }
 
-/// Emits a compact one-shot snapshot of the first detected ridge fan in the
-/// current process/test binary.
-///
-/// Enabled via `DELAUNAY_DEBUG_RIDGE_FAN_ONCE`. Output is routed through
-/// `tracing::debug!` so it respects the configured tracing subscriber;
-/// callers that want these lines during a release-mode run should set
-/// `RUST_LOG=debug` (or the matching filter in the large-scale debug harness).
+/// Emits a ridge fan snapshot within the active scope's budget.
 ///
 /// The snapshot captures the shared ridge vertices, the participating boundary
 /// facets, and the extra simplices that cavity reduction would remove.
@@ -568,18 +527,30 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
     info: &RidgeInfo,
     extra_simplices: &[SimplexKey],
 ) {
-    if !ridge_fan_dump_enabled() || RIDGE_FAN_DUMP_EMITTED.swap(true, Ordering::Relaxed) {
+    if !tracing::event_enabled!(
+        target: "delaunay::ridge_fan_dump", tracing::Level::TRACE,
+        message, D, conflict_simplices, boundary_facets, facet_count,
+        ridge_vertex_count, extra_simplices, conflict_preview, ridge_vertices,
+        participating_boundary_indices, participating_facets, extra_simplex_details,
+        omitted_facets, omitted_simplices,
+    ) || !crate::diagnostics::TraceOptions::claim_ridge_fan()
+    {
         return;
     }
 
-    let mut participating_indices = Vec::with_capacity(2 + info.extra_facets.len());
-    participating_indices.push(info.first_facet);
-    if let Some(second_facet) = info.second_facet {
-        participating_indices.push(second_facet);
-    }
-    participating_indices.extend(info.extra_facets.iter().copied());
-
-    let conflict_preview: SimplexKeyBuffer = conflict_simplices.iter().copied().take(16).collect();
+    let participating_indices: Vec<_> = std::iter::once(info.first_facet)
+        .chain(info.second_facet)
+        .chain(info.extra_facets.iter().copied())
+        .take(RIDGE_SAMPLE_LIMIT)
+        .collect();
+    let omitted_facets = info.facet_count.saturating_sub(participating_indices.len());
+    let omitted_simplices = extra_simplices.len().saturating_sub(RIDGE_SAMPLE_LIMIT);
+    let extra_simplices = &extra_simplices[..extra_simplices.len().min(RIDGE_SAMPLE_LIMIT)];
+    let conflict_preview: SimplexKeyBuffer = conflict_simplices
+        .iter()
+        .copied()
+        .take(RIDGE_SAMPLE_LIMIT)
+        .collect();
     let ridge_vertices = format_vertex_refs(tds, info.ridge_vertices.as_slice());
 
     let participating_facets: Vec<String> = participating_indices
@@ -612,7 +583,7 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
         })
         .collect();
 
-    tracing::debug!(
+    tracing::trace!(
         target: "delaunay::ridge_fan_dump",
         D,
         conflict_simplices = conflict_simplices.len(),
@@ -625,6 +596,7 @@ fn log_first_ridge_fan_dump<U, V, const D: usize>(
         participating_boundary_indices = ?participating_indices,
         participating_facets = ?participating_facets,
         extra_simplex_details = ?extra_simplex_details,
+        omitted_facets, omitted_simplices,
         "ridge-fan-dump: first detected ridge fan"
     );
 }
@@ -957,7 +929,7 @@ where
     walk(tds, kernel, point, hint, LocationMode::Insertion)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum LocationMode {
     Geometric,
     Insertion,
@@ -1010,6 +982,14 @@ fn walk<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
     mode: LocationMode,
 ) -> Result<LocateTrace, LocateError> {
     const MAX_STEPS: usize = 10000;
+
+    tracing::trace!(
+        target: "delaunay::locate",
+        ?mode,
+        ?hint,
+        ?point,
+        "point-location walk started"
+    );
 
     if tds.number_of_simplices() == 0 {
         return Err(LocateError::EmptyTriangulation);
@@ -1328,7 +1308,7 @@ const fn conflict_simplex_points_error(
 
 /// Traverse the conflict component reachable from a seed simplex.
 ///
-/// Breadth-first search expands only through conflicts. Other components
+/// Depth-first search expands only through conflicts. Other components
 /// can be missed, so a complete conflict query must scan every simplex.
 /// A simplex is in conflict if the query point lies inside **or on** its circumsphere.
 ///
@@ -1352,7 +1332,7 @@ const fn conflict_simplex_points_error(
 ///
 /// # Algorithm
 ///
-/// 1. Start BFS from the located simplex
+/// 1. Start DFS from the located simplex
 /// 2. For each simplex, test `kernel.in_sphere()`
 /// 3. If point is inside or on circumsphere (sign >= 0), add to conflict region
 /// 4. Expand search to neighbors of conflicting simplices
@@ -1415,9 +1395,27 @@ where
     K: Kernel<D, Scalar = f64>,
 {
     #[cfg(debug_assertions)]
-    let debug_config = conflict_debug_config();
+    let progress_every = crate::diagnostics::TraceOptions::current().conflict_progress_every;
     #[cfg(debug_assertions)]
-    let start_time = Instant::now();
+    let start_time = (progress_every > 0
+        && diagnostic_events_enabled!(
+            "delaunay::progress::conflict",
+            tracing::Level::DEBUG,
+            [
+                visited_count,
+                conflict_count,
+                queue_len,
+                neighbor_enqueued,
+                elapsed
+            ],
+            [
+                visited_count,
+                conflict_simplices,
+                neighbor_enqueued,
+                elapsed
+            ],
+        ))
+    .then(Instant::now);
     #[cfg(debug_assertions)]
     let mut visited_count = 0usize;
     #[cfg(debug_assertions)]
@@ -1435,7 +1433,7 @@ where
     // Result buffer for conflicting simplices
     let mut conflict_simplices = SimplexKeyBuffer::new();
 
-    // BFS work queue
+    // DFS work stack
     let mut queue = SimplexKeyBuffer::new();
     queue.push(start_simplex);
 
@@ -1452,10 +1450,10 @@ where
         #[cfg(debug_assertions)]
         {
             visited_count = visited_count.saturating_add(1);
-            if debug_config.progress_enabled
-                && visited_count.is_multiple_of(debug_config.progress_every)
+            if let Some(start_time) = start_time
+                && visited_count.is_multiple_of(progress_every)
             {
-                tracing::debug!(
+                tracing::debug!(target: "delaunay::progress::conflict",
                     visited_count,
                     conflict_count,
                     queue_len = queue.len(),
@@ -1477,43 +1475,37 @@ where
             .map_err(|error| conflict_simplex_points_error(simplex_key, error))?;
 
         #[cfg(debug_assertions)]
-        if debug_config.log_conflict {
-            tracing::debug!(
-                simplex_key = ?simplex_key,
-                vertex_keys = ?simplex.vertices(),
-                simplex_len = simplex_points.len(),
-                query_point = ?point,
-                "find_conflict_region: in_sphere input"
-            );
-        }
+        tracing::trace!(target: "delaunay::conflict",
+            simplex_key = ?simplex_key,
+            vertex_keys = ?simplex.vertices(),
+            simplex_len = simplex_points.len(),
+            query_point = ?point,
+            "find_conflict_region: in_sphere input"
+        );
 
         // Test if point is inside/on circumsphere
         let sign = match kernel.in_sphere(&simplex_points, point) {
             Ok(value) => value,
             Err(err) => {
                 #[cfg(debug_assertions)]
-                if debug_config.log_conflict {
-                    tracing::debug!(
-                        simplex_key = ?simplex_key,
-                        vertex_keys = ?simplex.vertices(),
-                        query_point = ?point,
-                        error = ?err,
-                        "find_conflict_region: in_sphere failed"
-                    );
-                }
+                tracing::trace!(target: "delaunay::conflict",
+                    simplex_key = ?simplex_key,
+                    vertex_keys = ?simplex.vertices(),
+                    query_point = ?point,
+                    error = ?err,
+                    "find_conflict_region: in_sphere failed"
+                );
                 return Err(err.into());
             }
         };
 
         #[cfg(debug_assertions)]
-        if debug_config.log_conflict {
-            tracing::debug!(
-                simplex_key = ?simplex_key,
-                sign,
-                in_conflict = sign >= 0,
-                "find_conflict_region: in_sphere classification"
-            );
-        }
+        tracing::trace!(target: "delaunay::conflict",
+            simplex_key = ?simplex_key,
+            sign,
+            in_conflict = sign >= 0,
+            "find_conflict_region: in_sphere classification"
+        );
 
         if sign >= 0 {
             // Point is inside or on circumsphere - simplex is in conflict
@@ -1539,27 +1531,30 @@ where
                 }
             }
         } else {
-            // Simplex is NOT in conflict (sign < 0): BFS boundary.
+            // Simplex is NOT in conflict (sign < 0): DFS boundary.
             // Log boundary simplices so investigators can see exactly where
-            // and why the BFS stopped expanding.
+            // and why the DFS stopped expanding.
             #[cfg(debug_assertions)]
-            if debug_config.log_conflict {
+            if tracing::event_enabled!(
+                target: "delaunay::conflict", tracing::Level::TRACE,
+                message, simplex_key, vertex_keys, sign, neighbors,
+            ) {
                 let neighbor_keys: SmallBuffer<Option<SimplexKey>, MAX_PRACTICAL_DIMENSION_SIZE> =
                     simplex.neighbor_keys().map_or_default(Iterator::collect);
-                tracing::debug!(
+                tracing::trace!(target: "delaunay::conflict",
                     simplex_key = ?simplex_key,
                     vertex_keys = ?simplex.vertices(),
                     sign,
                     neighbors = ?neighbor_keys,
-                    "find_conflict_region: BFS boundary (non-conflict)"
+                    "find_conflict_region: DFS boundary (non-conflict)"
                 );
             }
         }
     }
 
     #[cfg(debug_assertions)]
-    if debug_config.progress_enabled || debug_config.log_conflict {
-        tracing::debug!(
+    if let Some(start_time) = start_time {
+        tracing::debug!(target: "delaunay::progress::conflict",
             visited_count,
             conflict_simplices = conflict_simplices.len(),
             neighbor_enqueued,
@@ -1592,111 +1587,6 @@ pub(crate) fn all_conflicts<K: Kernel<D, Scalar = f64>, U, V, const D: usize>(
         }
     }
     Ok(conflicts)
-}
-
-/// Verify that a BFS-found conflict region is complete by brute-force scanning all simplices.
-///
-/// This debug-only function compares the conflict region found by BFS traversal against
-/// a full scan of every simplex in the TDS using insphere tests. Any simplex that the BFS missed
-/// (i.e., the point is inside its circumsphere but the simplex was not found by BFS) is logged
-/// as a "missed" simplex.
-///
-/// Activated by setting `DELAUNAY_DEBUG_CONFLICT_VERIFY=1`.
-///
-/// Returns the number of missed simplices (0 means the BFS result is complete).
-///
-/// Public diagnostic callers use
-/// [`ConflictRegion::number_of_missed_simplices`](crate::query::ConflictRegion::number_of_missed_simplices);
-/// insertion uses this raw helper internally.
-#[cfg(feature = "diagnostics")]
-#[cfg_attr(docsrs, doc(cfg(feature = "diagnostics")))]
-pub(crate) fn verify_conflict_region_completeness<K, U, V, const D: usize>(
-    tds: &Tds<U, V, D>,
-    kernel: &K,
-    point: &Point<D>,
-    bfs_conflict_simplices: &SimplexKeyBuffer,
-) -> Result<usize, ConflictError>
-where
-    K: Kernel<D, Scalar = f64>,
-{
-    let bfs_set: FastHashSet<SimplexKey> = bfs_conflict_simplices.iter().copied().collect();
-    let mut missed_count = 0usize;
-    let mut brute_force_count = 0usize;
-
-    for (simplex_key, simplex) in tds.simplices() {
-        let simplex_points = sorted_simplex_points(tds, simplex)
-            .map_err(|error| conflict_simplex_points_error(simplex_key, error))?;
-        let sign = kernel.in_sphere(&simplex_points, point)?;
-        if sign >= 0 {
-            brute_force_count += 1;
-            if !bfs_set.contains(&simplex_key) {
-                missed_count += 1;
-
-                // Reachability analysis: determine WHY BFS missed this simplex.
-                // Check if any TDS neighbor of the missed simplex is in the BFS
-                // conflict set.  This distinguishes two root causes:
-                //   - Reachable: a neighbor IS in bfs_set, so BFS reached a
-                //     neighbor but an intermediate insphere test rejected it
-                //   - Unreachable: NO neighbors are in bfs_set, indicating
-                //     broken neighbor pointers or a disconnected pocket
-                let (neighbor_in_bfs, neighbor_total, neighbor_none) =
-                    simplex.neighbor_keys().map_or((0, 0, 0), |neighbors| {
-                        let total = neighbors.len();
-                        let mut none_count = 0;
-                        let mut in_bfs = 0;
-                        for neighbor in neighbors {
-                            match neighbor {
-                                Some(nk) if bfs_set.contains(&nk) => {
-                                    in_bfs += 1;
-                                }
-                                Some(_) => {}
-                                None => {
-                                    none_count += 1;
-                                }
-                            }
-                        }
-                        (in_bfs, total, none_count)
-                    });
-
-                let reachability = if neighbor_in_bfs > 0 {
-                    "REACHABLE_BUT_REJECTED"
-                } else {
-                    "UNREACHABLE"
-                };
-
-                tracing::warn!(
-                    simplex_key = ?simplex_key,
-                    vertex_keys = ?simplex.vertices(),
-                    sign,
-                    reachability,
-                    neighbor_in_bfs,
-                    neighbor_total,
-                    neighbor_none,
-                    bfs_conflict_len = bfs_conflict_simplices.len(),
-                    brute_force_conflict_so_far = brute_force_count,
-                    "verify_conflict_region: BFS MISSED conflicting simplex"
-                );
-            }
-        }
-    }
-
-    if missed_count > 0 {
-        tracing::warn!(
-            bfs_conflict = bfs_conflict_simplices.len(),
-            brute_force_conflict = brute_force_count,
-            missed = missed_count,
-            query_point = ?point,
-            "verify_conflict_region: INCOMPLETE — missed simplices"
-        );
-    } else {
-        tracing::debug!(
-            bfs_conflict = bfs_conflict_simplices.len(),
-            brute_force_conflict = brute_force_count,
-            "verify_conflict_region: conflict region is COMPLETE"
-        );
-    }
-
-    Ok(missed_count)
 }
 
 /// Encodes one conflict-facet index without losing its simplex and range context.
@@ -1772,21 +1662,59 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     }
 
     #[cfg(debug_assertions)]
-    let detail_enabled = env::var_os("DELAUNAY_DEBUG_CAVITY").is_some();
-    #[cfg(debug_assertions)]
-    let start_time = Instant::now();
+    let start_time = diagnostic_events_enabled!(
+        "delaunay::cavity",
+        tracing::Level::TRACE,
+        [
+            facet_hash,
+            simplex_count,
+            conflict_simplices,
+            boundary_facet_count,
+            internal_facet_count,
+            elapsed
+        ],
+        [
+            conflict_simplices,
+            facet_entries,
+            boundary_facets,
+            internal_facets,
+            elapsed
+        ],
+        [
+            facet_count,
+            ridge_vertex_count,
+            boundary_facets,
+            ridge_count,
+            elapsed
+        ],
+        [
+            facet_count,
+            ridge_vertex_count,
+            extra_facets,
+            boundary_facets,
+            ridge_count,
+            elapsed
+        ],
+        [visited, total, boundary_facets, elapsed],
+        [
+            conflict_simplices,
+            boundary_facets,
+            internal_facets,
+            ridge_count,
+            elapsed
+        ],
+    )
+    .then(Instant::now);
     #[cfg(debug_assertions)]
     let mut boundary_facet_count = 0usize;
     #[cfg(debug_assertions)]
     let mut internal_facet_count = 0usize;
 
     #[cfg(debug_assertions)]
-    if detail_enabled {
-        tracing::debug!(
-            conflict_simplices = conflict_simplices.len(),
-            "extract_cavity_boundary: start"
-        );
-    }
+    tracing::trace!(target: "delaunay::cavity",
+        conflict_simplices = conflict_simplices.len(),
+        "extract_cavity_boundary: start"
+    );
 
     // IMPORTANT:
     // We intentionally do NOT rely on neighbor pointers to classify boundary facets here.
@@ -1928,8 +1856,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
             // Treat as a retryable degeneracy.
             many => {
                 #[cfg(debug_assertions)]
-                if detail_enabled {
-                    tracing::debug!(
+                if let Some(start_time) = start_time {
+                    tracing::trace!(target: "delaunay::cavity",
                         facet_hash = *facet_hash,
                         simplex_count = many.len(),
                         conflict_simplices = conflict_simplices.len(),
@@ -1948,8 +1876,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     }
 
     #[cfg(debug_assertions)]
-    if detail_enabled {
-        tracing::debug!(
+    if let Some(start_time) = start_time {
+        tracing::trace!(target: "delaunay::cavity",
             conflict_simplices = conflict_simplices.len(),
             facet_entries = facet_to_conflict.len(),
             boundary_facets = boundary_facets.len(),
@@ -1960,7 +1888,12 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     }
 
     #[cfg(debug_assertions)]
-    if detail_enabled {
+    if tracing::event_enabled!(
+        target: "delaunay::cavity", tracing::Level::TRACE,
+        message, conflict_simplices, boundary_facets, ridge_count, ridge_facet_one,
+        ridge_facet_two, ridge_facet_many, ridge_vertex_count_min,
+        ridge_vertex_count_max,
+    ) {
         let mut ridge_facet_one = 0usize;
         let mut ridge_facet_two = 0usize;
         let mut ridge_facet_many = 0usize;
@@ -1978,7 +1911,7 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
         if ridge_map.is_empty() {
             ridge_vertex_count_min = 0;
         }
-        tracing::debug!(
+        tracing::trace!(target: "delaunay::cavity",
             conflict_simplices = conflict_simplices.len(),
             boundary_facets = boundary_facets.len(),
             ridge_count = ridge_map.len(),
@@ -2003,8 +1936,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
             // Closed manifold boundary requires exactly 2 incident facets per ridge.
             if info.facet_count == 1 {
                 #[cfg(debug_assertions)]
-                if detail_enabled {
-                    tracing::debug!(
+                if let Some(start_time) = start_time {
+                    tracing::trace!(target: "delaunay::cavity",
                         facet_count = info.facet_count,
                         ridge_vertex_count = info.ridge_vertex_count,
                         boundary_facets = boundary_facets.len(),
@@ -2055,8 +1988,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
         for info in ridge_map.values() {
             if info.facet_count >= 3 {
                 #[cfg(debug_assertions)]
-                if detail_enabled {
-                    tracing::debug!(
+                if let Some(start_time) = start_time {
+                    tracing::trace!(target: "delaunay::cavity",
                         facet_count = info.facet_count,
                         ridge_vertex_count = info.ridge_vertex_count,
                         extra_facets = info.extra_facets.len(),
@@ -2130,8 +2063,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
 
         if visited_count != boundary_len {
             #[cfg(debug_assertions)]
-            if detail_enabled {
-                tracing::debug!(
+            if let Some(start_time) = start_time {
+                tracing::trace!(target: "delaunay::cavity",
                     visited = visited_count,
                     total = boundary_len,
                     boundary_facets = boundary_facets.len(),
@@ -2159,8 +2092,8 @@ pub(crate) fn extract_cavity_boundary<U, V, const D: usize>(
     }
 
     #[cfg(debug_assertions)]
-    if detail_enabled {
-        tracing::debug!(
+    if let Some(start_time) = start_time {
+        tracing::trace!(target: "delaunay::cavity",
             conflict_simplices = conflict_simplices.len(),
             boundary_facets = boundary_facets.len(),
             internal_facets = internal_facet_count,
@@ -2203,8 +2136,6 @@ mod tests {
     use crate::vertex;
     use slotmap::KeyData;
     use std::assert_matches;
-    #[cfg(debug_assertions)]
-    use std::process::Command;
 
     #[test]
     fn test_internal_inconsistency_site_display_variants() {
@@ -2279,6 +2210,46 @@ mod tests {
             format_simplex_vertices(tds, missing_simplex),
             "<missing-simplex>"
         );
+    }
+
+    #[test]
+    fn ridge_fan_dump_caps_details_without_truncating_repair_input() {
+        let tds: Tds<(), (), 2> = Tds::empty();
+        let boundary: CavityBoundaryBuffer = (1..=40)
+            .map(|i| FacetHandle::from_validated(SimplexKey::from(KeyData::from_ffi(i)), 0))
+            .collect();
+        let info = RidgeInfo {
+            ridge_vertex_count: 1,
+            ridge_vertices: SmallBuffer::new(),
+            facet_count: boundary.len(),
+            first_facet: 0,
+            second_facet: Some(1),
+            extra_facets: (2..boundary.len()).collect(),
+        };
+        let extra = collect_ridge_fan_extra_simplices(&boundary, &info).unwrap();
+        let ((), output) =
+            crate::tests::capture_trace("delaunay::ridge_fan_dump", tracing::Level::TRACE, || {
+                crate::diagnostics::TraceOptions::default().scope(|| {
+                    for _ in 0..2 {
+                        log_first_ridge_fan_dump(
+                            &tds,
+                            &SimplexKeyBuffer::new(),
+                            &boundary,
+                            &info,
+                            &extra,
+                        );
+                    }
+                });
+            });
+        assert_eq!(extra.len(), 38);
+        assert_eq!(
+            output.matches("boundary_idx=").count(),
+            RIDGE_SAMPLE_LIMIT,
+            "{output}"
+        );
+        assert!(output.contains("omitted_facets=24"), "{output}");
+        assert!(output.contains("omitted_simplices=22"), "{output}");
+        assert!(!output.contains(&format!("{:?}", extra[37])), "{output}");
     }
 
     #[test]
@@ -2902,38 +2873,6 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn test_find_conflict_region_reports_boundary_neighbor() {
-        const CHILD: &str = "DELAUNAY_TEST_CONFLICT_BOUNDARY_CHILD";
-        if env::var_os(CHILD).is_none() {
-            // The diagnostic configuration is cached on first use.
-            let (_, test_name) = concat!(
-                module_path!(),
-                "::test_find_conflict_region_reports_boundary_neighbor"
-            )
-            .split_once("::")
-            .unwrap();
-            let output = Command::new(env::current_exe().unwrap())
-                .args(["--exact", test_name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("DELAUNAY_DEBUG_CONFLICT", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "isolated conflict search failed\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let boundary = stdout
-                .lines()
-                .find(|line| line.contains("find_conflict_region: BFS boundary (non-conflict)"))
-                .and_then(|line| line.split_once("neighbors="));
-            assert!(
-                boundary.is_some_and(|(_, neighbors)| neighbors.contains("Some(")),
-                "boundary diagnostic did not report a shared neighbor\n{stdout}"
-            );
-            return;
-        }
-
         let vertices = [
             vertex![0.0, 0.0].unwrap(),
             vertex![1.0, 0.0].unwrap(),
@@ -2947,17 +2886,39 @@ mod tests {
             .find(|(_, simplex)| simplex.vertices().contains(&top_corner))
             .unwrap();
         // The query is inside the upper triangle and outside the lower
-        // triangle's circumsphere. The lower triangle is the BFS boundary.
+        // triangle's circumsphere. The lower triangle is the DFS boundary.
         let query = Point::try_new([0.2, 0.3]).unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        let region = tracing::subscriber::with_default(subscriber, || {
-            find_conflict_region(&tds, &FastKernel::<f64>::new(), &query, start)
-        })
-        .unwrap();
+        let search =
+            || find_conflict_region(&tds, &FastKernel::<f64>::new(), &query, start).unwrap();
+        let (region, output) =
+            crate::tests::capture_trace("delaunay::conflict", tracing::Level::TRACE, search);
+        let boundary = output
+            .lines()
+            .find(|line| line.contains("find_conflict_region: DFS boundary (non-conflict)"))
+            .and_then(|line| line.split_once("neighbors="));
+        assert!(
+            boundary.is_some_and(|(_, neighbors)| neighbors.contains("Some(")),
+            "boundary diagnostic did not report a shared neighbor\n{output}"
+        );
+        for (interval, expected) in [(0, 0), (1, 2), (2, 1)] {
+            let options = crate::diagnostics::TraceOptions {
+                conflict_progress_every: interval,
+                ..crate::diagnostics::TraceOptions::default()
+            };
+            let (observed, progress) = options.scope(|| {
+                crate::tests::capture_trace(
+                    "delaunay::progress::conflict",
+                    tracing::Level::DEBUG,
+                    search,
+                )
+            });
+            assert_eq!(region, observed);
+            assert_eq!(
+                progress.matches("find_conflict_region: progress").count(),
+                expected
+            );
+            assert!(!progress.contains("query_point"));
+        }
         assert_eq!(region.as_slice(), &[start]);
     }
 
@@ -3487,7 +3448,7 @@ mod tests {
     }
 
     /// When a conflict simplex's neighbor list references a non-existent simplex key,
-    /// the BFS in `find_conflict_region` pops that key and fails to retrieve the
+    /// the DFS in `find_conflict_region` pops that key and fails to retrieve the
     /// simplex, returning its typed missing-simplex identity.
     #[test]
     fn test_find_conflict_region_vanished_neighbor_returns_conflict_simplex_not_found() {
@@ -3519,7 +3480,7 @@ mod tests {
 
         let kernel = FastKernel::<f64>::new();
         // Point inside the circumcircle so the start simplex is in conflict
-        // and BFS tries to visit the ghost neighbor.
+        // and DFS tries to visit the ghost neighbor.
         let point = Point::try_new([0.2, 0.2]).expect("finite point coordinates");
         let result = find_conflict_region(&tds, &kernel, &point, simplex_key);
         assert!(
@@ -3561,7 +3522,7 @@ mod tests {
         );
     }
 
-    /// When a simplex in the BFS has fewer than D+1 vertex keys, canonical point
+    /// When a simplex in the DFS has fewer than D+1 vertex keys, canonical point
     /// collection rejects it before predicate evaluation.
     #[test]
     fn test_find_conflict_region_underdimensioned_simplex_returns_invalid_simplex_arity() {
@@ -3606,7 +3567,7 @@ mod tests {
         );
     }
 
-    /// `find_conflict_region` uses `sorted_simplex_points` in the BFS loop;
+    /// `find_conflict_region` uses `sorted_simplex_points` in the DFS loop;
     /// a conflict simplex whose vertex-key list contains a key absent from the TDS
     /// causes the helper to return an error, yielding `Err(MissingSimplexVertex)`.
     #[test]
@@ -3648,7 +3609,7 @@ mod tests {
                 if key == simplex_key && vertex_key == missing
         );
 
-        // BFS visits the simplex; canonical point collection rejects the missing vertex.
+        // DFS visits the simplex; canonical point collection rejects the missing vertex.
         let result = find_conflict_region(&tds, &kernel, &point, simplex_key);
         assert!(
             matches!(
@@ -3688,10 +3649,32 @@ mod tests {
     // The production diagnostic is feature-gated; keep the unit coverage on the
     // same opt-in surface so tests do not expose a test-only API shape.
 
+    /// Compare an arbitrary traversal prefix with the same full scan as the public
+    /// conflict query. Tests can deliberately truncate that prefix to exercise misses.
+    #[cfg(feature = "diagnostics")]
+    fn verify_conflict_region_completeness<K, U, V, const D: usize>(
+        tds: &Tds<U, V, D>,
+        kernel: &K,
+        point: &Point<D>,
+        bfs_conflict_simplices: &SimplexKeyBuffer,
+    ) -> Result<usize, ConflictError>
+    where
+        K: Kernel<D, Scalar = f64>,
+    {
+        let Some(start) = tds.simplex_keys().next() else {
+            return Ok(0);
+        };
+        let visited: FastHashSet<_> = bfs_conflict_simplices.iter().copied().collect();
+        Ok(all_conflicts(tds, kernel, point, start)?
+            .iter()
+            .filter(|key| !visited.contains(key))
+            .count())
+    }
+
     #[cfg(feature = "diagnostics")]
     /// Macro to test `verify_conflict_region_completeness` across dimensions.
     /// Builds a single-simplex Delaunay triangulation, finds the conflict region
-    /// for an interior point via BFS, then verifies the brute-force check agrees.
+    /// for an interior point via DFS, then verifies the brute-force check agrees.
     macro_rules! test_verify_conflict_region_complete_dimension {
         ($dim:literal, $inside_point:expr, $($coords:expr),+ $(,)?) => {{
             let vertices: Vec<_> = vec![
@@ -3706,7 +3689,7 @@ mod tests {
             let conflict_simplices = find_conflict_region(&dt, &kernel, &point, start_simplex).unwrap();
             assert!(
                 !conflict_simplices.is_empty(),
-                "BFS should find at least 1 conflict simplex for interior point in {}D",
+                "DFS should find at least 1 conflict simplex for interior point in {}D",
                 $dim
             );
 
@@ -3718,7 +3701,7 @@ mod tests {
             ).unwrap();
             assert_eq!(
                 missed, 0,
-                "BFS conflict region should be complete for interior point in {}D",
+                "DFS conflict region should be complete for interior point in {}D",
                 $dim
             );
         }};
@@ -3778,7 +3761,7 @@ mod tests {
         );
     }
 
-    /// An empty BFS result should detect all conflict simplices as missed.
+    /// An empty DFS result should detect all conflict simplices as missed.
     #[cfg(feature = "diagnostics")]
     #[test]
     fn test_verify_conflict_region_completeness_empty_bfs_detects_missed() {
@@ -3797,7 +3780,7 @@ mod tests {
         let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &empty_bfs).unwrap();
         assert!(
             missed > 0,
-            "Empty BFS result should detect missed conflict simplices"
+            "Empty DFS result should detect missed conflict simplices"
         );
     }
 
@@ -3828,13 +3811,13 @@ mod tests {
         );
     }
 
-    /// Truncated multi-simplex BFS result detects missed conflict simplices.
+    /// Truncated multi-simplex DFS result detects missed conflict simplices.
     ///
     /// Builds a 2D triangulation with 4 vertices (2 triangles sharing an edge),
-    /// finds a multi-simplex conflict region, then drops one simplex from the BFS
+    /// finds a multi-simplex conflict region, then drops one simplex from the DFS
     /// result and verifies that `verify_conflict_region_completeness` catches
     /// the omission.  Because the two triangles are adjacent, the dropped simplex
-    /// has a neighbor still in the truncated BFS set, so the internal
+    /// has a neighbor still in the truncated DFS set, so the internal
     /// classification logs `REACHABLE_BUT_REJECTED` (observable via tracing).
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3868,7 +3851,7 @@ mod tests {
         let missed = verify_conflict_region_completeness(&dt, &kernel, &point, &truncated).unwrap();
         assert!(
             missed >= 1,
-            "Truncated BFS should detect at least 1 missed conflict simplex, got {missed}"
+            "Truncated DFS should detect at least 1 missed conflict simplex, got {missed}"
         );
     }
 

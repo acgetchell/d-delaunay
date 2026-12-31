@@ -26,73 +26,28 @@ mod profiling_fixtures;
 #[cfg(feature = "count-allocations")]
 use profiling_fixtures::{
     DEFAULT_SEED, PointDistribution, construction_options, gen_points, is_dev_mode,
+    validated_fixture, vertices_from_points,
 };
 use profiling_fixtures::{
-    bench_time, construct_triangulation, criterion_config, generated_points_in_range, scale_cases,
-    seed_for_case, validated_fixture, vertices_from_points, wide_bounds,
+    bench_time, criterion_config, measure_construction_with_memory, scale_cases, seed_for_case,
 };
-#[cfg(any(feature = "count-allocations", feature = "bench-logging"))]
+#[cfg(feature = "bench-logging")]
+use profiling_fixtures::{
+    benchmark_logging::{setup_filter, with_setup_logging},
+    log_memory_sample,
+};
+#[cfg(feature = "count-allocations")]
 use std::env;
 
 #[cfg(feature = "count-allocations")]
 const BENCHMARK_ITERATION_BUFFER_SIZE: usize = 8;
-/// Memory usage information for benchmarking, in KiB.
-#[cfg_attr(
-    not(feature = "bench-logging"),
-    expect(
-        dead_code,
-        reason = "Memory fields are unpacked by optional bench diagnostics"
-    )
-)]
-#[derive(Debug, Clone)]
-struct MemoryInfo {
-    before: u64,
-    after: u64,
-    delta: i64,
-    tds_delta: i64,
-}
+
 /// Return current process memory usage in KiB.
 fn memory_usage_kib() -> u64 {
     let resident_bytes = memory_stats()
         .or_abort("could not read current process RSS")
         .physical_mem;
     u64::try_from(resident_bytes).or_abort() / 1024
-}
-
-/// Measure memory delta during triangulation construction.
-fn measure_construction_with_memory<const D: usize>(n_points: usize, seed: u64) -> MemoryInfo
-where
-    AdaptiveKernel<f64>: ExactPredicates<D>,
-{
-    let mem_before = memory_usage_kib();
-    let points = generated_points_in_range::<D>(n_points, wide_bounds(), seed);
-    let vertices = vertices_from_points(&points);
-
-    let mem_before_tds = memory_usage_kib();
-    let dt = construct_triangulation::<D>(&vertices, seed);
-    let mem_after = memory_usage_kib();
-    black_box(&dt);
-
-    let delta_i128 = i128::from(mem_after) - i128::from(mem_before);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped to i64 range before casting"
-    )]
-    let delta = delta_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-
-    let tds_delta_i128 = i128::from(mem_after) - i128::from(mem_before_tds);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped to i64 range before casting"
-    )]
-    let tds_delta = tds_delta_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-
-    MemoryInfo {
-        before: mem_before,
-        after: mem_after,
-        delta,
-        tds_delta,
-    }
 }
 
 /// Benchmark process RSS deltas during construction.
@@ -110,24 +65,16 @@ where
     let preflight = OnceLock::new();
     group.bench_function("construction_memory_delta", |b| {
         preflight.get_or_init(|| {
-            black_box(validated_fixture::<D>(n_points, seed));
+            let sample =
+                measure_construction_with_memory::<D, true>(n_points, seed, memory_usage_kib);
             #[cfg(feature = "bench-logging")]
-            if env::var_os("BENCH_PRINT_MEM").is_some() {
-                let mem_info = measure_construction_with_memory::<D>(n_points, seed);
-                tracing::info!(
-                    "Memory sample: before={} KiB, after={} KiB, delta={} KiB (TDS-only: {} KiB)",
-                    mem_info.before,
-                    mem_info.after,
-                    mem_info.delta,
-                    mem_info.tds_delta
-                );
-            }
-
-            let _ = memory_usage_kib();
+            with_setup_logging(setup_filter(), || log_memory_sample(&sample));
+            black_box(sample);
         });
 
         b.iter(|| {
-            let mem_info = measure_construction_with_memory::<D>(n_points, seed);
+            let mem_info =
+                measure_construction_with_memory::<D, false>(n_points, seed, memory_usage_kib);
             black_box(mem_info)
         });
     });
@@ -196,12 +143,12 @@ fn print_alloc_summary(
     println!("Total bytes allocated: {}", info.bytes_total);
     println!("Current bytes allocated: {}", info.bytes_current);
     println!(
-        "Max bytes allocated: {} ({:.2} MB)",
+        "Max bytes allocated: {} ({:.2} MiB)",
         info.bytes_max,
         info.bytes_max as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "{} percentile bytes: {} ({:.2} MB)",
+        "{} percentile bytes: {} ({:.2} MiB)",
         percentile_label(percentile),
         percentile_value,
         percentile_value as f64 / (1024.0 * 1024.0)

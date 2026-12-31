@@ -568,6 +568,9 @@ pub enum FlipNeighborCavityFailureKind {
     /// Degenerate insertion location is unsupported.
     #[error("unsupported degenerate location")]
     UnsupportedDegenerateLocation,
+    /// The lifted cavity cannot be represented in the apex chart.
+    #[error("periodic offset out of range")]
+    PeriodicOffsetOutOfRange,
     /// Fan filling produced no simplices.
     #[error("empty fan triangulation")]
     EmptyFanTriangulation,
@@ -582,6 +585,7 @@ pub enum FlipNeighborCavityFailureKind {
 impl From<&CavityFillingError> for FlipNeighborCavityFailureKind {
     fn from(source: &CavityFillingError) -> Self {
         match source {
+            CavityFillingError::PeriodicOffsetOutOfRange { .. } => Self::PeriodicOffsetOutOfRange,
             CavityFillingError::MissingBoundarySimplex { .. } => Self::MissingBoundarySimplex,
             CavityFillingError::MissingInsertedVertex { .. } => Self::MissingInsertedVertex,
             CavityFillingError::WrongSimplexArity { .. } => Self::WrongSimplexArity,
@@ -1839,8 +1843,6 @@ pub enum DelaunayRepairPostconditionFailure {
     LocalK2Violation {
         /// Facet whose flip predicate still reports a violation.
         facet: FacetHandle,
-        /// Optional opt-in diagnostic details captured under repair debug flags.
-        debug_details: Option<String>,
     },
     /// A local k=3 ridge flip opportunity remained after repair.
     LocalK3Violation {
@@ -1866,19 +1868,10 @@ impl fmt::Display for DelaunayRepairPostconditionFailure {
                 f,
                 "repair pass disconnected the triangulation ({simplex_count} simplices remain); neighbor wiring is incomplete"
             ),
-            Self::LocalK2Violation {
-                facet,
-                debug_details,
-            } => {
-                write!(
-                    f,
-                    "local k=2 violation remains after repair (facet={facet:?})"
-                )?;
-                if let Some(details) = debug_details {
-                    write!(f, "; {details}")?;
-                }
-                Ok(())
-            }
+            Self::LocalK2Violation { facet } => write!(
+                f,
+                "local k=2 violation remains after repair (facet={facet:?})"
+            ),
             Self::LocalK3Violation { ridge } => {
                 write!(
                     f,
@@ -2953,13 +2946,11 @@ mod tests {
             "repair pass disconnected the triangulation (2 simplices remain); neighbor wiring is incomplete"
         );
 
-        let k2 = DelaunayRepairPostconditionFailure::LocalK2Violation {
-            facet,
-            debug_details: Some("debug facet snapshot".to_string()),
-        }
-        .to_string();
-        assert!(k2.contains("local k=2 violation remains after repair"));
-        assert!(k2.contains("debug facet snapshot"));
+        let k2 = DelaunayRepairPostconditionFailure::LocalK2Violation { facet };
+        assert_eq!(
+            k2.to_string(),
+            format!("local k=2 violation remains after repair (facet={facet:?})")
+        );
 
         let k3 = DelaunayRepairPostconditionFailure::LocalK3Violation { ridge }.to_string();
         assert!(k3.contains("local k=3 violation remains after repair"));

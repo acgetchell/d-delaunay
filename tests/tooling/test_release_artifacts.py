@@ -322,12 +322,18 @@ def test_signer_requires_each_native_job_in_the_same_attempt(tmp_path: Path, dri
     pages = "\n".join(json.dumps({"jobs": page}) for page in (jobs[:2], jobs[2:]))
     (tmp_path / "pages.json").write_text(pages, encoding="utf-8")
     provider = """gh() {
-        [[ "$*" == "api --paginate repos/$GITHUB_REPOSITORY/actions/runs/123/attempts/2/jobs?per_page=100" ]] || return 93
+        printf '%s\\0' "$@" >> provider.args
         cat pages.json
     }
 """
     env = os.environ | {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": "123", "HANDOFF_ATTEMPT": "2"}
     result = run_command("bash", ["-euc", provider + steps[gate]["run"]], cwd=tmp_path, env=env, check=False)
+    assert (tmp_path / "provider.args").read_bytes().decode().split("\0") == [
+        "api",
+        "--paginate",
+        f"repos/{REPOSITORY}/actions/runs/123/attempts/2/jobs?per_page=100",
+        "",
+    ]
     if drift == "none":
         assert result.returncode == 0, result.stderr
     else:

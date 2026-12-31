@@ -8,27 +8,14 @@
 #![forbid(unsafe_code)]
 
 use core::hint::cold_path;
-use std::sync::LazyLock;
 
 use super::predicates::{
-    InSphere, Orientation, RelativeInsphereSigns, insphere_distance,
-    relative_insphere_classification, relative_insphere_determinant_sign, relative_insphere_signs,
-    simplex_orientation,
+    InSphere, Orientation, insphere_distance, positive_insphere, relative_insphere_classification,
+    relative_insphere_signs, simplex_orientation,
 };
 use crate::geometry::matrix::{DeterminantSign, MAX_STACK_MATRIX_DIM};
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::CoordinateConversionError;
-
-static PROCESS_WIDE_STRICT_INSPHERE_CONSISTENCY: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("DELAUNAY_STRICT_INSPHERE_CONSISTENCY").is_some());
-
-/// Returns whether strict insphere consistency diagnostics are active.
-///
-/// Production code reads `DELAUNAY_STRICT_INSPHERE_CONSISTENCY` once per
-/// process.
-pub(crate) fn strict_insphere_consistency_enabled() -> bool {
-    *PROCESS_WIDE_STRICT_INSPHERE_CONSISTENCY
-}
 
 /// Result of consistency verification between different insphere methods.
 ///
@@ -96,11 +83,7 @@ pub enum InsphereConsistencyError {
 ///
 /// 1. Exact-sign determinant evaluation using relative coordinates for the
 ///    supported exact-insphere dimensions.
-/// 2. If the process-wide `DELAUNAY_STRICT_INSPHERE_CONSISTENCY` snapshot is
-///    set, a diagnostic consistency check against a distance-based insphere.
-///    This does not override the exact result; it only hard-fails for
-///    deterministic witness capture.
-/// 3. A distance-based fallback when exact-sign computation is unsupported,
+/// 2. A distance-based fallback when exact-sign computation is unsupported,
 ///    such as D ≥ 7. This preserves explicit `BOUNDARY` results; it does not
 ///    claim the [`ExactPredicates`](crate::geometry::kernel::ExactPredicates)
 ///    contract outside the supported range.
@@ -137,9 +120,7 @@ pub enum InsphereConsistencyError {
 /// Returns [`CoordinateConversionError`] if `simplex_points.len() != D + 1`,
 /// if a coordinate cannot be converted for predicate evaluation, if the
 /// unsupported-dimension distance path cannot construct a circumcenter or
-/// represent its intermediates,
-/// or if strict insphere-consistency diagnostics are
-/// enabled and detect a determinant/distance disagreement.
+/// represent its intermediates.
 /// Fallback failures use [`CoordinateConversionError::InsphereFallbackFailed`],
 /// retaining the exact-predicate failure as typed context and the
 /// [`CircumcenterError`](crate::geometry::util::circumsphere::CircumcenterError)
@@ -194,18 +175,6 @@ pub fn robust_insphere<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: &Point<D>,
 ) -> Result<InSphere, CoordinateConversionError> {
-    robust_insphere_with_consistency(
-        simplex_points,
-        test_point,
-        strict_insphere_consistency_enabled(),
-    )
-}
-
-fn robust_insphere_with_consistency<const D: usize>(
-    simplex_points: &[Point<D>],
-    test_point: &Point<D>,
-    strict_consistency: bool,
-) -> Result<InSphere, CoordinateConversionError> {
     if simplex_points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex_points.len(),
@@ -216,32 +185,14 @@ fn robust_insphere_with_consistency<const D: usize>(
 
     // Strategy 1: Exact-sign determinant approach with adaptive tolerance.
     let exact_error = match relative_exact_insphere(simplex_points, test_point) {
-        Ok(result) => {
-            if strict_consistency {
-                // Strategy 2: Diagnostic consistency check against distance-based insphere.
-                // The exact-sign result is provably correct for finite inputs; a disagreement
-                // from insphere_distance reflects f64 rounding in the distance-based check,
-                // not a defect in the exact predicate. Keep this opt-in because RobustKernel
-                // sits on hot Delaunay repair paths.
-                if let ConsistencyResult::Inconsistent(error) =
-                    verify_insphere_consistency(simplex_points, test_point, result)
-                {
-                    return Err(CoordinateConversionError::InsphereInconsistency {
-                        source: error,
-                        simplex_points: format!("{simplex_points:?}"),
-                        test_point: format!("{test_point:?}"),
-                    });
-                }
-            }
-            return Ok(result);
-        }
+        Ok(result) => return Ok(result),
         Err(error) if should_use_geometric_fallback(&error) => error,
         Err(error) => return Err(error),
     };
 
-    // Strategy 3: Geometric fallback — only reached when exact-sign
+    // Strategy 2: Geometric fallback — only reached when exact-sign
     // computation itself failed (e.g. unsupported matrix size for D ≥ 7).
-    // `cold_path()` nudges the optimizer to keep Strategies 1–2 lean; the
+    // `cold_path()` nudges the optimizer to keep the determinant path lean; the
     // vast majority of calls return before reaching this point.
     //
     // `insphere_distance` is circumcenter/radius based and works at any
@@ -266,18 +217,6 @@ pub(crate) fn robust_insphere_positive_oriented<const D: usize>(
     simplex_points: &[Point<D>],
     test_point: &Point<D>,
 ) -> Result<InSphere, CoordinateConversionError> {
-    robust_insphere_positive_oriented_with_consistency(
-        simplex_points,
-        test_point,
-        strict_insphere_consistency_enabled(),
-    )
-}
-
-fn robust_insphere_positive_oriented_with_consistency<const D: usize>(
-    simplex_points: &[Point<D>],
-    test_point: &Point<D>,
-    strict_consistency: bool,
-) -> Result<InSphere, CoordinateConversionError> {
     if simplex_points.len() != D + 1 {
         return Err(CoordinateConversionError::InvalidSimplexPointCount {
             actual: simplex_points.len(),
@@ -286,23 +225,57 @@ fn robust_insphere_positive_oriented_with_consistency<const D: usize>(
         });
     }
     if D > 6 {
-        return robust_insphere_with_consistency(simplex_points, test_point, strict_consistency);
+        return robust_insphere(simplex_points, test_point);
     }
 
-    let determinant_sign = relative_insphere_determinant_sign(simplex_points, test_point)?;
-    let relative_orientation = if D.is_multiple_of(2) {
-        DeterminantSign::Positive
-    } else {
-        DeterminantSign::Negative
-    };
-    let result = relative_insphere_classification(RelativeInsphereSigns {
-        relative_orientation,
-        insphere_determinant: determinant_sign,
-    });
+    positive_insphere(simplex_points, test_point)
+}
 
-    if strict_consistency
-        && let ConsistencyResult::Inconsistent(error) =
-            verify_insphere_consistency(simplex_points, test_point, result)
+/// Cross-checks [`robust_insphere`] against the distance method through D = 6.
+///
+/// This explicit diagnostic preserves the determinant result when the distance
+/// method is inconclusive (including boundary results). Above D = 6 the robust
+/// predicate already uses the distance method, so no comparison is possible.
+///
+/// # Errors
+///
+/// Propagates [`robust_insphere`] errors. Opposite inside/outside classifications
+/// return [`CoordinateConversionError::InsphereInconsistency`] with both witnesses.
+/// Rounding in the distance calculation can cause a disagreement.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::geometry::{CoordinateConversionError, InSphere, Point, robust_insphere_checked};
+/// # fn main() -> Result<(), CoordinateConversionError> {
+/// let triangle = [
+///     Point::try_from([0.0, 0.0])?,
+///     Point::try_from([1.0, 0.0])?,
+///     Point::try_from([0.0, 1.0])?,
+/// ];
+/// let query = Point::try_from([0.25, 0.25])?;
+/// assert_eq!(robust_insphere_checked(&triangle, &query)?, InSphere::INSIDE);
+/// # Ok(())
+/// # }
+/// ```
+pub fn robust_insphere_checked<const D: usize>(
+    simplex_points: &[Point<D>],
+    test_point: &Point<D>,
+) -> Result<InSphere, CoordinateConversionError> {
+    let result = robust_insphere(simplex_points, test_point)?;
+    if D > 6 {
+        return Ok(result);
+    }
+    check_insphere_result(simplex_points, test_point, result)
+}
+
+fn check_insphere_result<const D: usize>(
+    simplex_points: &[Point<D>],
+    test_point: &Point<D>,
+    result: InSphere,
+) -> Result<InSphere, CoordinateConversionError> {
+    if let ConsistencyResult::Inconsistent(error) =
+        verify_insphere_consistency(simplex_points, test_point, result)
     {
         return Err(CoordinateConversionError::InsphereInconsistency {
             source: error,
@@ -732,11 +705,13 @@ mod tests {
         let test_point = Point::try_new([0.25, 0.25, 0.25]).expect("finite point coordinates");
 
         assert_eq!(
-            robust_insphere_with_consistency(&simplex, &test_point, true).unwrap(),
+            robust_insphere_checked(&simplex, &test_point).unwrap(),
             InSphere::INSIDE
         );
-        let error = robust_insphere_positive_oriented_with_consistency(&simplex, &test_point, true)
-            .unwrap_err();
+        // Deliberately violate the orientation precondition to exercise the
+        // typed contradiction with the same determinant and distance inputs.
+        let wrong_sign = robust_insphere_positive_oriented(&simplex, &test_point).unwrap();
+        let error = check_insphere_result(&simplex, &test_point, wrong_sign).unwrap_err();
         let expected_source = InsphereConsistencyError::DirectContradiction {
             determinant_result: InSphere::OUTSIDE,
             distance_result: InSphere::INSIDE,
@@ -1303,7 +1278,8 @@ mod tests {
         if n < 5 {
             return None;
         }
-        for _ in 0..sample_budget {
+        let mut compared = 0;
+        for sample in 0..sample_budget {
             let i0 = rng.random_range(0..n);
             let mut i1 = rng.random_range(0..n);
             while i1 == i0 {
@@ -1324,18 +1300,45 @@ mod tests {
 
             let simplex = [expanded[i0], expanded[i1], expanded[i2], expanded[i3]];
             let test_point = expanded[it];
-            let det_result = relative_exact_insphere(&simplex, &test_point);
-            let dist_result = predicates::insphere_distance(&simplex, test_point);
-
-            if let (Ok(det), Ok(dist)) = (det_result, dist_result)
-                && matches!(
-                    (det, dist),
-                    (InSphere::INSIDE, InSphere::OUTSIDE) | (InSphere::OUTSIDE, InSphere::INSIDE)
-                )
-            {
+            let detail = || {
+                format!("seed={seed:#x} sample={sample} simplex={simplex:?} query={test_point:?}")
+            };
+            let det = relative_exact_insphere(&simplex, &test_point)
+                .unwrap_or_else(|err| panic!("{} exact predicate: {err:?}", detail()));
+            let distance = predicates::insphere_distance(&simplex, test_point);
+            let orientation = predicates::simplex_orientation(&simplex)
+                .unwrap_or_else(|err| panic!("{} orientation: {err:?}", detail()));
+            if orientation == Orientation::DEGENERATE {
+                assert_eq!(det, InSphere::BOUNDARY, "{}", detail());
+                assert!(
+                    matches!(
+                        distance,
+                        Err(CircumcenterError::LinearAlgebraFailure {
+                            source: LaError::Singular {
+                                reason: crate::geometry::matrix::SingularityReason::Exact,
+                                ..
+                            },
+                        })
+                    ),
+                    "{} expected exact singularity, got {distance:?}",
+                    detail()
+                );
+                continue;
+            }
+            let dist =
+                distance.unwrap_or_else(|err| panic!("{} distance predicate: {err:?}", detail()));
+            compared += 1;
+            if matches!(
+                (det, dist),
+                (InSphere::INSIDE, InSphere::OUTSIDE) | (InSphere::OUTSIDE, InSphere::INSIDE)
+            ) {
                 return Some((simplex, test_point, det, dist));
             }
         }
+        assert!(
+            compared >= 199_000,
+            "seed={seed:#x} compared {compared} of {sample_budget}"
+        );
         None
     }
 
@@ -1478,16 +1481,12 @@ mod tests {
             Point::try_new([0.5, 0.5, 1e-16]).expect("finite point coordinates"), // Extremely close to coplanar
         ];
 
-        let boundary_test_point =
-            Point::try_new([0.5, 0.5, 5e-17]).expect("finite point coordinates");
-
-        let result = robust_insphere(&nearly_coplanar_points, &boundary_test_point);
-        assert!(result.is_ok());
-
-        let insphere_result = result.unwrap();
-        assert_matches!(
-            insphere_result,
-            InSphere::INSIDE | InSphere::BOUNDARY | InSphere::OUTSIDE
+        // Barycentric weights (1/8, 1/8, 1/4, 1/2) put the query strictly
+        // inside the tetrahedron and hence strictly inside its circumsphere.
+        let point = Point::try_new([0.5, 0.5, 5e-17]).expect("finite point coordinates");
+        assert_eq!(
+            robust_insphere(&nearly_coplanar_points, &point).unwrap(),
+            InSphere::INSIDE
         );
     }
 

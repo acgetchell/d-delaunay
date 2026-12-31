@@ -128,16 +128,14 @@ Property-based tests for geometric predicates using proptest to verify mathemati
 **Test Coverage:**
 
 - **Orientation Properties**:
-  - Sign flip under vertex swap (orientation reversal)
-  - Cyclic permutation invariance (2D/3D)
-  - Degenerate case consistency
+  - Swapping two vertices reverses the sign in 2D through 5D.
+  - Cycling a triangle preserves orientation. Cycling all four vertices of a tetrahedron reverses it.
 - **Insphere Properties**:
-  - Simplex vertices on boundary (defining vertices should be on/near circumsphere)
-  - Scaling property (far points are OUTSIDE)
-  - Cross-dimensional consistency (2D-4D)
+  - Querying a defining vertex returns `BOUNDARY` in 2D through 5D.
+  - Distant queries return `OUTSIDE` in 2D through 5D.
+  - Scaling toward the center is checked in 2D and scaling away in 4D and 5D.
 - **Cross-Predicate Consistency**:
-  - Degenerate orientation implies potential insphere failures
-  - Robustness under near-degenerate configurations
+  - The tests cover large translations in 3D and degenerate orientations in 2D.
 
 #### [`proptest_point.rs`](./proptest_point.rs)
 
@@ -482,9 +480,9 @@ reproducing heavier characterization probes such as 2D=40,000 or 5D=150.
 
 **Note:** Use `--release` for runs above roughly 30 vertices; debug-mode
 overhead makes large 3D/4D cases look hung even when the algorithm is making
-progress. For the `new`/batch path, set
-`DELAUNAY_BULK_PROGRESS_EVERY=<N>` to emit periodic batch-construction
-summaries.
+progress. Set `DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=<N>` to sample either mode.
+Batch runs enable `delaunay::bulk_progress` at DEBUG by default. Use
+`RUST_LOG` to select other [tracing targets](../docs/dev/debug_env_vars.md).
 
 #### [`regressions.rs`](./regressions.rs)
 

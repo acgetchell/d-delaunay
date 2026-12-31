@@ -656,13 +656,11 @@ pub fn try_generate_random_points<const D: usize>(
     range: (f64, f64),
 ) -> Result<Vec<Point<D>>, RandomPointGenerationError> {
     #[cfg(debug_assertions)]
-    if env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
-        tracing::debug!(
-            n_points,
-            dimension = D,
-            "point_generation::try_generate_random_points called"
-        );
-    }
+    tracing::trace!(target: "delaunay::generation",
+        n_points,
+        dimension = D,
+        "point_generation::try_generate_random_points called"
+    );
     let range = CoordinateRange::try_from(range)?;
 
     let mut rng = rand::rng();
@@ -774,14 +772,12 @@ pub fn try_generate_random_points_seeded<const D: usize>(
     seed: u64,
 ) -> Result<Vec<Point<D>>, RandomPointGenerationError> {
     #[cfg(debug_assertions)]
-    if env::var_os("DELAUNAY_DEBUG_UNUSED_IMPORTS").is_some() {
-        tracing::debug!(
-            n_points,
-            dimension = D,
-            seed,
-            "point_generation::try_generate_random_points_seeded called"
-        );
-    }
+    tracing::trace!(target: "delaunay::generation",
+        n_points,
+        dimension = D,
+        seed,
+        "point_generation::try_generate_random_points_seeded called"
+    );
 
     let range = CoordinateRange::try_from(range)?;
 
@@ -1241,12 +1237,11 @@ fn grid_index_as_scalar(index: usize) -> Result<f64, RandomPointGenerationError>
     })
 }
 
-/// Generate points using Poisson disk sampling for uniform distribution.
+/// Generate points by bounded minimum-distance rejection sampling.
 ///
-/// This function creates points with approximately uniform spacing using a
-/// simplified Poisson disk sampling algorithm. This provides a more natural
-/// point distribution than pure random sampling, useful for benchmarking
-/// algorithms under realistic scenarios.
+/// Draw uniform candidates and reject those closer than `min_distance` to
+/// an accepted point. Finite nonpositive spacing disables rejection.
+/// See [Bridson, introduction](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#minimum-distance-and-spherical-sampling).
 ///
 /// **Important**: The algorithm may terminate early if `min_distance` is too tight
 /// for the given bounds and dimension, resulting in fewer points than requested.
@@ -1269,7 +1264,7 @@ fn grid_index_as_scalar(index: usize) -> Result<f64, RandomPointGenerationError>
 ///
 /// # Returns
 ///
-/// Vector of Poisson-distributed points, or a [`RandomPointGenerationError`] if parameters are invalid.
+/// Up to `n_points` accepted candidates, or a [`RandomPointGenerationError`] for invalid parameters.
 /// Note: The actual number of points may be less than `n_points` due to spacing constraints.
 ///
 /// # Errors
@@ -1316,7 +1311,9 @@ pub fn try_generate_poisson_points<const D: usize>(
     generate_poisson_points_in_range(n_points, bounds, min_distance, seed)
 }
 
-/// Generate Poisson disk points from validated coordinate bounds.
+/// Generate points from validated bounds using bounded
+/// [dart throwing](https://github.com/acgetchell/delaunay/blob/main/REFERENCES.md#minimum-distance-and-spherical-sampling).
+/// Uniform draws are accepted directly when spacing is disabled.
 ///
 /// # Arguments
 ///
@@ -1328,7 +1325,7 @@ pub fn try_generate_poisson_points<const D: usize>(
 ///
 /// # Returns
 ///
-/// Vector of Poisson-distributed points. The actual number of points may be
+/// Accepted points satisfying the minimum distance. The count may be
 /// less than `n_points` when the spacing constraint is too tight for the bounds.
 ///
 /// # Errors

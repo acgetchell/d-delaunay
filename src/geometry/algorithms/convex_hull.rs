@@ -52,11 +52,10 @@ use crate::core::collections::{
 use crate::core::facet::FacetError;
 use crate::core::util::stable_facet_identifier_from_vertex_uuids;
 use crate::core::vertex::Vertex;
-use crate::geometry::matrix::{LaError, LaVector};
+use crate::geometry::matrix::{BigRational, ExactF64Conversion, LaError, LaVector};
 use crate::geometry::point::Point;
 use crate::geometry::predicates::{Orientation, simplex_orientation};
 use crate::geometry::traits::coordinate::CoordinateConversionError;
-use crate::geometry::util::safe_usize_to_scalar;
 use crate::triangulation::Triangulation;
 use crate::triangulation::query::QueryError;
 
@@ -152,7 +151,7 @@ pub enum ConvexHullConstructionError {
         /// Side containing `vertex_uuid`.
         vertex_side: Orientation,
     },
-    /// A centroid divisor could not be represented safely.
+    /// The exact facet mean could not be represented as a coordinate.
     #[error("failed to compute boundary facet {facet_index} centroid: {source}")]
     FacetCentroid {
         /// Zero-based boundary-facet index.
@@ -575,21 +574,11 @@ where
                 return Err(ConvexHullConstructionError::DegenerateFacet { facet_index });
             }
 
-            let divisor = safe_usize_to_scalar(stored_indices.len()).map_err(|source| {
-                ConvexHullConstructionError::FacetCentroid {
+            let centroid = facet_centroid(stored_indices.iter().map(|&i| vertices[i].point()))
+                .map_err(|source| ConvexHullConstructionError::FacetCentroid {
                     facet_index,
                     source,
-                }
-            })?;
-            let mut centroid = [0.0; D];
-            for &stored_index in &stored_indices {
-                for (coordinate, value) in centroid
-                    .iter_mut()
-                    .zip(vertices[stored_index].point().coords())
-                {
-                    *coordinate += *value / divisor;
-                }
-            }
+                })?;
 
             facets.push(StoredConvexHullFacet {
                 key: facet_key,
@@ -769,6 +758,25 @@ impl<U, const D: usize> ConvexHullDraft<U, D> {
     }
 }
 
+/// Sum the original coordinates exactly so vertex order cannot alter a
+/// centroid through cancellation. A nonempty facet has a finite mean.
+fn facet_centroid<'a, const D: usize>(
+    points: impl ExactSizeIterator<Item = &'a Point<D>>,
+) -> Result<[f64; D], CoordinateConversionError> {
+    let divisor = BigRational::from_integer(points.len().into());
+    let mut sums = [const { BigRational::ZERO }; D];
+    for point in points {
+        for (sum, &value) in sums.iter_mut().zip(point.coords()) {
+            *sum += BigRational::from_float(value).expect("validated convex hull point");
+        }
+    }
+    let mut centroid = [0.0; D];
+    for (coordinate, sum) in centroid.iter_mut().zip(sums) {
+        *coordinate = (sum / &divisor).to_rounded_f64()?;
+    }
+    Ok(centroid)
+}
+
 /// Keeps nearest-facet ordering meaningful when squared distances overflow.
 fn distance<const D: usize>(left: &[f64; D], right: &[f64; D]) -> Result<f64, LaError> {
     let mut difference = [0.0; D];
@@ -785,6 +793,7 @@ mod tests {
     use crate::core::tds::TdsBuilder;
     use crate::delaunay_model::DelaunayTriangulation;
     use crate::geometry::kernel::AdaptiveKernel;
+    use crate::geometry::util::safe_usize_to_scalar;
     use crate::triangulation::builder::TriangulationBuilder;
     use crate::vertex;
     use approx::assert_relative_eq;
@@ -834,6 +843,27 @@ mod tests {
         DelaunayTriangulationBuilder::new(&vertices)
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn nearest_visible_facet_preserves_cancelling_centroid() {
+        let m = 3.0 * 2.0_f64.powi(55);
+        let vertices: [Vertex<(), 3>; 4] =
+            [[3., 0.75, 0.], [m, 0., 0.], [-m, 0., 0.], [0., 0., 1.5]]
+                .map(|coords| vertex!(coords).unwrap());
+        for simplex in [vec![0, 1, 2, 3], vec![1, 2, 0, 3], vec![2, 0, 1, 3]] {
+            let tds = TdsBuilder::new(&vertices, &[simplex]).build().unwrap();
+            let tri = TriangulationBuilder::new(tds, AdaptiveKernel::new())
+                .canonicalizing()
+                .build()
+                .unwrap();
+            let hull = ConvexHull::try_from_triangulation(&tri).unwrap();
+            let query = Point::try_new([0., -1., -1.]).unwrap();
+            let nearest = hull.find_nearest_visible_facet(&query).unwrap().unwrap();
+            for expected in &vertices[1..] {
+                assert!(nearest.vertices().any(|v| v.uuid() == expected.uuid()));
+            }
+        }
     }
 
     #[test]

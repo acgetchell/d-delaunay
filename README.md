@@ -315,7 +315,7 @@ exposition, see the [manuscript source][validation-paper-source] and
 - [Code Organization][code-organization-guide] - Architecture hub with links to module maps, focused preludes, and file layout.
 - [Construction and Validation Guide] - Proof-bearing construction, validation hierarchy, and policy configuration.
 - [Construction and Validation Paper][validation-paper] - Reviewer-facing architecture paper.
-- [Diagnostics][diagnostics-guide] - Structured reports, telemetry, and debug switches.
+- [Diagnostics][diagnostics-guide] - Structured reports, telemetry, and tracing targets.
 - [Examples and Notebooks][examples-guide] - Coverage map for runnable Rust workflows and visual computational artifacts.
 - [GitHub Issues][issues] - Feature requests, bug reports, and release tracking.
 - [Invariants][invariants-guide] - Topological and geometric invariants enforced by the crate.

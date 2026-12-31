@@ -686,7 +686,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         )
     }
 
-    pub(super) fn build_periodic_vertex_uuid_offsets(
+    pub(crate) fn build_periodic_vertex_uuid_offsets(
         &self,
         simplex_key: SimplexKey,
         vertices: &[VertexKey],
@@ -1402,12 +1402,12 @@ impl<U, V, const D: usize> Tds<U, V, D> {
     ///
     /// Connectivity is a **Level 3 Intrinsic PL Topology** invariant: it is not checked
     /// by [`Tds::is_valid`] (Level 2 Combinatorial Consistency), but it *is* checked by [`Triangulation::is_valid_topology`].
-    /// This method exposes the underlying BFS so that diagnostic code and the
+    /// This method exposes the underlying DFS so that diagnostic code and the
     /// `Triangulation`-layer check can both reuse the same primitive without going
     /// through a full `Triangulation` wrapper.
     ///
     /// Time complexity: O(N · D), where N is the number of simplices (each simplex has at most
-    /// D+1 neighbors, so the BFS visits at most N·(D+1) edges).
+    /// D+1 neighbors, so the DFS visits at most N·(D+1) edges).
     ///
     /// [`Triangulation::is_valid_topology`]: crate::prelude::triangulation::Triangulation::is_valid_topology
     ///
@@ -2197,7 +2197,7 @@ impl<U, V, const D: usize> Tds<U, V, D> {
         }
 
         for (simplex_key, simplex) in self.simplices.iter() {
-            vertex_to_simplices.insert_simplex(simplex_key, simplex.vertices())?;
+            vertex_to_simplices.append_unique_simplex(simplex_key, simplex.vertices())?;
         }
 
         self.vertex_to_simplices = vertex_to_simplices;
@@ -2335,6 +2335,49 @@ mod test_support {
                 identity: Arc::clone(&self.identity),
                 ..self.clone()
             }
+        }
+    }
+
+    impl Tds<(), (), 3> {
+        /// Build a one-vertex triangulation of `T^3` for link and lifted ridge queries.
+        ///
+        /// Each permutation of the axes defines a path from `(0, 0, 0)` to
+        /// `(1, 1, 1)` with one unit step along each axis in that order. The four
+        /// corners on each path form one of the six Freudenthal–Kuhn tetrahedra
+        /// (REFERENCES.md [11, 12]). Identifying opposite faces by translation
+        /// maps all eight cube corners to one vertex in the quotient.
+        pub(crate) fn periodic_one_vertex_t3_for_test() -> (Self, VertexKey) {
+            let mut tds = Self::empty();
+            let vertex_key = tds
+                .insert_vertex_with_mapping(vertex!([0.0, 0.0, 0.0]).expect("finite origin"))
+                .expect("fresh fixture vertex");
+            for [a, b, c] in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut offsets = vec![[0; 3]];
+                let mut offset = [0; 3];
+                for axis in [a, b, c] {
+                    offset[axis] = 1;
+                    offsets.push(offset);
+                }
+                tds.insert_simplex_with_mapping(
+                    Simplex::try_new_periodic(vec![vertex_key; 4], offsets)
+                        .expect("four distinct lifted vertices"),
+                )
+                .expect("distinct quotient tetrahedron");
+            }
+            tds.assign_neighbors().expect("paired lifted facets");
+            tds.assign_incident_simplices()
+                .expect("complete fixture incidence");
+            tds.normalize_coherent_orientation()
+                .expect("orientable cube quotient");
+            tds.validate().expect("valid one-vertex quotient TDS");
+            (tds, vertex_key)
         }
     }
 

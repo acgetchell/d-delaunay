@@ -42,7 +42,7 @@ use crate::geometry::algorithms::convex_hull::{
     ConvexHull, ConvexHullConstructionError, ConvexHullQueryError,
 };
 use crate::geometry::kernel::{AdaptiveKernel, ExactPredicates};
-use crate::geometry::predicates::{Orientation, simplex_orientation};
+use crate::geometry::predicates::{Orientation, simplex_orientation, spherical_cap_orientation};
 use crate::geometry::traits::coordinate::{CoordinateConversionError, CoordinateValidationError};
 use crate::geometry::util::safe_usize_to_scalar;
 use crate::tds::{
@@ -1045,13 +1045,68 @@ impl<const D: usize> SphericalDelaunayTriangulation<D> {
             simplex_points.push(self.ambient_point::<A>(point_index)?);
         }
         simplex_points.push(extra_point);
-        simplex_orientation::<A>(&simplex_points).map_err(|source| {
-            SphericalDelaunayValidationError::SimplexOrientation {
+        let side = if extra_point_index.is_some() {
+            spherical_cap_orientation(&simplex_points)
+        } else {
+            // With the origin as last row, positive radial scaling preserves sign.
+            simplex_orientation(&simplex_points)
+        };
+        side.map_err(
+            |source| SphericalDelaunayValidationError::SimplexOrientation {
                 simplex_index,
                 point_index: extra_point_index,
                 source,
+            },
+        )
+    }
+
+    /// Rebuild a rounded hull whose support certificate failed. The violating
+    /// point and facet form an affinely independent seed on the unit sphere.
+    /// Each facet retains a strict interior-side witness. Coning the horizon
+    /// of the visible facets preserves the other supporting faces, including
+    /// any coplanar triangulation already present.
+    fn direction_hull<const A: usize>(
+        &self,
+        seed: &[usize],
+    ) -> Result<Vec<SphericalSimplex<D>>, SphericalDelaunayValidationError> {
+        let mut facets = Vec::with_capacity(seed.len());
+        for (i, &witness) in seed.iter().enumerate() {
+            let mut vertices = seed.to_vec();
+            vertices.remove(i);
+            facets.push((SphericalSimplex { vertices }, witness));
+        }
+        for point in (0..self.points.len()).filter(|i| !seed.contains(i)) {
+            let mut horizon = std::collections::BTreeMap::new();
+            let mut retained = Vec::with_capacity(facets.len());
+            for (index, (facet, witness)) in facets.into_iter().enumerate() {
+                let side = |i| {
+                    self.simplex_orientation_with_point(
+                        index,
+                        &facet,
+                        self.ambient_point::<A>(i)?,
+                        Some(i),
+                    )
+                };
+                let query = side(point)?;
+                if query == Orientation::DEGENERATE || query == side(witness)? {
+                    retained.push((facet, witness));
+                    continue;
+                }
+                for (i, &opposite) in facet.vertex_indices().iter().enumerate() {
+                    // A second visible incident facet cancels an interior ridge.
+                    let ridge = facet.facet_key_omitting(i);
+                    if horizon.remove(&ridge).is_none() {
+                        horizon.insert(ridge, opposite);
+                    }
+                }
             }
-        })
+            for (mut vertices, witness) in horizon {
+                vertices.push(point);
+                retained.push((SphericalSimplex { vertices }, witness));
+            }
+            facets = retained;
+        }
+        Ok(facets.into_iter().map(|(facet, _)| facet).collect())
     }
 }
 
@@ -1387,27 +1442,61 @@ impl<const D: usize> SphericalDelaunayBuilder<D> {
             return Err(SphericalDelaunayConstructionError::EmptyHull);
         }
 
-        let spherical = SphericalDelaunayTriangulation {
+        Self::certify_ambient_hull::<A>(SphericalDelaunayTriangulation {
             points: self.points,
             simplices,
             radius: self.radius,
             construction_provenance: SphericalConstructionProvenance::AmbientConvexHullBoundary,
+        })
+    }
+
+    /// Certify the candidate facets and rebuild from directions if rounding
+    /// changed the hull. Every rebuilt mesh must pass all five levels.
+    fn certify_ambient_hull<const A: usize>(
+        mut spherical: SphericalDelaunayTriangulation<D>,
+    ) -> Result<SphericalDelaunayTriangulation<D>, SphericalDelaunayConstructionError> {
+        let topology_error = |source| SphericalDelaunayConstructionError::TopologyValidation {
+            source: Box::new(source),
         };
-        spherical.validate_topology().map_err(|source| {
-            SphericalDelaunayConstructionError::TopologyValidation {
-                source: Box::new(source),
+        // Rounding can put an extreme direction strictly inside the ambient
+        // hull. Defer only this error while looking for a strict support
+        // violation. Without a witness, an unused vertex remains invalid.
+        let unused_vertex = match spherical.validate_topology() {
+            Ok(()) => {
+                spherical
+                    .validate_realization_with_ambient::<A>()
+                    .map_err(|source| {
+                        SphericalDelaunayConstructionError::RealizationValidation {
+                            source: Box::new(source),
+                        }
+                    })?;
+                None
             }
-        })?;
-        spherical.validate_realization().map_err(|source| {
-            SphericalDelaunayConstructionError::RealizationValidation {
-                source: Box::new(source),
+            Err(source @ SphericalDelaunayValidationError::UnusedVertex { .. }) => Some(source),
+            Err(source) => return Err(topology_error(source)),
+        };
+        let validation_error = |source| SphericalDelaunayConstructionError::DelaunayValidation {
+            source: Box::new(source),
+        };
+        match spherical.validate_delaunay_with_ambient::<A>() {
+            Err(SphericalDelaunayValidationError::NonSupportingSimplex {
+                mut simplex_vertices,
+                point_index,
+                ..
+            }) => {
+                simplex_vertices.push(point_index);
+                spherical.simplices = spherical
+                    .direction_hull::<A>(&simplex_vertices)
+                    .map_err(validation_error)?;
+                spherical.validate().map_err(validation_error)?;
             }
-        })?;
-        spherical.validate_delaunay().map_err(|source| {
-            SphericalDelaunayConstructionError::DelaunayValidation {
-                source: Box::new(source),
+            Ok(()) => {
+                if let Some(source) = unused_vertex {
+                    return Err(topology_error(source));
+                }
             }
-        })?;
+            Err(source) => return Err(validation_error(source)),
+        }
         Ok(spherical)
     }
 
@@ -2308,6 +2397,112 @@ mod tests {
                 dimension: 4,
                 tracking_issue: SPHERICAL_ROADMAP_ISSUE,
             })
+        );
+    }
+
+    #[test]
+    fn certified_geometry_s2_empty_cap_uses_unit_directions() {
+        let a = 2.0_f64.powi(-27);
+        let b = 2.0_f64.powi(-25);
+        let d = 2.0_f64.powi(-30);
+        let inputs = [
+            [a, 0.0, 1.0],
+            [-a, 0.0, 1.0],
+            [0.0, b, 1.0],
+            [0.0, -d, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        // For h(t) = sqrt(1+t²), C is inside the cap through A, B and D iff
+        // (b/d)(h(a)-h(d)) > h(b)-h(a). Rationalize both differences
+        // so that no subtraction of nearly equal square roots is needed.
+        let h = |t: f64| t.hypot(1.0);
+        let square = |x: f64| x * x;
+        assert!(
+            (b / d) * (square(a) - square(d)) / (h(a) + h(d))
+                > (square(b) - square(a)) / (h(b) + h(a))
+        );
+        let built = SphericalDelaunayBuilder::<2>::try_new(inputs)
+            .unwrap()
+            .build()
+            .expect("the five distinct directions enclose the center");
+        built.validate().unwrap();
+        let mut faces: Vec<_> = built
+            .simplices()
+            .iter()
+            .map(|face| {
+                let mut indices = face.vertex_indices().to_vec();
+                indices.sort_unstable();
+                indices
+            })
+            .collect();
+        faces.sort_unstable();
+        assert_eq!(
+            faces,
+            [
+                [0, 2, 3],
+                [0, 2, 4],
+                [0, 3, 4],
+                [1, 2, 3],
+                [1, 2, 4],
+                [1, 3, 4]
+            ]
+        );
+    }
+
+    #[test]
+    fn s2_builder_recovers_direction_omitted_by_rounded_hull() {
+        let a = 1.0 - 2.0_f64.powi(-28);
+        let b = 2.0_f64.powi(-30);
+        // The first four directions form a small ring around direction 4.
+        // All six are extreme on the sphere, even if the ambient hull loses 4.
+        let directions = [
+            [1.0, a, b],
+            [1.0, a, -b],
+            [a, 1.0, b],
+            [a, 1.0, -b],
+            [1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0],
+        ];
+        let built = SphericalDelaunayBuilder::<2>::try_new(directions)
+            .unwrap()
+            .build()
+            .expect("six distinct directions enclosing the center");
+        assert_eq!(built.number_of_vertices(), directions.len());
+        assert_eq!(built.simplices().len(), 8);
+        built.validate().unwrap();
+    }
+
+    #[test]
+    fn level5_rejects_rounded_hull_with_nonempty_direction_cap() {
+        let a = 2.0_f64.powi(-27);
+        let points = [
+            [a, 0., 1.],
+            [-a, 0., 1.],
+            [0., 2.0_f64.powi(-25), 1.],
+            [0., -2.0_f64.powi(-30), 1.],
+            [0., 0., -1.],
+        ]
+        .map(|p| SphericalPoint::<2>::try_new(p).unwrap())
+        .to_vec();
+        let mesh = SphericalDelaunayTriangulation {
+            points,
+            simplices: [
+                [0, 1, 3],
+                [0, 1, 2],
+                [0, 2, 4],
+                [0, 3, 4],
+                [1, 2, 4],
+                [1, 3, 4],
+            ]
+            .map(|face| spherical_triangle(face, 5))
+            .to_vec(),
+            radius: 1.0,
+            construction_provenance: SphericalConstructionProvenance::Unproven,
+        };
+        mesh.validate_realization().unwrap();
+        assert_matches!(
+            mesh.validate_delaunay(),
+            Err(SphericalDelaunayValidationError::NonSupportingSimplex { point_index: 2, .. })
         );
     }
 

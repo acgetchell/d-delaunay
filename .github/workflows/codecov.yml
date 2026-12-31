@@ -117,7 +117,7 @@ jobs:
           echo "::endgroup::"
         env:
           RUST_BACKTRACE: 1
-          DELAUNAY_PROPTEST_COVERAGE_LOGS: 1
+          RUST_LOG: warn,delaunay::proptest::coverage=info
 
       - name: Upload coverage to Codecov
         if: ${{ success() && hashFiles('coverage/cobertura.xml') != '' }}

@@ -34,11 +34,13 @@ use crate::core::vertex::Vertex;
 use crate::geometry::kernel::Kernel;
 use crate::geometry::matrix::{ExactF64Conversion, LaError};
 use crate::geometry::point::Point;
+use crate::geometry::predicates::exact_periodic_image;
 use crate::geometry::traits::coordinate::{
     CoordinateConversionError, CoordinateConversionValue, CoordinateValidationError,
 };
 use crate::topology::manifold::{ManifoldError, boundary_facet_handles_from_index};
 use crate::topology::ridge::{RidgeCandidate, RidgeCandidateError, RidgeQuery, RidgeView};
+use crate::topology::spaces::toroidal::{LiftedVertexBuffer, lifted_vertex_id};
 use crate::topology::traits::{
     GlobalTopologyModelError, global_topology_model::GlobalTopologyModel,
 };
@@ -262,6 +264,7 @@ impl<'tri, K, U, V, const D: usize> ConflictRegion<'tri, K, U, V, D> {
     where
         K: Kernel<D, Scalar = f64>,
     {
+        const SAMPLE_LIMIT: usize = 16;
         let visited: FastHashSet<_> = traverse_conflicts(
             &self.triangulation.tds,
             &self.triangulation.kernel,
@@ -270,10 +273,38 @@ impl<'tri, K, U, V, const D: usize> ConflictRegion<'tri, K, U, V, D> {
         )?
         .into_iter()
         .collect();
-        Ok(self
-            .simplices()
-            .filter(|simplex| !visited.contains(&simplex.key()))
-            .count())
+        let mut missed = 0_usize;
+        for view in self.simplices() {
+            if visited.contains(&view.key()) {
+                continue;
+            }
+            missed += 1;
+            if missed <= SAMPLE_LIMIT
+                && tracing::event_enabled!(
+                    target: "delaunay::verify::conflict", tracing::Level::TRACE,
+                    message, simplex_key, vertex_keys, neighbor_in_bfs, reachable
+                )
+            {
+                let simplex = view.simplex();
+                let neighbor_in_bfs = simplex
+                    .neighbor_keys()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|key| visited.contains(key))
+                    .count();
+                tracing::trace!(target: "delaunay::verify::conflict",
+                    simplex_key = ?view.key(), vertex_keys = ?simplex.vertices(),
+                    neighbor_in_bfs, reachable = neighbor_in_bfs > 0,
+                    "conflict outside the seeded traversal");
+            }
+        }
+        tracing::trace!(target: "delaunay::verify::conflict",
+            bfs_conflict = visited.len(), brute_force_conflict = self.len(),
+            missed, omitted = missed.saturating_sub(SAMPLE_LIMIT),
+            start_simplex = ?self.start_simplex, query_point = ?self.point,
+            "conflict comparison complete");
+        Ok(missed)
     }
 }
 
@@ -392,6 +423,14 @@ pub enum SimplexBarycenterError {
         /// Vertex in the selected chart.
         vertex_key: VertexKey,
         /// Coordinate within the vertex.
+        axis: usize,
+    },
+    /// A periodic chart contained a non-finite period.
+    #[error("non-finite period on axis {axis} for simplex {simplex_key:?}")]
+    NonFinitePeriod {
+        /// Simplex being averaged.
+        simplex_key: SimplexKey,
+        /// Axis with the invalid period.
         axis: usize,
     },
     /// The exact mean could not be rounded to a finite chart coordinate.
@@ -596,6 +635,17 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                     vertex_key,
                     source,
                 })?;
+            if let Some(domain) = model.periodic_domain() {
+                let exact = exact_periodic_image(
+                    vertex.point().coords(),
+                    domain.periods(),
+                    periodic_offset.unwrap_or([0; D]).map(i64::from),
+                );
+                for (sum, coordinate) in sums.iter_mut().zip(exact) {
+                    *sum += coordinate;
+                }
+                continue;
+            }
             for axis in 0..D {
                 sums[axis] += BigRational::from_float(lifted[axis])
                     .ok_or(SimplexBarycenterError::NonFiniteLift { vertex_key, axis })?;
@@ -604,13 +654,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 
         let mut barycenter = [0.0_f64; D];
         for (axis, sum) in sums.into_iter().enumerate() {
-            barycenter[axis] = (sum / &divisor).to_rounded_f64().map_err(|source| {
-                SimplexBarycenterError::MeanConversion {
-                    simplex_key,
-                    axis,
-                    source,
-                }
-            })?;
+            let mut mean = sum / &divisor;
+            if let Some(domain) = model.periodic_domain() {
+                let period = BigRational::from_float(domain.periods()[axis])
+                    .ok_or(SimplexBarycenterError::NonFinitePeriod { simplex_key, axis })?;
+                mean -= (&mean / &period).floor() * period;
+            }
+            barycenter[axis] =
+                mean.to_rounded_f64()
+                    .map_err(|source| SimplexBarycenterError::MeanConversion {
+                        simplex_key,
+                        axis,
+                        source,
+                    })?;
         }
 
         model
@@ -1400,6 +1456,10 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     ///
     /// ## Allocation and iteration order
     ///
+    /// In periodic simplices the normalized relative images distinguish
+    /// parallel ridges and loops. Use [`RidgeCandidate::lifted_vertices`] to
+    /// inspect them. A bare-key query can still span multiple images.
+    ///
     /// This method streams ridge candidates while maintaining an internal
     /// deduplication set for ridges shared by multiple simplices. The iteration
     /// order follows the current simplex storage order and is not stable across
@@ -1442,19 +1502,22 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// ```
     pub fn ridges(&self) -> impl Iterator<Item = Result<RidgeCandidate<D>, QueryError>> + '_ {
         let simplex_cap = self.tds.number_of_simplices();
+        let periodic = self.global_topology().is_toroidal();
         let ridges_per_simplex = (D + 1).saturating_mul(D) / 2;
         let mut seen = fast_hash_set_with_capacity(simplex_cap.saturating_mul(ridges_per_simplex));
 
         self.tds
             .simplices()
             .filter(move |_| D >= 2)
-            .flat_map(|(simplex_key, simplex)| {
+            .flat_map(move |(simplex_key, simplex)| {
                 let vertices = simplex.vertices();
                 (0..vertices.len()).flat_map(move |omit_a| {
                     ((omit_a + 1)..vertices.len()).map(move |omit_b| {
                         ridge_candidate_from_simplex_vertices::<D>(
                             simplex_key,
                             vertices,
+                            simplex.periodic_vertex_offsets(),
+                            periodic,
                             omit_a,
                             omit_b,
                         )
@@ -1769,7 +1832,10 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + '_ {
+    ///
+    /// The owned keys describe the topology at collection time. Payload changes
+    /// do not invalidate them. Resolve them again after topology changes.
+    pub fn edges(&self) -> impl Iterator<Item = EdgeKey<D>> + use<K, U, V, D> {
         self.collect_edges().into_iter()
     }
 
@@ -2101,7 +2167,13 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     /// Returns an iterator over all unique edges incident to a vertex.
     ///
     /// If `v` is not present in this triangulation, the iterator is empty.
-    pub fn incident_edges(&self, v: VertexKey) -> impl Iterator<Item = EdgeKey<D>> + '_ {
+    ///
+    /// The owned keys describe the topology at collection time. Payload changes
+    /// do not invalidate them. Resolve them again after topology changes.
+    pub fn incident_edges(
+        &self,
+        v: VertexKey,
+    ) -> impl Iterator<Item = EdgeKey<D>> + use<K, U, V, D> {
         self.collect_incident_edges(v).into_iter()
     }
 
@@ -2351,9 +2423,39 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 fn ridge_candidate_from_simplex_vertices<const D: usize>(
     simplex_key: SimplexKey,
     vertices: &[VertexKey],
+    offsets: Option<&[[i8; D]]>,
+    periodic: bool,
     omit_a: usize,
     omit_b: usize,
 ) -> Result<RidgeCandidate<D>, QueryError> {
+    if periodic || offsets.is_some() {
+        if let Some(offsets) = offsets
+            && offsets.len() != vertices.len()
+        {
+            return Err(QueryError::InvalidRidgeCandidate {
+                simplex_key,
+                source: RidgeCandidateError::OffsetCount {
+                    vertices: vertices.len(),
+                    offsets: offsets.len(),
+                },
+            });
+        }
+        let images: LiftedVertexBuffer = vertices
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != omit_a && *index != omit_b)
+            .map(|(i, &key)| {
+                let offset = offsets.map_or([0; D], |values| values[i]);
+                lifted_vertex_id(key, offset.into_iter().map(i16::from))
+            })
+            .collect();
+        return RidgeCandidate::try_from_images(&images).map_err(|source| {
+            QueryError::InvalidRidgeCandidate {
+                simplex_key,
+                source,
+            }
+        });
+    }
     let mut ridge_vertices = VertexKeyBuffer::with_capacity(D.saturating_sub(1));
     for (index, &vertex_key) in vertices.iter().enumerate() {
         if index != omit_a && index != omit_b {
@@ -2506,10 +2608,12 @@ impl<K, U, V> Triangulation<K, U, V, 2> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// The returned handles are owned snapshots of the original topology.
     pub fn try_incident_facets_to_edge_2d(
         &self,
         edge: EdgeKey<2>,
-    ) -> Result<impl Iterator<Item = FacetHandle>, EdgeKeyError> {
+    ) -> Result<impl Iterator<Item = FacetHandle> + use<K, U, V>, EdgeKeyError> {
         let edge_view = edge.view(&self.tds)?;
         Ok(Self::collect_incident_facets_to_edge_2d(&edge_view).into_iter())
     }
@@ -2664,6 +2768,42 @@ mod tests {
     }
 
     #[test]
+    fn periodic_ridge_rejects_missing_offsets_and_repeated_images() {
+        let (tds, key) = Tds::periodic_one_vertex_t3_for_test();
+        let simplex = tds.simplex_keys().next().unwrap();
+        let query = |offsets: &[[i8; 3]]| {
+            ridge_candidate_from_simplex_vertices(simplex, &[key; 4], Some(offsets), true, 2, 3)
+        };
+        assert_matches!(
+            query(&[[0; 3]; 3]),
+            Err(QueryError::InvalidRidgeCandidate {
+                simplex_key, source: RidgeCandidateError::OffsetCount { vertices: 4, offsets: 3 }
+            }) if simplex_key == simplex
+        );
+        assert_matches!(
+            query(&[[0; 3]; 4]),
+            Err(QueryError::InvalidRidgeCandidate {
+                simplex_key, source: RidgeCandidateError::DuplicateVertex { vertex_key }
+            }) if simplex_key == simplex && vertex_key == key
+        );
+    }
+
+    #[test]
+    fn one_vertex_t3_distinguishes_all_seven_lifted_ridges() {
+        let (tds, vertex_key) = Tds::periodic_one_vertex_t3_for_test();
+        // All seven edge directions share the same two bare endpoint keys.
+        let tri = Triangulation::new_with_tds(FastKernel::<f64>::new(), tds);
+        let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ridges.len(), 7);
+        for ridge in ridges {
+            assert_eq!(ridge.as_slice(), &[vertex_key; 2]);
+            let images = ridge.lifted_vertices().unwrap();
+            assert_ne!(images[0], images[1]);
+            assert_eq!(tri.ridge_query(&ridge).unwrap().links().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn periodic_grid_diagonal_flip_round_trip_preserves_lifted_edges() {
         for shift in [0, i8::MIN] {
             check_periodic_grid_round_trip(shift);
@@ -2743,6 +2883,9 @@ mod tests {
             .unwrap();
         tri.validate_realization().unwrap();
         let edges: HashSet<_> = tri.edges().collect();
+        let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ridges.len(), 6);
+        assert!(ridges.iter().all(|ridge| ridge.lifted_vertices().is_some()));
         // The 2-by-3 grid has six horizontal, six vertical and six diagonal
         // quotient edges. Bare endpoint pairs collapse parallel seam edges.
         assert_eq!(edges.len(), 18);
@@ -2812,7 +2955,14 @@ mod tests {
         let start = tri.simplices().next().unwrap().0;
         let query = Point::try_new([0.25, 0.25]).unwrap();
         let region = tri.find_conflict_region(&query, start).unwrap();
-        assert_eq!(region.number_of_missed_simplices().unwrap(), 1);
+        let (count, output) = crate::tests::capture_trace(
+            "delaunay::verify::conflict",
+            tracing::Level::TRACE,
+            || region.number_of_missed_simplices().unwrap(),
+        );
+        assert_eq!(count, 1);
+        assert!(output.contains("reachable=false"), "{output}");
+        assert!(output.contains("omitted=0"), "{output}");
     }
 
     #[test]
@@ -2880,7 +3030,8 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         tds.simplex_mut(simplex_key)
             .unwrap()
@@ -3099,7 +3250,7 @@ mod tests {
                     };
 
                     let tds =
-                        Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                        crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                             .unwrap();
                     let tri = Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(
                         FastKernel::new(),
@@ -3181,7 +3332,8 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                .unwrap();
         let (simplex_key, _) = tds.simplices().next().unwrap();
         let first_vertex = tds.simplex(simplex_key).unwrap().vertices()[0];
 
@@ -3716,8 +3868,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -3754,8 +3906,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let vertex_key = tri.tds.vertex_keys().next().unwrap();
@@ -3778,8 +3930,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
@@ -3815,8 +3967,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
@@ -3839,8 +3991,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();

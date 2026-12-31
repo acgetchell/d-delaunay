@@ -300,8 +300,16 @@ fn benchmark_circumcenter_solve_paths(c: &mut Criterion) {
 
     // Validate both fixtures before timing. A successful `circumcenter` call
     // returns a finite-by-construction `Point`.
-    let _regular_center = circumcenter(&regular).or_abort();
-    let _fallback_center = circumcenter(&near_singular).or_abort();
+    let h = near_singular[3].coords()[2];
+    for (simplex, z) in [(&regular, 0.5), (&near_singular, h / 2.0 - 0.25 / h)] {
+        let center = circumcenter(simplex).or_abort();
+        for (&actual, expected) in center.coords().iter().zip([0.5, 0.5, z]) {
+            assert!(
+                (actual - expected).abs() <= 16.0 * f64::EPSILON * expected.abs().max(1.0),
+                "circumcenter preflight failed for {simplex:?}: {center:?}"
+            );
+        }
+    }
 
     let mut group = c.benchmark_group("circumcenter/solve_path");
     group.bench_function("regular_lu_3d", |b| {

@@ -67,11 +67,11 @@
 //! DELAUNAY_LARGE_DEBUG_DEBUG_MODE=cadenced \
 //! # Deterministically shuffle insertion order (incremental mode only)
 //! DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED=123 \
-//! # Print progress every N insertions (incremental mode, or batch fallback)
+//! # Sample progress every N insertions in either construction mode
 //! DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY=1000 \
 //! # (Optional) validate topology every N insertions once simplices exist (incremental mode only; can be expensive)
 //! DELAUNAY_LARGE_DEBUG_VALIDATE_EVERY=2000 \
-//! # Maximum skipped-vertex percentage before the run fails (default: 5.0)
+//! # Maximum skipped-vertex percentage before the run fails (default: 0.0)
 //! DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT=5.0 \
 //! # Final validation scope: "full" (default), "realization" (Level 4 only), or "construction"
 //! DELAUNAY_LARGE_DEBUG_VALIDATION=realization \
@@ -85,28 +85,17 @@
 //! # Published incremental Delaunay insertion always preserves Level 5.
 //! DELAUNAY_LARGE_DEBUG_REPAIR_EVERY=1 \
 //! # Optional: trace cadenced local-repair seed counts, flips, queues, and elapsed time
-//! DELAUNAY_BATCH_REPAIR_TRACE=1 \
+//! RUST_LOG=warn,delaunay::repair::batch=debug,delaunay::bulk_progress=debug \
 //! # Wall-clock cap before abort, plus up to 100 ms for diagnostics (0 = no cap; default: 600)
 //! DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS=600 \
-//! # Optional: emit periodic batch-construction summaries for new()/Hilbert runs.
-//! # This is the canonical batch progress knob and takes precedence over
-//! # DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY.
-//! DELAUNAY_BULK_PROGRESS_EVERY=100 \
-//! # Optional: dump the first cavity reduction chain once per run
-//! DELAUNAY_DEBUG_CAVITY_REDUCTION_ONCE=1 \
-//! # Optional: trace retryable conflict-region skips with attempt/rollback details
-//! DELAUNAY_DEBUG_RETRYABLE_SKIP=1 \
-//! # Optional: dump the first detected ridge-fan cavity snapshot once per run
-//! DELAUNAY_DEBUG_RIDGE_FAN_ONCE=1 \
-//! # Optional: dump the first unresolved repair postcondition facet once per run
-//! DELAUNAY_REPAIR_DEBUG_POSTCONDITION_FACET=1 \
-//! # Optional: only emit ridge repair debug when multiplicity is at least N
-//! DELAUNAY_REPAIR_DEBUG_RIDGE_MIN_MULTIPLICITY=4 \
+//! # For a reduction chain and ridge fan dump, use this filter instead
+//! # RUST_LOG=delaunay::cavity_reduction=trace,delaunay::ridge_fan_dump=trace
 //! cargo test --release --features slow-tests --test large_scale_debug debug_large_scale_4d -- --nocapture
 //! ```
 
 #![forbid(unsafe_code)]
 
+use delaunay::diagnostics::TraceOptions;
 use delaunay::prelude::construction::{
     ConstructionOptions, ConstructionStatistics, DelaunayIncrementalBuilder,
     DelaunayIncrementalBuilderError, DelaunayRepairPolicy, DelaunayTriangulation,
@@ -140,10 +129,7 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::panic;
 use std::process;
-use std::sync::{
-    Once,
-    mpsc::{self, RecvTimeoutError, SyncSender},
-};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -437,12 +423,6 @@ fn env_usize(name: &str) -> Option<usize> {
     })
 }
 
-fn bulk_progress_every_from_env() -> Option<usize> {
-    env_usize("DELAUNAY_BULK_PROGRESS_EVERY")
-        .or_else(|| env_usize("DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY"))
-        .filter(|every| *every > 0)
-}
-
 fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|v| {
         let v = v.trim();
@@ -450,39 +430,20 @@ fn env_flag(name: &str) -> bool {
     })
 }
 
-fn init_tracing() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        // Debug-level tracing is needed to surface the release-visible diagnostic hooks
-        // (retryable-skip, cavity-reduction, ridge/postcondition repair debug,
-        // bulk-progress, bulk-retry) emitted through `tracing::debug!` inside the library.
-        let debug_env_vars = [
-            "DELAUNAY_INSERT_TRACE",
-            "DELAUNAY_DEBUG_RETRYABLE_SKIP",
-            "DELAUNAY_DEBUG_CAVITY_REDUCTION_ONCE",
-            "DELAUNAY_DEBUG_RIDGE_FAN_ONCE",
-            "DELAUNAY_REPAIR_DEBUG_POSTCONDITION_FACET",
-            "DELAUNAY_REPAIR_DEBUG_RIDGE_MIN_MULTIPLICITY",
-            "DELAUNAY_BULK_PROGRESS_EVERY",
-            "DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY",
-            "DELAUNAY_BATCH_REPAIR_TRACE",
-            "DELAUNAY_DEBUG_SHUFFLE",
-        ];
-        let default_filter = if debug_env_vars
-            .iter()
-            .any(|name| env::var_os(name).is_some())
-        {
-            "debug"
-        } else {
-            "warn"
-        };
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
+/// The harness owns filtering and gives each run fresh diagnostic budgets.
+fn trace_case<R>(operation: impl FnOnce(usize) -> R) -> R {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("warn,delaunay::bulk_progress=debug")
     });
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_test_writer()
+        .finish();
+    let mut options = TraceOptions::default();
+    options.bulk_progress_every = env_usize("DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY").unwrap_or(1000);
+    tracing::subscriber::with_default(subscriber, || {
+        options.scope(|| operation(options.bulk_progress_every))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,9 +560,23 @@ impl PointDistribution {
     }
 }
 
+const DEFAULT_MAX_SKIP_PCT: f64 = 0.0;
+
+fn skip_budget_exceeded(skipped: usize, total: usize, allow_skips: bool, max_pct: f64) -> bool {
+    !allow_skips && skip_percentage(skipped, total) > max_pct
+}
+
+#[test]
+fn acceptance_requires_all_vertices_unless_overridden() {
+    assert!(!skip_budget_exceeded(0, 100, false, DEFAULT_MAX_SKIP_PCT));
+    assert!(skip_budget_exceeded(1, 100, false, DEFAULT_MAX_SKIP_PCT));
+    assert!(!skip_budget_exceeded(1, 100, false, 1.0));
+    assert!(!skip_budget_exceeded(1, 100, true, DEFAULT_MAX_SKIP_PCT));
+}
+
 /// Reads the skipped-vertex percentage budget for large-scale debug runs.
 fn max_skip_pct_from_env() -> f64 {
-    let max_skip_pct = env_f64("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT").unwrap_or(5.0);
+    let max_skip_pct = env_f64("DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT").unwrap_or(DEFAULT_MAX_SKIP_PCT);
     assert!(
         max_skip_pct.is_finite() && max_skip_pct >= 0.0,
         "invalid DELAUNAY_LARGE_DEBUG_MAX_SKIP_PCT={max_skip_pct:?} (expected finite non-negative percentage)"
@@ -1312,12 +1287,14 @@ fn print_insertion_summary<const D: usize>(
     clippy::too_many_lines,
     reason = "Intentional debug harness; kept as a single flow for manual inspection"
 )]
-fn debug_large_case<const D: usize>(dimension_name: &str, default_n_points: usize) -> DebugOutcome
+fn debug_large_case<const D: usize>(
+    dimension_name: &str,
+    default_n_points: usize,
+    progress_every: usize,
+) -> DebugOutcome
 where
     RobustKernel<f64>: ExactPredicates<D>,
 {
-    init_tracing();
-
     // Install a hard wall-clock cap so the harness doesn't hang indefinitely.
     // Override with DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS (0 = no cap).
     let max_runtime_secs = env_usize("DELAUNAY_LARGE_DEBUG_MAX_RUNTIME_SECS").unwrap_or(600);
@@ -1346,11 +1323,6 @@ where
     let validation_policy = validation_policy_for_debug_mode(debug_mode);
 
     let shuffle_seed = env_u64("DELAUNAY_LARGE_DEBUG_SHUFFLE_SEED");
-    let progress_every = env_usize("DELAUNAY_LARGE_DEBUG_PROGRESS_EVERY")
-        .unwrap_or(1000)
-        .max(1);
-    let bulk_progress_every = bulk_progress_every_from_env();
-
     let allow_skips = env_flag("DELAUNAY_LARGE_DEBUG_ALLOW_SKIPS");
     let max_skip_pct = max_skip_pct_from_env();
     let skip_final_repair = env_flag("DELAUNAY_LARGE_DEBUG_SKIP_FINAL_REPAIR");
@@ -1399,7 +1371,8 @@ where
     println!("  shuffle_seed:  {shuffle_seed:?}");
     match mode {
         ConstructionMode::New => {
-            let bulk_progress = bulk_progress_every
+            let bulk_progress = (progress_every > 0)
+                .then_some(progress_every)
                 .map_or_else(|| "disabled".to_owned(), |every| every.to_string());
             println!("  bulk_progress_every:{bulk_progress}");
             println!("  bulk_progress_scope: remaining vertices after initial simplex");
@@ -1597,7 +1570,7 @@ where
                     }
                 }
 
-                if (idx + 1) % progress_every == 0 {
+                if progress_every > 0 && (idx + 1) % progress_every == 0 {
                     let chunk_elapsed = t_last_progress.elapsed();
                     let progress_f64: f64 =
                         safe_usize_to_scalar(progress_every).unwrap_or(f64::NAN);
@@ -1644,7 +1617,9 @@ where
     };
 
     // Infer skipped count from the resulting triangulation size.
-    let skipped_total = n_points.saturating_sub(dt.number_of_vertices());
+    let skipped_total = n_points
+        .checked_sub(dt.number_of_vertices())
+        .expect("the triangulation cannot contain more vertices than requested");
 
     println!(
         "Triangulation size: vertices={} (skipped={skipped_total}) simplices={} dim={}",
@@ -1654,7 +1629,7 @@ where
     );
 
     let skipped_pct = skip_percentage(skipped_total, n_points);
-    if !allow_skips && skipped_pct > max_skip_pct {
+    if skip_budget_exceeded(skipped_total, n_points, allow_skips, max_skip_pct) {
         let outcome = DebugOutcome::SkippedVertices {
             skipped: skipped_total,
             total: n_points,
@@ -2082,6 +2057,11 @@ fn regression_issue_228_3d_1000_flip_repair_convergence() {
         dt.as_triangulation().validate().is_ok(),
         "Topology validation (L1-L3) must pass (#228 regression, seed=0x{seed:X})"
     );
+    dt.as_triangulation()
+        .validate_realization()
+        .unwrap_or_else(|error| {
+            panic!("#228 Level 4 realization failed at seed {seed:X}: {error:?}")
+        });
     assert!(
         dt.verify_via_flip_predicates().is_ok(),
         "Delaunay property must hold (#228 regression, seed=0x{seed:X})"
@@ -2131,6 +2111,11 @@ fn regression_issue_230_4d_100_orientation() {
         dt.as_triangulation().validate().is_ok(),
         "Topology validation (L1-L3) must pass (#230 regression, seed=0x{seed:X})"
     );
+    dt.as_triangulation()
+        .validate_realization()
+        .unwrap_or_else(|error| {
+            panic!("#230 Level 4 realization failed at seed {seed:X}: {error:?}")
+        });
 }
 
 macro_rules! gen_debug_large_scale_tests {
@@ -2139,7 +2124,7 @@ macro_rules! gen_debug_large_scale_tests {
             #[test]
             #[cfg(feature = "slow-tests")]
             fn $name() {
-                let outcome = debug_large_case::<$dim>($label, $count);
+                let outcome = trace_case(|interval| debug_large_case::<$dim>($label, $count, interval));
                 assert_matches!(outcome, DebugOutcome::Success, "{outcome}");
             }
         )*

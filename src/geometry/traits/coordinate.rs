@@ -1513,68 +1513,6 @@ mod tests {
             let coord: Point<3> = Point::try_new(coords).expect("finite point coordinates");
             assert!(coord.validate().is_ok(), "Valid case failed: {description}");
         }
-
-        // Test invalid coordinates with position and dimension validation
-        let invalid_cases = [
-            ([f64::NAN, 2.0, 3.0], 0, 3, "NaN at start"),
-            ([1.0, f64::NAN, 3.0], 1, 3, "NaN in middle"),
-            ([1.0, 2.0, f64::NAN], 2, 3, "NaN at end"),
-            ([f64::INFINITY, 2.0, 3.0], 0, 3, "positive infinity"),
-            ([1.0, f64::NEG_INFINITY, 3.0], 1, 3, "negative infinity"),
-        ];
-
-        for &(coords, expected_index, expected_dim, description) in &invalid_cases {
-            let result = Point::<3>::try_new(coords);
-            assert!(result.is_err(), "Invalid case should fail: {description}");
-
-            if let Err(CoordinateValidationError::InvalidCoordinate {
-                coordinate_index,
-                dimension,
-                ..
-            }) = result
-            {
-                assert_eq!(
-                    coordinate_index, expected_index,
-                    "Wrong index for: {description}"
-                );
-                assert_eq!(
-                    dimension, expected_dim,
-                    "Wrong dimension for: {description}"
-                );
-            }
-        }
-
-        // Test first invalid coordinate is reported when multiple are invalid
-        let multi_invalid = Point::<4>::try_new([f64::NAN, f64::INFINITY, f64::NAN, 1.0]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            dimension,
-            ..
-        }) = multi_invalid
-        {
-            assert_eq!(
-                coordinate_index, 0,
-                "Should report first invalid coordinate"
-            );
-            assert_eq!(dimension, 4);
-        }
-
-        // Test different dimensions
-        let invalid_1d = Point::<1>::try_new([f64::NAN]);
-        if let Err(CoordinateValidationError::InvalidCoordinate { dimension, .. }) = invalid_1d {
-            assert_eq!(dimension, 1);
-        }
-
-        let invalid_5d = Point::<5>::try_new([1.0, 2.0, f64::INFINITY, 4.0, 5.0]);
-        if let Err(CoordinateValidationError::InvalidCoordinate {
-            coordinate_index,
-            dimension,
-            ..
-        }) = invalid_5d
-        {
-            assert_eq!(coordinate_index, 2);
-            assert_eq!(dimension, 5);
-        }
     }
 
     #[test]

@@ -69,12 +69,13 @@ impl<'tri, K, U, V, const D: usize> TriangulationRollbackTransaction<'tri, K, U,
     /// Restores the TDS, configuration, and provenance while keeping the
     /// transaction open for another attempt.
     pub(crate) fn restore(&mut self) {
-        self.inner.restore();
+        // Restore owner metadata before the journal can release user payloads.
         let owner = self.inner.owner_mut();
         owner.topology_construction_provenance = self.topology_construction_provenance_snapshot;
         owner.topology_guarantee = self.topology_guarantee_snapshot;
         owner.global_topology = self.global_topology_snapshot;
         owner.validation_policy = self.validation_policy_snapshot;
+        self.inner.restore();
     }
 
     /// Commits the mutation, preventing the drop guard from restoring the snapshot.

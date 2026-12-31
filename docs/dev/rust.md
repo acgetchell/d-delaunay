@@ -7,7 +7,8 @@ touching.
 Agents modifying Rust code must read the focused reference:
 
 - [`rust/reference.md`](rust/reference.md) - API, invariant, naming, error,
-  documentation, implementation, testing, performance, dependency, and lint
+  documentation, implementation, testing, [logging and diagnostics](rust/reference.md#logging-and-diagnostics),
+  performance, dependency, and lint
   conventions
 
 Keep this file as an index. Move detailed Rust policy into focused files under

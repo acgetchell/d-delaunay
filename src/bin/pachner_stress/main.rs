@@ -435,6 +435,9 @@ impl PachnerStressArtifacts {
     ) -> Result<Self, PachnerStressError> {
         let progress_csv = progress_csv.map(ArtifactPath::try_new).transpose()?;
         let summary_json = summary_json.map(ArtifactPath::try_new).transpose()?;
+        if let (Some(progress), None) = (&progress_csv, &summary_json) {
+            artifact_path_identity(progress.as_path())?;
+        }
         if let (Some(progress_csv), Some(summary_json)) = (&progress_csv, &summary_json)
             && artifact_paths_conflict(progress_csv, summary_json)?
         {
@@ -445,10 +448,17 @@ impl PachnerStressArtifacts {
         }
 
         if let Some(summary) = &summary_json {
-            // Resolve missing/.. before inspecting the leaf. Keep the final
-            // component intact so a symlink is still rejected as a destination.
-            summary.create_parent()?;
-            summary.json_destination_permissions()?;
+            // Resolve only the parent so a symlink at the leaf stays visible.
+            // Argument validation must not create a canceled directory.
+            let path = summary.as_path();
+            let parent = artifact_path_identity(path.parent().unwrap_or_else(|| Path::new(".")))?;
+            let resolved = parent.existing_prefix.join(parent.missing_suffix).join(
+                path.file_name()
+                    .ok_or_else(|| ArtifactOutputError::UnsupportedDestination {
+                        path: path.to_owned(),
+                    })?,
+            );
+            ArtifactPath::try_new(resolved)?.json_destination_permissions()?;
         }
         Ok(Self {
             progress_csv,
@@ -510,14 +520,26 @@ fn artifact_paths_conflict(
     }
     // create_dir_all must create even a missing component later canceled by
     // '..'. Never let it create a directory at the other output's path.
-    for (artifact, other) in [(first, &second_path), (second, &first_path)] {
+    for (artifact, other, target) in [
+        (first, &second_path, &second_identity),
+        (second, &first_path, &first_identity),
+    ] {
         for parent in artifact.as_path().ancestors().skip(1) {
             if parent.file_name().is_some() && parent.parent().is_some() {
                 let identity = artifact_path_identity(parent)?;
                 if identity
                     .existing_prefix
-                    .join(identity.missing_suffix)
+                    .join(&identity.missing_suffix)
                     .starts_with(other)
+                    || (!identity.missing_suffix.as_os_str().is_empty()
+                        && identity.missing_suffix.components().count()
+                            == target.missing_suffix.components().count()
+                        && existing_prefixes_match(&identity, target)?
+                        && probe_missing_artifact_collision(
+                            &identity.existing_prefix,
+                            &identity.missing_suffix,
+                            &target.missing_suffix,
+                        )?)
                 {
                     return Ok(true);
                 }
@@ -870,6 +892,14 @@ struct ProgressArtifact {
 impl PachnerStressReporter {
     /// Create the requested file sinks and emit a CSV header when needed.
     fn try_new(artifacts: &PachnerStressArtifacts) -> Result<Self, PachnerStressError> {
+        // Set up both destinations and recheck the summary before truncating a CSV.
+        if let Some(summary) = &artifacts.summary_json {
+            summary.create_parent()?;
+            if let Some(progress) = &artifacts.progress_csv {
+                progress.create_parent()?;
+            }
+            summary.json_destination_permissions()?;
+        }
         let progress = artifacts
             .progress_csv
             .as_ref()
@@ -2063,6 +2093,46 @@ mod tests {
     }
 
     #[test]
+    fn canceled_csv_parent_respects_filesystem_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("progress.csv");
+        fs::write(&csv, b"original").unwrap();
+        let case_insensitive = dir.path().join("PROGRESS.csv").exists();
+        for (name, conflict) in [("report", case_insensitive), ("Report", true)] {
+            let result = PachnerStressArtifacts::try_new(
+                Some(dir.path().join("Report/../progress.csv")),
+                Some(dir.path().join(name)),
+                false,
+            );
+            if conflict {
+                assert_matches!(
+                    result,
+                    Err(PachnerStressError::DuplicateArtifactPath { .. })
+                );
+            } else {
+                result.unwrap();
+            }
+            assert!(!dir.path().join("Report").exists());
+            assert_eq!(fs::read(&csv).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn rejected_summary_leaves_canceled_parents_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("existing-dir")).unwrap();
+        assert!(
+            PachnerStressArtifacts::try_new(
+                None,
+                Some(dir.path().join("absent/../existing-dir")),
+                false
+            )
+            .is_err()
+        );
+        assert!(!dir.path().join("absent").exists());
+    }
+
+    #[test]
     fn preflight_protects_existing_outputs_from_missing_parent_aliases() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("progress.csv");
@@ -2253,6 +2323,12 @@ mod tests {
         let expected_path = fs::canonicalize(&directory)
             .expect("scratch directory should resolve")
             .join("progress.csv");
+
+        assert!(matches!(
+            PachnerStressArtifacts::try_new(Some(alias.clone()), None, false),
+            Err(PachnerStressError::ArtifactResolveIdentity { .. })
+        ));
+        assert!(!direct.exists());
 
         for (progress_path, summary_path) in [
             (alias.clone(), direct.clone()),

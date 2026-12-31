@@ -156,14 +156,28 @@ def _tracked_figure_target_from_env[MissingTrackedTarget](
     return expected
 
 
+def validate_png(payload: bytes, path: Path) -> None:
+    """Check chunk integrity, the complete end marker and decodable pixels."""
+    from PIL import Image  # noqa: PLC0415 - only figure publication needs the notebook extra
+
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n") or not payload.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
+        raise ValueError(f"output is not a PNG file with a complete end marker: {path}")
+    try:
+        with Image.open(BytesIO(payload), formats=("PNG",)) as image:
+            image.verify()
+        # verify() checks the chunk checksums but skips pixel decompression.
+        with Image.open(BytesIO(payload), formats=("PNG",)) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, EOFError) as error:
+        raise ValueError(f"invalid PNG data in {path}") from error
+
+
 def publish_hero_png(path: Path, render: Callable[[BytesIO], None]) -> None:
     """Finish rendering in memory before replacing the last successful hero."""
     with BytesIO() as buffer:
         render(buffer)
         payload = buffer.getvalue()
-    if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
-        msg = "spherical hero renderer did not produce a PNG"
-        raise ValueError(msg)
+    validate_png(payload, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     replace_many({path: payload})
 
@@ -192,7 +206,8 @@ def delaunay_command_prefix(root: Path, *, require_built_binary: bool = False) -
         return [str(binary)]
 
     binary_name = "delaunay.exe" if os.name == "nt" else "delaunay"
-    local_binary = root / "target" / "perf" / binary_name
+    target_dir = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR") or "target"
+    local_binary = root / target_dir / "perf" / binary_name
     if local_binary.is_file():
         return [str(local_binary)]
     if require_built_binary:

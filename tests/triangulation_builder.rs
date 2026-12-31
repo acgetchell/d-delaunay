@@ -437,6 +437,22 @@ fn test_builder_toroidal_t3_compact_quotient_validates_topology_and_delaunay() {
         .build_with_kernel(&kernel)
         .expect("compact periodic T^3 quotient should succeed");
 
+    let tri = dt.as_triangulation();
+    let ridges = tri.ridges().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(ridges.len(), tri.edges().count());
+    // Seven sites have at most 28 unordered bare pairs, including
+    // loops. Distinct directions can require several images of a pair.
+    assert!(ridges.len() > vertices.len() * (vertices.len() + 1) / 2);
+    for ridge in ridges {
+        let images = ridge.lifted_vertices().expect("periodic ridge identities");
+        assert_ne!(images[0], images[1]);
+        assert_eq!(
+            [images[0].vertex_key(), images[1].vertex_key()],
+            ridge.as_slice()
+        );
+        assert_eq!(tri.ridge_query(&ridge).unwrap().links().unwrap().len(), 1);
+    }
+
     assert_eq!(dt.number_of_vertices(), vertices.len());
     assert!(dt.number_of_simplices() > 0);
     assert!(dt.global_topology().is_periodic());

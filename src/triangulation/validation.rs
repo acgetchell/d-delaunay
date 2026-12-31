@@ -116,8 +116,8 @@ use crate::core::collections::{
 };
 use crate::core::operations::{InsertionTelemetry, InsertionTelemetryMode, SuspicionFlags};
 use crate::core::tds::{
-    SimplexKey, Tds, TdsError, TdsInvariantKind, TdsInvariantViolation, TdsValidationReport,
-    TopologyOwnerId, VertexKey,
+    ReplacementConnectivity, ReplacementOperation, SimplexKey, Tds, TdsError, TdsInvariantKind,
+    TdsInvariantViolation, TdsValidationReport, TopologyOwnerId, VertexKey,
 };
 use crate::topology::characteristics::euler::{
     FVector, TopologyClassification, count_boundary_simplices, count_simplices,
@@ -2095,20 +2095,19 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         self.validate_topology_core_from_validated_facet_map(facet_to_simplices)
     }
 
-    /// Generate a comprehensive validation report for Levels 1–3.
+    /// Collect diagnostics across Levels 1–3 for debugging and repair.
     ///
-    /// This is intended for debugging, telemetry, tests, and repair planning
-    /// where you want to see all checkable violated invariants, not just the
-    /// first one.
-    ///
-    /// # Notes
-    /// - If UUID↔key mappings are inconsistent, this returns only mapping failures (other
-    ///   checks may produce misleading secondary errors).
-    /// - This report is **cumulative** across Levels 1–3.
+    /// If UUID-to-key mappings are inconsistent, the report retains the
+    /// diagnostics collected at Levels 1–2 and skips Level 3.
+    /// Otherwise, it combines those diagnostics with
+    /// [`topology_report`](Self::topology_report), which can report a
+    /// connectedness failure and at most one other topology failure.
+    /// Revalidate after each repair to uncover any remaining violations.
     ///
     /// # Errors
     ///
-    /// Returns `Err(TriangulationValidationReport)` containing all invariant violations.
+    /// Returns `Err(TriangulationValidationReport)` with the violations detected
+    /// before any early exit.
     ///
     /// # Examples
     ///
@@ -2238,6 +2237,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
     pub(crate) fn validate_connectedness(
         &self,
         new_simplices: &SimplexKeyBuffer,
+        operation: ReplacementOperation,
     ) -> Result<(), InsertionError> {
         let total_simplices = self.tds.number_of_simplices();
         if total_simplices == 0 {
@@ -2252,26 +2252,18 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             }
         }
 
-        if new_set.is_empty() {
-            return Err(InsertionError::TopologyValidation {
-                source:
-                TdsError::InconsistentDataStructure {
-                    message: "Disconnected triangulation detected after insertion: no surviving new simplices"
-                        .to_string(),
-                },
-             });
-        }
-
         let expected_new_simplices = new_set.len();
-
+        let disconnected = |reason, visited| InsertionError::TopologyValidation {
+            source: TdsError::DisconnectedReplacement {
+                operation,
+                reason,
+                visited,
+                surviving: expected_new_simplices,
+                total: total_simplices,
+            },
+        };
         let Some(&start) = new_set.iter().next() else {
-            return Err(InsertionError::TopologyValidation {
-                source: TdsError::InconsistentDataStructure {
-                    message:
-                        "new_set unexpectedly empty after non-empty check in validate_connectedness"
-                            .to_string(),
-                },
-            });
+            return Err(disconnected(ReplacementConnectivity::Empty, 0));
         };
 
         let mut touches_existing_simplices = false;
@@ -2300,25 +2292,14 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         );
 
         if visited.len() != expected_new_simplices {
-            return Err(InsertionError::TopologyValidation {
-                source: TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Disconnected triangulation detected after insertion: new-simplex subgraph visited {} of {} simplices",
-                        visited.len(),
-                        expected_new_simplices
-                    ),
-                },
-            });
+            return Err(disconnected(ReplacementConnectivity::Split, visited.len()));
         }
 
         if total_simplices > expected_new_simplices && !touches_existing_simplices {
-            return Err(InsertionError::TopologyValidation {
-                source: TdsError::InconsistentDataStructure {
-                    message: format!(
-                        "Disconnected triangulation detected after insertion: new-simplex component ({expected_new_simplices} simplices) is not connected to existing simplices (total_simplices={total_simplices})"
-                    ),
-                },
-            });
+            return Err(disconnected(
+                ReplacementConnectivity::Detached,
+                visited.len(),
+            ));
         }
 
         Ok(())
@@ -2481,7 +2462,7 @@ fn start_insertion_timing(telemetry_mode: InsertionTelemetryMode) -> Option<Inst
 mod tests {
     use super::*;
     use crate::core::algorithms::flips::{DelaunayRepairError, DelaunayRepairPostconditionFailure};
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::core::collections::{NeighborBuffer, SimplexVertexKeyBuffer};
     use crate::core::facet::FacetError;
     use crate::core::operations::InsertionOutcome;
@@ -2527,7 +2508,10 @@ mod tests {
         vertex!(coords).unwrap()
     }
 
-    /// Builds the 2×2×2 periodic Freudenthal triangulation of the unit `T^3`.
+    /// Builds a periodic 2×2×2 grid on the unit `T^3`.
+    ///
+    /// Each cube uses the Freudenthal–Kuhn triangulation (REFERENCES.md [11, 12]),
+    /// with one tetrahedron for each of the six permutations of the axes.
     ///
     /// This fixture bypasses periodic quotient selection so validation coverage
     /// remains independent of the 3D construction-scaling work tracked in #416.
@@ -3209,8 +3193,8 @@ mod tests {
             test_vertex([1.0, 0.0]),
             test_vertex([0.0, 1.0]),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -3381,7 +3365,7 @@ mod tests {
                     fn [<explicit_vertex_link_validation_accepts_simplex_pseudomanifold_ $dim d>]() {
                         let vertices = unit_simplex_vertices::<$dim>();
                         let tds =
-                            Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                            crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                                 .unwrap();
                         let mut tri =
                             Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(FastKernel::new(), tds);
@@ -4251,8 +4235,8 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
         tri.try_set_topology_guarantee(TopologyGuarantee::Pseudomanifold)
@@ -4345,9 +4329,10 @@ mod tests {
             test_vertex([0.0, 0.0, 1.0]),
         ];
 
-        let mut tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices_simplex_1)
-                .unwrap();
+        let mut tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(
+            &vertices_simplex_1,
+        )
+        .unwrap();
         let first_simplex_key = tds.simplex_keys().next().unwrap();
 
         let v4 = tds
@@ -4483,8 +4468,8 @@ mod tests {
             test_vertex([0.0, 1.0, 0.0]),
             test_vertex([0.0, 0.0, 1.0]),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
 
@@ -4509,8 +4494,8 @@ mod tests {
             test_vertex([0.0, 1.0, 0.0]),
             test_vertex([0.0, 0.0, 1.0]),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds);
 
@@ -4638,7 +4623,7 @@ mod tests {
                     fn [<insertion_scoped_validation_preserves_full_validity_ $dim d>]() {
                         let vertices = unit_simplex_vertices::<$dim>();
                         let tds =
-                            Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                            crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                                 .unwrap();
                         let mut tri =
                             Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(FastKernel::new(), tds);
@@ -4699,8 +4684,40 @@ mod tests {
         let (tri, _, _) = build_single_tet();
 
         let empty: SimplexKeyBuffer = SimplexKeyBuffer::new();
-        let err = tri.validate_connectedness(&empty).unwrap_err();
-        assert_matches!(err, InsertionError::TopologyValidation { source: _ });
+        let err = tri
+            .validate_connectedness(&empty, ReplacementOperation::Insertion)
+            .unwrap_err();
+        assert_matches!(
+            err,
+            InsertionError::TopologyValidation {
+                source: TdsError::DisconnectedReplacement {
+                    operation: ReplacementOperation::Insertion,
+                    reason: crate::core::tds::ReplacementConnectivity::Empty,
+                    visited: 0,
+                    surviving: 0,
+                    total: 1
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn validate_connectedness_distinguishes_split_and_detached_removal() {
+        let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(
+            FastKernel::new(),
+            build_disconnected_two_triangles_tds_2d(),
+        );
+        let mut keys: SimplexKeyBuffer = tri.tds.simplices().map(|(key, _)| key).collect();
+        for expected in [
+            ReplacementConnectivity::Split,
+            ReplacementConnectivity::Detached,
+        ] {
+            let error = tri
+                .validate_connectedness(&keys, ReplacementOperation::Removal)
+                .unwrap_err();
+            assert_matches!(error,InsertionError::TopologyValidation{source:TdsError::DisconnectedReplacement{reason,operation:ReplacementOperation::Removal,visited:1,surviving,total:2}} if reason==expected && surviving==keys.len());
+            keys.pop();
+        }
     }
 
     #[test]
@@ -4709,7 +4726,10 @@ mod tests {
 
         let mut new_simplices = SimplexKeyBuffer::new();
         new_simplices.push(ck);
-        assert!(tri.validate_connectedness(&new_simplices).is_ok());
+        assert!(
+            tri.validate_connectedness(&new_simplices, ReplacementOperation::Insertion)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -4942,8 +4962,9 @@ mod tests {
             TopologyGuarantee::Pseudomanifold,
             TopologyGuarantee::PLManifold,
         ] {
-            let tds = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)
-                .unwrap();
+            let tds =
+                crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+                    .unwrap();
             let mut tri =
                 Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
             tri.try_set_validation_policy(ValidationPolicy::OnSuspicion)

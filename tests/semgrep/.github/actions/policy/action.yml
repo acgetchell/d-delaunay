@@ -19,3 +19,37 @@ runs:
     # ok: delaunay.github-actions.external-action-sha-pinned
     # ok: delaunay.github-actions.external-action-version-comment
     - uses: docker://alpine:3
+    # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+    - run: uv run --no-sync research-repo-tools toolchain run -- uv sync --locked
+      shell: bash
+    # ok: delaunay.github-actions.uv-run-locked-in-workflows
+    - run: uv run --no-sync --locked research-repo-tools toolchain run -- uv sync --locked
+      shell: bash
+    - shell: pwsh
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      run: uv run --managed-python --only-group tooling research-repo-tools toolchain sync
+    - shell: pwsh
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      run: uv run --locked --managed-python --only-group tooling research-repo-tools toolchain sync
+    - shell: pwsh
+      # ok: delaunay.github-actions.uv-run-locked-in-workflows
+      run: uv run --managed-python --only-group tooling --locked research-repo-tools toolchain sync
+    - shell: bash
+      # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+      run: uv run --only-group tooling -- uv sync --locked
+    - shell: bash
+      run: |
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run --no-sync research-repo-tools toolchain run -- uv sync --locked
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run --isolated benchmark-utils compare # --locked
+        # ok: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run --isolated --locked research-repo-tools toolchain run -- uv sync --locked
+        # ok: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run "--locked" python --version
+        # ok: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run --group dev '--locked' python --version
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run python script.py "--locked"
+        # ruleid: delaunay.github-actions.uv-run-locked-in-workflows
+        uv run python script.py '--locked'

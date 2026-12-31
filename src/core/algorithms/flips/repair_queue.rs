@@ -5,15 +5,15 @@
 use super::{
     AMBIGUOUS_SAMPLE_LIMIT, AllFacetsIter, AppliedFlip, BistellarFlipKind, CYCLE_SAMPLE_LIMIT,
     DataType, DelaunayRepairDiagnostics, DelaunayRepairError, DelaunayRepairStats, Duration,
-    EdgeKey, FLIP_SIGNATURE_WINDOW, FacetHandle, FastHashMap, FastHashSet, FastHasher,
+    EdgeKey, FLIP_SIGNATURE_WINDOW, FacetHandle, FastHashMap, FastHashSet, FastHasher, FlipContext,
     FlipCycleContext, FlipDirection, FlipError, GlobalTopologyModelAdapter, Hash, Hasher, Kernel,
     MAX_PRACTICAL_DIMENSION_SIZE, RemovedSimplexVertexSnapshot, RepairQueueOrder, RidgeHandle,
     SimplexKey, SimplexKeyBuffer, SmallBuffer, Tds, TriangleHandle, VecDeque, VertexKey,
     VertexKeyList, apply_delaunay_flip_dynamic, apply_delaunay_flip_k2, apply_delaunay_flip_k3,
     build_k2_flip_context, build_k2_flip_context_from_edge, build_k3_flip_context_for_repair,
-    check_flip_cycle, contexts::build_k3_flip_context_from_triangle_key, debug_ridge_context,
-    delaunay_violation_k2_for_facet, delaunay_violation_k3_for_ridge, env, fmt,
-    is_delaunay_violation_k2, is_delaunay_violation_k3, record_touched_simplices,
+    check_flip_cycle, debug_ridge_context, delaunay_violation_k2_for_facet,
+    delaunay_violation_k3_for_ridge, fmt, is_delaunay_violation_k2, is_delaunay_violation_k3,
+    preparation::build_k3_flip_context_from_triangle_key, record_touched_simplices,
     removed_simplex_frame, resolve_facet_handle_for_key, resolve_ridge_handle_for_key,
     ridge_vertices_from_simplex,
 };
@@ -21,11 +21,33 @@ use super::{
 use crate::call_counts::Operation;
 use crate::core::util::facet_keys::simplex_face_key;
 use crate::topology::spaces::toroidal::{LiftedVertexId, periodic_simplex_key};
+use tracing::Level;
 
 // Allow extended repeats to capture diagnostics in long-running repairs.  A threshold of
 // 32 caused false non-convergence on valid 3D inputs (see #306); 128 still bounds
 // pathological cases while giving legitimate repair sequences room to converge.
 pub(super) const MAX_REPEAT_SIGNATURE: usize = 128;
+
+/// Subscriber-controlled diagnostics shared by flip preflight and repair.
+pub(super) const FACET_TRACE_TARGET: &str = "delaunay::repair::facets";
+
+pub(super) fn log_facet_skip<const D: usize>(
+    facet: FacetHandle,
+    context: &FlipContext<D, 2>,
+    error: &FlipError,
+) {
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
+    tracing::debug!(
+        target: FACET_TRACE_TARGET,
+        ?facet,
+        reason = %error,
+        removed_face = ?context.removed_face_vertices,
+        inserted_face = ?context.inserted_face_vertices,
+        removed_simplices = ?context.removed_simplices,
+        "skipped k=2 flip"
+    );
+}
 
 /// Identifies deterministic repair-preflight rejections that make a local
 /// predicate preference unavailable to every repair and verification path.
@@ -307,8 +329,7 @@ pub(super) fn duration_nanos_saturating(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Gates the expensive repair summary behind an environment variable while
-/// keeping all attempts logged in a uniform shape.
+/// Reports all attempts with the same structured fields.
 pub(super) fn emit_repair_debug_summary(
     label: &str,
     stats: &DelaunayRepairStats,
@@ -316,11 +337,7 @@ pub(super) fn emit_repair_debug_summary(
     config: &RepairAttemptConfig,
     max_flips: usize,
 ) {
-    if env::var_os("DELAUNAY_REPAIR_DEBUG_SUMMARY").is_none() {
-        return;
-    }
-
-    tracing::debug!(
+    tracing::debug!(target: "delaunay::repair::summary",
         label = %label,
         attempt = config.attempt,
         order = ?config.queue_order,
@@ -503,68 +520,32 @@ pub(super) fn would_immediately_reverse_last_flip<const D: usize>(
         && current.inserted_face_vertices == last_flip.removed_face_vertices
 }
 
-/// Keeps verbose repair tracing opt-in because the hot repair loop calls this
-/// frequently.
-#[inline]
-pub(super) fn repair_trace_enabled() -> bool {
-    #[cfg(feature = "count-calls")]
-    Operation::RepairTrace.record(None);
-    env::var_os("DELAUNAY_REPAIR_TRACE").is_some()
-}
-
-/// Treats full repair tracing as enabling ridge snapshots so one debug switch
-/// gives enough topology context.
-#[inline]
-pub(super) fn repair_ridge_debug_enabled() -> bool {
-    env::var_os("DELAUNAY_REPAIR_DEBUG_RIDGE").is_some() || repair_trace_enabled()
-}
-
-pub(super) const RIDGE_DEBUG_LIMIT_DEFAULT: usize = 64;
-pub(super) const RIDGE_DEBUG_MIN_MULTIPLICITY_DEFAULT: usize = 0;
-
-/// Rate-limits ridge snapshots to keep pathological repair runs from flooding
-/// logs.
-pub(super) fn ridge_debug_limit() -> usize {
-    env::var("DELAUNAY_REPAIR_DEBUG_RIDGE_LIMIT")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(RIDGE_DEBUG_LIMIT_DEFAULT)
-}
-
-/// Lets callers skip the common multiplicity-1/2 boundary cases and capture
-/// the first genuinely overshared ridge instead.
-pub(super) fn ridge_debug_min_multiplicity() -> usize {
-    env::var("DELAUNAY_REPAIR_DEBUG_RIDGE_MIN_MULTIPLICITY")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(RIDGE_DEBUG_MIN_MULTIPLICITY_DEFAULT)
-}
-
 /// Applies the ridge debug limit per repair attempt so independent repairs do
 /// not consume each other's diagnostic budget.
 pub(super) fn should_emit_ridge_debug(
     diagnostics: &mut RepairDiagnostics,
     reported_multiplicity: Option<usize>,
 ) -> bool {
-    let min_multiplicity = ridge_debug_min_multiplicity();
+    let options = crate::diagnostics::TraceOptions::current();
+    let min_multiplicity = options.ridge_min_multiplicity;
     match reported_multiplicity {
         // Multiplicity-based skips dominate large 4D traces, so let callers suppress
         // the expected 1/2 boundary cases and wait for the first real fan.
         Some(found) if found < min_multiplicity => return false,
         // If the caller asked for a multiplicity threshold, suppress adjacency-only
-        // snapshots too so they do not consume the one-shot debug budget first.
+        // snapshots too so they do not consume the attempt’s snapshot budget first.
         None if min_multiplicity > 0 => return false,
         _ => {}
     }
 
-    let limit = ridge_debug_limit();
+    let limit = options.ridge_limit;
     if limit == 0 {
         return false;
     }
     let current = diagnostics.ridge_debug_emitted;
     diagnostics.ridge_debug_emitted = diagnostics.ridge_debug_emitted.saturating_add(1);
     if current == limit {
-        tracing::debug!(
+        tracing::trace!(target: "delaunay::repair::ridge",
             "repair: ridge debug output limit reached; suppressing further ridge snapshots"
         );
     }
@@ -575,7 +556,11 @@ pub(super) fn should_emit_ridge_debug(
 /// local verifier can traverse many queued facets in one pass.
 #[inline]
 pub(super) fn postcondition_facet_debug_enabled() -> bool {
-    env::var_os("DELAUNAY_REPAIR_DEBUG_POSTCONDITION_FACET").is_some()
+    tracing::event_enabled!(
+        target: "delaunay::repair::postcondition", Level::TRACE,
+        message, facet, removed_face, inserted_face, incident_simplices,
+        incident_simplex_details, predecessor,
+    )
 }
 
 /// Emits at most one postcondition facet snapshot per repair attempt so the
@@ -693,11 +678,13 @@ pub(super) fn seed_repair_queues<U, V, const D: usize>(
         for &simplex_key in seeds {
             if !tds.contains_simplex(simplex_key) {
                 missing = missing.saturating_add(1);
-                if repair_trace_enabled() {
-                    tracing::debug!(
-                        "[repair] seed_repair_queues: missing seed simplex={simplex_key:?}"
-                    );
-                }
+                #[cfg(feature = "count-calls")]
+                Operation::RepairTrace.record(None);
+                tracing::trace!(
+                    target: "delaunay::repair",
+                    simplex = ?simplex_key,
+                    "missing seed"
+                );
                 continue;
             }
             present = present.saturating_add(1);
@@ -733,25 +720,30 @@ pub(super) fn seed_repair_queues<U, V, const D: usize>(
             );
             stats.max_queue_len = stats.max_queue_len.max(queues.total_len());
         }
-        if repair_trace_enabled() {
-            let seed_sample: SimplexKeyBuffer = seeds.iter().copied().take(8).collect();
-            tracing::debug!(
-                "[repair] seed_repair_queues: seeds={} present={} missing={}",
-                seeds.len(),
-                present,
-                missing,
-            );
-            tracing::debug!("[repair] seed_repair_queues: sample={seed_sample:?}");
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            seeds = seeds.len(),
+            present,
+            missing,
+            "repair queue seeds"
+        );
+        tracing::trace!(
+            target: "delaunay::repair",
+            sample = ?seeds.iter().copied().take(8).collect::<SimplexKeyBuffer>(),
+            "repair queue seeds"
+        );
         // Only fall back to global seeding if specific seeds were requested but all were
         // stale (deleted by prior flips).  If the caller explicitly provides an empty
         // slice they want no seeding — returning with an empty queue is correct here.
         if present == 0 && !seeds.is_empty() {
-            if repair_trace_enabled() {
-                tracing::debug!(
-                    "[repair] seed_repair_queues: all seed simplices stale; falling back to global seeding"
-                );
-            }
+            #[cfg(feature = "count-calls")]
+            Operation::RepairTrace.record(None);
+            tracing::trace!(
+                target: "delaunay::repair",
+                "all seed simplices stale; falling back to global seeding"
+            );
             seed_repair_queues(tds, None, queues, stats)?;
             return Ok(true);
         }
@@ -903,17 +895,15 @@ where
                     // This is the main #204 failure mode: capture both the local ridge walk
                     // and the full global incidence so we can see whether repair is skipping
                     // a stale handle or a genuinely overshared ridge.
-                    if repair_ridge_debug_enabled() {
-                        debug_ridge_context(
-                            tds,
-                            ridge,
-                            Some(*found),
-                            diagnostics,
-                            last_applied_flip.as_ref(),
-                        );
-                    }
+                    debug_ridge_context(
+                        tds,
+                        ridge,
+                        Some(*found),
+                        diagnostics,
+                        last_applied_flip.as_ref(),
+                    );
                 }
-                FlipError::InvalidRidgeAdjacency { .. } if repair_ridge_debug_enabled() => {
+                FlipError::InvalidRidgeAdjacency { .. } => {
                     debug_ridge_context(tds, ridge, None, diagnostics, last_applied_flip.as_ref());
                 }
                 FlipError::MissingSimplex { simplex_key } => {
@@ -924,9 +914,14 @@ where
                 }
                 _ => {}
             }
-            if repair_trace_enabled() {
-                tracing::debug!("[repair] skip k=3 ridge (ridge={ridge:?}) reason={err}");
-            }
+            #[cfg(feature = "count-calls")]
+            Operation::RepairTrace.record(None);
+            tracing::trace!(
+                target: "delaunay::repair",
+                ?ridge,
+                reason = %err,
+                "skip k=3 ridge"
+            );
             return Ok(true);
         }
         Err(e) => return Err(e.into()),
@@ -958,25 +953,21 @@ where
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] skip k=3 flip (ridge={ridge:?}) reason=immediate reverse of prior flip"
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?ridge,
+            reason = "immediate reverse of prior flip",
+            "skip k=3 flip"
+        );
         return Ok(true);
     }
 
     let kind = BistellarFlipKind::from_validated(3, D);
-    let signature = flip_signature(
-        kind,
-        context.direction,
-        &context.removed_face_vertices,
-        &context.inserted_face_vertices,
-    );
-    check_flip_cycle(
+    let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
-            signature,
             kind,
             context.direction,
             &context.removed_face_vertices,
@@ -988,22 +979,23 @@ where
         config,
     )?;
 
-    // Enforce flip budget before applying the flip so that Some(0) means zero flips.
-    if stats.flips_performed >= max_flips {
-        return Err(non_convergent_error(max_flips, stats, diagnostics, config));
-    }
-
     // Shared trace tail for apply-k=3 skip arms below.
     let log_apply_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip k=3 flip (ridge={ridge:?}) reason={err}");
-            tracing::debug!(
-                "[repair] skip k=3 flip context removed_face={:?} inserted_face={:?} removed_simplices={:?}",
-                context.removed_face_vertices,
-                context.inserted_face_vertices,
-                context.removed_simplices,
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?ridge,
+            reason = %err,
+            "skip k=3 flip"
+        );
+        tracing::trace!(
+            target: "delaunay::repair",
+            removed_face = ?context.removed_face_vertices,
+            inserted_face = ?context.inserted_face_vertices,
+            removed_simplices = ?context.removed_simplices,
+            "skip k=3 flip context"
+        );
     };
     let applied = match apply_delaunay_flip_k3(topology_model, tds, &context) {
         Ok(applied) => applied,
@@ -1024,17 +1016,18 @@ where
     };
     *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
     let info = applied.info;
-    if repair_trace_enabled() {
-        tracing::debug!(
-            "[repair] apply k=3 flip: kind={:?} direction={:?} removed_face={:?} inserted_face={:?} removed_simplices={:?} new_simplices={:?}",
-            info.kind,
-            info.direction,
-            info.removed_face_vertices,
-            info.inserted_face_vertices,
-            info.removed_simplices,
-            info.new_simplices,
-        );
-    }
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
+    tracing::trace!(
+        target: "delaunay::repair",
+        kind = ?info.kind,
+        direction = ?info.direction,
+        removed_face = ?info.removed_face_vertices,
+        inserted_face = ?info.inserted_face_vertices,
+        removed_simplices = ?info.removed_simplices,
+        new_simplices = ?info.new_simplices,
+        "apply k=3 flip"
+    );
     stats.flips_performed += 1;
     diagnostics.record_flip_signature(signature);
     record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
@@ -1080,9 +1073,14 @@ where
 
     // Shared trace tail for build-k=2-edge skip arms below.
     let log_build_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip inverse k=2 edge (edge={edge:?}) reason={err}");
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?edge,
+            reason = %err,
+            "skip inverse k=2 edge"
+        );
     };
     let context = match build_k2_flip_context_from_edge(tds, edge) {
         Ok(ctx) => ctx,
@@ -1147,24 +1145,20 @@ where
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] skip inverse k=2 flip (edge={edge:?}) reason=immediate reverse of prior flip"
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?edge,
+            reason = "immediate reverse of prior flip",
+            "skip inverse k=2 flip"
+        );
         return Ok(true);
     }
     let kind = BistellarFlipKind::from_validated(2, D).inverse();
-    let signature = flip_signature(
-        kind,
-        context.direction,
-        &context.removed_face_vertices,
-        &context.inserted_face_vertices,
-    );
-    check_flip_cycle(
+    let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
-            signature,
             kind,
             context.direction,
             &context.removed_face_vertices,
@@ -1176,22 +1170,23 @@ where
         config,
     )?;
 
-    // Enforce flip budget before applying the flip so that Some(0) means zero flips.
-    if stats.flips_performed >= max_flips {
-        return Err(non_convergent_error(max_flips, stats, diagnostics, config));
-    }
-
     // Shared trace tail for apply-inverse-k=2 skip arms below.
     let log_apply_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip inverse k=2 flip (edge={edge:?}) reason={err}");
-            tracing::debug!(
-                "[repair] skip inverse k=2 flip context removed_face={:?} inserted_face={:?} removed_simplices={:?}",
-                context.removed_face_vertices,
-                context.inserted_face_vertices,
-                context.removed_simplices,
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?edge,
+            reason = %err,
+            "skip inverse k=2 flip"
+        );
+        tracing::trace!(
+            target: "delaunay::repair",
+            removed_face = ?context.removed_face_vertices,
+            inserted_face = ?context.inserted_face_vertices,
+            removed_simplices = ?context.removed_simplices,
+            "skip inverse k=2 flip context"
+        );
     };
     let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
         Ok(applied) => applied,
@@ -1212,17 +1207,18 @@ where
     };
     *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
     let info = applied.info;
-    if repair_trace_enabled() {
-        tracing::debug!(
-            "[repair] apply inverse k=2 flip: kind={:?} direction={:?} removed_face={:?} inserted_face={:?} removed_simplices={:?} new_simplices={:?}",
-            info.kind,
-            info.direction,
-            info.removed_face_vertices,
-            info.inserted_face_vertices,
-            info.removed_simplices,
-            info.new_simplices,
-        );
-    }
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
+    tracing::trace!(
+        target: "delaunay::repair",
+        kind = ?info.kind,
+        direction = ?info.direction,
+        removed_face = ?info.removed_face_vertices,
+        inserted_face = ?info.inserted_face_vertices,
+        removed_simplices = ?info.removed_simplices,
+        new_simplices = ?info.new_simplices,
+        "apply inverse k=2 flip"
+    );
     stats.flips_performed += 1;
     diagnostics.record_flip_signature(signature);
     record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
@@ -1268,11 +1264,14 @@ where
 
     // Shared trace tail for build-k=3-triangle skip arms below.
     let log_build_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] skip inverse k=3 triangle (triangle={triangle:?}) reason={err}"
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?triangle,
+            reason = %err,
+            "skip inverse k=3 triangle"
+        );
     };
     let context = match build_k3_flip_context_from_triangle_key(tds, triangle, Some(key)) {
         Ok(ctx) => ctx,
@@ -1326,24 +1325,20 @@ where
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] skip inverse k=3 flip (triangle={triangle:?}) reason=immediate reverse of prior flip"
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?triangle,
+            reason = "immediate reverse of prior flip",
+            "skip inverse k=3 flip"
+        );
         return Ok(true);
     }
     let kind = BistellarFlipKind::from_validated(3, D).inverse();
-    let signature = flip_signature(
-        kind,
-        context.direction,
-        &context.removed_face_vertices,
-        &context.inserted_face_vertices,
-    );
-    check_flip_cycle(
+    let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
-            signature,
             kind,
             context.direction,
             &context.removed_face_vertices,
@@ -1355,22 +1350,23 @@ where
         config,
     )?;
 
-    // Enforce flip budget before applying the flip so that Some(0) means zero flips.
-    if stats.flips_performed >= max_flips {
-        return Err(non_convergent_error(max_flips, stats, diagnostics, config));
-    }
-
     // Shared trace tail for apply-inverse-k=3 skip arms below.
     let log_apply_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip inverse k=3 flip (triangle={triangle:?}) reason={err}");
-            tracing::debug!(
-                "[repair] skip inverse k=3 flip context removed_face={:?} inserted_face={:?} removed_simplices={:?}",
-                context.removed_face_vertices,
-                context.inserted_face_vertices,
-                context.removed_simplices,
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?triangle,
+            reason = %err,
+            "skip inverse k=3 flip"
+        );
+        tracing::trace!(
+            target: "delaunay::repair",
+            removed_face = ?context.removed_face_vertices,
+            inserted_face = ?context.inserted_face_vertices,
+            removed_simplices = ?context.removed_simplices,
+            "skip inverse k=3 flip context"
+        );
     };
     let applied = match apply_delaunay_flip_dynamic(topology_model, tds, kind.k(), &context) {
         Ok(applied) => applied,
@@ -1391,17 +1387,18 @@ where
     };
     *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
     let info = applied.info;
-    if repair_trace_enabled() {
-        tracing::debug!(
-            "[repair] apply inverse k=3 flip: kind={:?} direction={:?} removed_face={:?} inserted_face={:?} removed_simplices={:?} new_simplices={:?}",
-            info.kind,
-            info.direction,
-            info.removed_face_vertices,
-            info.inserted_face_vertices,
-            info.removed_simplices,
-            info.new_simplices,
-        );
-    }
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
+    tracing::trace!(
+        target: "delaunay::repair",
+        kind = ?info.kind,
+        direction = ?info.direction,
+        removed_face = ?info.removed_face_vertices,
+        inserted_face = ?info.inserted_face_vertices,
+        removed_simplices = ?info.removed_simplices,
+        new_simplices = ?info.new_simplices,
+        "apply inverse k=3 flip"
+    );
     stats.flips_performed += 1;
     diagnostics.record_flip_signature(signature);
     record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
@@ -1451,9 +1448,14 @@ where
 
     // Shared trace tail for build-k=2-facet skip arms below.
     let log_build_skip = |err: &FlipError| {
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip k=2 facet (facet={facet:?}) reason={err}");
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?facet,
+            reason = %err,
+            "skip k=2 facet"
+        );
     };
     let context = match build_k2_flip_context(tds, facet) {
         Ok(ctx) => ctx,
@@ -1503,25 +1505,21 @@ where
         &context.removed_face_vertices,
         &context.inserted_face_vertices,
     ) {
-        if repair_trace_enabled() {
-            tracing::debug!(
-                "[repair] skip k=2 flip (facet={facet:?}) reason=immediate reverse of prior flip"
-            );
-        }
+        #[cfg(feature = "count-calls")]
+        Operation::RepairTrace.record(None);
+        tracing::trace!(
+            target: "delaunay::repair",
+            ?facet,
+            reason = "immediate reverse of prior flip",
+            "skip k=2 flip"
+        );
         return Ok(true);
     }
 
     let kind = BistellarFlipKind::from_validated(2, D);
-    let signature = flip_signature(
-        kind,
-        context.direction,
-        &context.removed_face_vertices,
-        &context.inserted_face_vertices,
-    );
-    check_flip_cycle(
+    let signature = check_flip_cycle(
         tds,
         FlipCycleContext::from_validated_flip(
-            signature,
             kind,
             context.direction,
             &context.removed_face_vertices,
@@ -1533,33 +1531,6 @@ where
         config,
     )?;
 
-    // Enforce flip budget before applying the flip so that Some(0) means zero flips.
-    if stats.flips_performed >= max_flips {
-        return Err(non_convergent_error(max_flips, stats, diagnostics, config));
-    }
-
-    // Shared trace tail for apply-k=2-facet skip arms below.
-    let log_apply_skip = |err: &FlipError| {
-        if env::var_os("DELAUNAY_REPAIR_DEBUG_FACETS").is_some() {
-            tracing::debug!(
-                facet = ?facet,
-                reason = %err,
-                removed_face = ?context.removed_face_vertices,
-                inserted_face = ?context.inserted_face_vertices,
-                removed_simplices = ?context.removed_simplices,
-                "[repair] skip k=2 flip"
-            );
-        }
-        if repair_trace_enabled() {
-            tracing::debug!("[repair] skip k=2 flip (facet={facet:?}) reason={err}");
-            tracing::debug!(
-                "[repair] skip k=2 flip context removed_face={:?} inserted_face={:?} removed_simplices={:?}",
-                context.removed_face_vertices,
-                context.inserted_face_vertices,
-                context.removed_simplices,
-            );
-        }
-    };
     let applied = match apply_delaunay_flip_k2(topology_model, tds, &context) {
         Ok(applied) => applied,
         Err(err) if let FlipError::InsertedSimplexAlreadyExists { .. } = &err => {
@@ -1568,28 +1539,29 @@ where
                 removed_face: vertex_key_list(&context.removed_face_vertices),
                 inserted_face: vertex_key_list(&context.inserted_face_vertices),
             });
-            log_apply_skip(&err);
+            log_facet_skip(facet, &context, &err);
             return Ok(true);
         }
         Err(err) if repair_flip_is_unavailable(&err) => {
-            log_apply_skip(&err);
+            log_facet_skip(facet, &context, &err);
             return Ok(true);
         }
         Err(e) => return Err(e.into()),
     };
     *last_applied_flip = Some(LastAppliedFlip::from_applied_flip(&applied));
     let info = applied.info;
-    if repair_trace_enabled() {
-        tracing::debug!(
-            "[repair] apply k=2 flip: kind={:?} direction={:?} removed_face={:?} inserted_face={:?} removed_simplices={:?} new_simplices={:?}",
-            info.kind,
-            info.direction,
-            info.removed_face_vertices,
-            info.inserted_face_vertices,
-            info.removed_simplices,
-            info.new_simplices,
-        );
-    }
+    #[cfg(feature = "count-calls")]
+    Operation::RepairTrace.record(None);
+    tracing::trace!(
+        target: "delaunay::repair",
+        kind = ?info.kind,
+        direction = ?info.direction,
+        removed_face = ?info.removed_face_vertices,
+        inserted_face = ?info.inserted_face_vertices,
+        removed_simplices = ?info.removed_simplices,
+        new_simplices = ?info.new_simplices,
+        "apply k=2 flip"
+    );
     stats.flips_performed += 1;
     diagnostics.record_flip_signature(signature);
     record_touched_simplices(touched_simplices, touched_simplex_set, &info.new_simplices);
@@ -1838,13 +1810,35 @@ mod tests {
     use super::super::test_support::init_tracing;
     use super::super::*;
     use super::*;
-    use crate::core::algorithms::insertion::repair_neighbor_pointers;
+    #[cfg(feature = "count-calls")]
+    use crate::call_counts::{self, Dimension};
+    use crate::core::algorithms::insertion::test_support::repair_neighbor_pointers;
     use crate::geometry::kernel::AdaptiveKernel;
+    #[cfg(feature = "count-calls")]
+    use crate::tests::capture_trace;
     use crate::topology::traits::topological_space::ToroidalConstructionMode;
     use crate::triangulation::validation::TopologyGuarantee;
     use crate::vertex;
     use slotmap::KeyData;
     use std::iter::once;
+
+    #[test]
+    #[cfg(feature = "count-calls")]
+    fn facet_skip_counts_one_trace_group_before_filtering() {
+        let (tds, _) = Tds::periodic_grid_t2_for_test(false);
+        let facet = FacetHandle::from_validated(tds.simplex_keys().next().unwrap(), 1);
+        let context = build_k2_flip_context(&tds, facet).unwrap();
+        let skip = || log_facet_skip(facet, &context, &FlipError::DuplicateSimplex);
+        for level in [Level::INFO, Level::DEBUG] {
+            call_counts::reset();
+            let ((), output) = capture_trace(FACET_TRACE_TARGET, level, skip);
+            assert_eq!(output.contains("skipped k=2 flip"), level == Level::DEBUG);
+            assert_eq!(
+                call_counts::take().get(Operation::RepairTrace, Dimension::Independent),
+                1
+            );
+        }
+    }
 
     #[test]
     fn periodic_traversal_all_queue_families_keep_distinct_lifted_faces() {

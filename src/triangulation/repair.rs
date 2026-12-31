@@ -7,8 +7,8 @@
 
 use crate::core::algorithms::insertion::{
     CavityFillingError, CavityRepairStage, InsertionError, InsertionTopologyValidationContext,
-    external_facets_for_boundary, fill_cavity_replacing_simplices, repair_neighbor_pointers,
-    repair_neighbor_pointers_local, wire_cavity_neighbors,
+    external_facets_for_boundary, fill_cavity_replacing_simplices, repair_neighbor_pointers_local,
+    wire_cavity_neighbors,
 };
 use crate::core::algorithms::locate::{ConflictError, extract_cavity_boundary};
 use crate::core::collections::{
@@ -16,8 +16,7 @@ use crate::core::collections::{
     SimplexKeySet, SmallBuffer, VertexKeySet, fast_hash_set_with_capacity,
 };
 use crate::core::facet::FacetHandle;
-use crate::core::tds::{SimplexKey, TdsError, VertexKey};
-use crate::core::traits::data_type::DataType;
+use crate::core::tds::{ReplacementOperation, SimplexKey, TdsError, VertexKey};
 use crate::geometry::kernel::Kernel;
 use crate::geometry::point::Point;
 use crate::geometry::predicates::Orientation;
@@ -28,13 +27,9 @@ use crate::triangulation::Triangulation;
 use crate::triangulation::rollback::TriangulationRollbackTransaction;
 use crate::triangulation::validation::TriangulationValidationError;
 use crate::validation_report::InvariantError;
-use std::env;
 use std::fmt;
-use std::sync::OnceLock;
 use thiserror::Error;
 use uuid::Uuid;
-
-static FORCE_GLOBAL_NEIGHBOR_REBUILD_ENABLED: OnceLock<bool> = OnceLock::new();
 
 const ORIENTATION_NORMALIZATION_BUDGET: usize = 3;
 
@@ -185,12 +180,6 @@ fn push_incident_repair_vertex_once(
     }
 }
 
-/// Returns whether local neighbor repair should be bypassed for regression isolation.
-fn force_global_neighbor_rebuild_enabled() -> bool {
-    *FORCE_GLOBAL_NEIGHBOR_REBUILD_ENABLED
-        .get_or_init(|| env::var_os("DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD").is_some())
-}
-
 /// Keeps genuine TDS lookup failures at Levels 1–2 and preserves all other quality failures.
 fn quality_error_to_repair_error(simplex_key: SimplexKey, error: QualityError) -> InsertionError {
     match error {
@@ -235,44 +224,6 @@ pub struct LocalFacetRepairOutcome {
     pub(crate) frontier_simplices: SimplexKeyBuffer,
     /// Vertices touched by simplices removed during local repair.
     pub(crate) affected_vertices: IncidentRepairVertexBuffer,
-}
-
-/// Owner-bound proposal for repairing locally over-shared facets.
-///
-/// The guard borrows the triangulation mutably from detection through repair,
-/// so its internal storage keys cannot be paired with another topology owner or
-/// invalidated by an intervening mutation. Dropping the guard performs no work.
-#[must_use = "call repair to apply the detected local-facet repair"]
-pub struct LocalFacetRepairGuard<'tri, K, U, V, const D: usize> {
-    triangulation: &'tri mut Triangulation<K, U, V, D>,
-    issues: FacetIssuesMap,
-}
-
-impl<K, U, V, const D: usize> LocalFacetRepairGuard<'_, K, U, V, D> {
-    /// Returns the number of over-shared canonical facets in this proposal.
-    #[must_use]
-    pub fn number_of_issues(&self) -> usize {
-        self.issues.len()
-    }
-}
-
-impl<K, U, V, const D: usize> LocalFacetRepairGuard<'_, K, U, V, D>
-where
-    K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
-{
-    /// Applies the proposed repair transactionally.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InsertionError`] if the removal budget is exceeded or any
-    /// quality, topology-repair, or postcondition check fails. Failure restores
-    /// the triangulation to the state captured when this guard was created.
-    pub fn repair(self, max_simplices_removed: usize) -> Result<usize, InsertionError> {
-        self.triangulation
-            .repair_local_facet_issues_transactionally(&self.issues, max_simplices_removed)
-    }
 }
 
 /// Internal result from vertex deletion, including local simplices that should
@@ -392,12 +343,10 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         }
 
         #[cfg(debug_assertions)]
-        if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-            tracing::debug!(
-                stale_count = updates.len(),
-                "repairing stale incident-simplex pointers"
-            );
-        }
+        tracing::debug!(target: "delaunay::hull",
+            stale_count = updates.len(),
+            "repairing stale incident-simplex pointers"
+        );
 
         for update in updates {
             if let Some(simplex_key) = update.incident_simplex {
@@ -456,8 +405,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
-    U: DataType,
-    V: DataType,
+    U: Copy,
+    V: Copy,
 {
     /// Repair neighbor pointers after local simplex removal without scanning the full TDS.
     pub(crate) fn repair_neighbors_after_local_simplex_removal(
@@ -479,60 +428,21 @@ where
             "Before local neighbor-pointer repair"
         );
 
-        if force_global_neighbor_rebuild_enabled() {
-            #[cfg(debug_assertions)]
-            tracing::debug!(
-                "DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD set; using global neighbor rebuild"
-            );
-            return repair_neighbor_pointers(&mut self.tds).map_err(|source| {
+        repair_neighbor_pointers_local(&mut self.tds, new_simplices, Some(frontier_simplices))
+            .map_err(|source| {
                 CavityFillingError::NeighborRebuild {
                     reason: source.into(),
                 }
                 .into()
-            });
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            match repair_neighbor_pointers_local(
-                &mut self.tds,
-                new_simplices,
-                Some(frontier_simplices),
-            ) {
-                Ok(repaired) => Ok(repaired),
-                Err(local_error) => {
-                    tracing::warn!(
-                        error = %local_error,
-                        "Local neighbor-pointer repair failed; falling back to global rebuild in debug mode"
-                    );
-                    repair_neighbor_pointers(&mut self.tds).map_err(|source| {
-                        CavityFillingError::NeighborRebuild {
-                            reason: source.into(),
-                        }
-                        .into()
-                    })
-                }
-            }
-        }
-
-        #[cfg(not(debug_assertions))]
-        {
-            repair_neighbor_pointers_local(&mut self.tds, new_simplices, Some(frontier_simplices))
-                .map_err(|source| {
-                    CavityFillingError::NeighborRebuild {
-                        reason: source.into(),
-                    }
-                    .into()
-                })
-        }
+            })
     }
 }
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
+    U: Copy,
+    V: Copy,
 {
     /// Removes a vertex by clipping a supporting hull corner or filling its cavity.
     ///
@@ -1193,7 +1103,7 @@ where
                 .map_err(|source| InvariantError::Realization { source })?);
         }
 
-        self.validate_connectedness(surviving_new_simplices)
+        self.validate_connectedness(surviving_new_simplices, ReplacementOperation::Removal)
             .map_err(|e| {
                 insertion_error_to_vertex_removal_error(
                     e,
@@ -1484,8 +1394,8 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
 where
     K: Kernel<D, Scalar = f64>,
-    U: DataType,
-    V: DataType,
+    U: Copy,
+    V: Copy,
 {
     /// Select simplices to remove for over-shared-facet repair without mutating the TDS.
     fn simplices_for_local_facet_issue_repair(
@@ -1497,7 +1407,7 @@ where
         // For each over-shared facet, select simplices to remove
         for simplex_facet_pairs in issues.values() {
             // Compute quality for each simplex - propagate errors from quality evaluation
-            let mut simplex_qualities: Vec<(SimplexKey, f64, Uuid)> = Vec::new();
+            let mut simplex_qualities = Vec::new();
             for &(simplex_key, _) in simplex_facet_pairs {
                 let simplex = self.tds.simplex(simplex_key).ok_or_else(|| {
                     InsertionError::TopologyValidation {
@@ -1513,7 +1423,12 @@ where
                 let ratio = radius_ratio(self, simplex_key)
                     .map_err(|error| quality_error_to_repair_error(simplex_key, error))?;
                 if ratio.is_finite() {
-                    simplex_qualities.push((simplex_key, ratio, uuid));
+                    let identity = self
+                        .tds
+                        .build_periodic_vertex_uuid_offsets(simplex_key, simplex.vertices())
+                        .map_err(|source| InsertionError::TopologyValidation { source })?;
+                    let wired = simplex.neighbor_slots().is_some();
+                    simplex_qualities.push((simplex_key, ratio, wired, uuid, identity));
                 } else {
                     return Err(CavityFillingError::LocalFacetNonFiniteQuality {
                         simplex_key,
@@ -1524,16 +1439,18 @@ where
                 }
             }
 
-            // Quality-based selection: keep 2 best, remove rest
-            // Note: simplex_qualities always has all involved_simplices at this point since
-            // any quality computation failure results in an early error return above
-            simplex_qualities
-                .sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-
-            // Mark simplices beyond the top 2 for removal
-            for (simplex_key, _, _) in simplex_qualities.iter().skip(2) {
-                if self.tds.contains_simplex(*simplex_key) {
-                    simplices_to_remove.insert(*simplex_key);
+            // A duplicate cannot occupy both sides of the same facet.
+            // Prefer a connected representative on quality ties. Use the
+            // Level 2 identity so distinct periodic images remain distinct.
+            simplex_qualities.sort_unstable_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let mut retained = fast_hash_set_with_capacity(2);
+            for (key, _, _, _, identity) in simplex_qualities {
+                if retained.len() == 2 || !retained.insert(identity) {
+                    simplices_to_remove.insert(key);
                 }
             }
         }
@@ -1593,8 +1510,7 @@ where
 
     /// Repair over-shared facets and return the local frontier for neighbor repair.
     ///
-    /// An empty issue map returns an empty outcome without touching the TDS, which lets the public
-    /// transactional wrapper avoid snapshotting for no-op repairs.
+    /// An empty issue map returns an empty outcome without touching the TDS.
     pub(crate) fn repair_local_facet_issues_with_frontier(
         &mut self,
         issues: &FacetIssuesMap,
@@ -1635,78 +1551,6 @@ where
             affected_vertices,
         })
     }
-
-    /// Applies one already owner-bound local-facet proposal transactionally.
-    fn repair_local_facet_issues_transactionally(
-        &mut self,
-        issues: &FacetIssuesMap,
-        max_simplices_removed: usize,
-    ) -> Result<usize, InsertionError> {
-        if issues.is_empty() {
-            return Ok(0);
-        }
-
-        let mut transaction = TriangulationRollbackTransaction::begin(self);
-        let repair_result = {
-            let tri = transaction.triangulation_mut();
-            (|| -> Result<usize, InsertionError> {
-                let outcome =
-                    tri.repair_local_facet_issues_with_frontier(issues, max_simplices_removed)?;
-                if outcome.removed_count == 0 {
-                    return Ok(0);
-                }
-
-                let new_simplices = SimplexKeyBuffer::new();
-                tri.repair_neighbors_after_local_simplex_removal(
-                    &new_simplices,
-                    &outcome.frontier_simplices,
-                )?;
-                tri.tds.assign_incident_simplices().map_err(|error| {
-                    InsertionError::TopologyValidation {
-                        source: error.into_inner(),
-                    }
-                })?;
-                tri.validate()
-                    .map_err(Self::invariant_error_to_insertion_error)?;
-
-                Ok(outcome.removed_count)
-            })()
-        };
-
-        match repair_result {
-            Ok(removed_count) => {
-                transaction.commit();
-                Ok(removed_count)
-            }
-            Err(error) => {
-                transaction.rollback();
-                Err(error)
-            }
-        }
-    }
-
-    /// Creates an owner-bound local-facet repair proposal.
-    ///
-    /// Returns `Ok(None)` when the supplied local simplex set has no over-shared
-    /// facet. While a returned guard exists, Rust prevents mutation of the
-    /// triangulation outside the guard; [`LocalFacetRepairGuard::repair`] then
-    /// applies the exact detected proposal transactionally.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TdsError`] if live simplex or vertex storage is inconsistent.
-    pub fn local_facet_repair(
-        &mut self,
-        simplices: &[SimplexKey],
-    ) -> Result<Option<LocalFacetRepairGuard<'_, K, U, V, D>>, TdsError> {
-        let Some(issues) = self.detect_local_facet_issues(simplices)? else {
-            return Ok(None);
-        };
-        Ok(Some(LocalFacetRepairGuard {
-            triangulation: self,
-            issues,
-        }))
-    }
 }
 
 #[cfg(test)]
@@ -1715,6 +1559,7 @@ mod tests {
     use crate::core::collections::{CavityBoundaryBuffer, NeighborBuffer};
     use crate::core::simplex::{NeighborSlot, Simplex};
     use crate::core::tds::Tds;
+    use crate::core::traits::data_type::DataType;
     use crate::core::vertex::Vertex;
     use crate::deletion::DeleteVertexError;
     use crate::geometry::kernel::FastKernel;
@@ -1726,6 +1571,62 @@ mod tests {
     use std::assert_matches;
 
     use slotmap::KeyData;
+
+    impl<K, U, V, const D: usize> Triangulation<K, U, V, D>
+    where
+        K: Kernel<D, Scalar = f64>,
+        U: DataType,
+        V: DataType,
+    {
+        /// Exercise the internal repair on deliberately invalid test storage.
+        fn repair_local_facet_issues_transactionally(
+            &mut self,
+            issues: &FacetIssuesMap,
+            max_simplices_removed: usize,
+        ) -> Result<usize, InsertionError> {
+            if issues.is_empty() {
+                return Ok(0);
+            }
+
+            let mut transaction = TriangulationRollbackTransaction::begin(self);
+            let repair_result = {
+                let tri = transaction.triangulation_mut();
+                (|| -> Result<usize, InsertionError> {
+                    let outcome =
+                        tri.repair_local_facet_issues_with_frontier(issues, max_simplices_removed)?;
+                    if outcome.removed_count == 0 {
+                        return Ok(0);
+                    }
+
+                    let new_simplices = SimplexKeyBuffer::new();
+                    tri.repair_neighbors_after_local_simplex_removal(
+                        &new_simplices,
+                        &outcome.frontier_simplices,
+                    )?;
+                    tri.tds.assign_incident_simplices().map_err(|error| {
+                        InsertionError::TopologyValidation {
+                            source: error.into_inner(),
+                        }
+                    })?;
+                    tri.validate()
+                        .map_err(Self::invariant_error_to_insertion_error)?;
+
+                    Ok(outcome.removed_count)
+                })()
+            };
+
+            match repair_result {
+                Ok(removed_count) => {
+                    transaction.commit();
+                    Ok(removed_count)
+                }
+                Err(error) => {
+                    transaction.rollback();
+                    Err(error)
+                }
+            }
+        }
+    }
 
     /// Helper: build a minimal 3D triangulation with one tetrahedron and valid
     /// incident-simplex pointers for all four vertices.
@@ -1856,7 +1757,7 @@ mod tests {
                         $(vertex!($simplex_coords).unwrap()),+
                     ];
 
-                    let tds = Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                    let tds = crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                         .unwrap();
                     let tri = Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(FastKernel::new(), tds);
 
@@ -1893,15 +1794,15 @@ mod tests {
                         $(vertex!($simplex_coords).unwrap()),+
                     ];
 
-                    let tds = Triangulation::<FastKernel<f64>, (), (), $dim>::build_initial_simplex(&vertices)
+                    let tds = crate::triangulation::construction::build_initial_simplex::<(), (), $dim>(&vertices)
                         .unwrap();
-                    let mut tri = Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(FastKernel::new(), tds);
+                    let tri = Triangulation::<FastKernel<f64>, (), (), $dim>::new_with_tds(FastKernel::new(), tds);
 
                     let simplex_keys: Vec<_> = tri.simplices().map(|(key, _)| key).collect();
-                    assert!(tri.local_facet_repair(&simplex_keys).unwrap().is_none());
+                    assert!(tri.detect_local_facet_issues(&simplex_keys).unwrap().is_none());
                     let repeated = [simplex_keys[0]; 3];
                     assert!(!tri.has_local_facet_issues(&repeated).unwrap());
-                    assert!(tri.local_facet_repair(&repeated).unwrap().is_none());
+                    assert!(tri.detect_local_facet_issues(&repeated).unwrap().is_none());
                     assert!(tri.tds.contains_simplex(simplex_keys[0]));
                     assert_eq!(tri.tds.number_of_simplices(), 1, "{}D: Should still have 1 simplex", $dim);
                 }
@@ -2888,6 +2789,19 @@ mod tests {
             DelaunayTriangulation::builder(&vertices).build().unwrap();
         let mut tri = dt.into_triangulation();
 
+        let connectivity = |tds: &Tds<(), (), 2>| {
+            let mut cells: Vec<_> = tds
+                .simplices()
+                .map(|(_, simplex)| {
+                    let mut slots = simplex.vertices().to_vec();
+                    slots.sort_unstable();
+                    slots
+                })
+                .collect();
+            cells.sort_unstable();
+            cells
+        };
+        let original_cells = connectivity(&tri.tds);
         // Add a duplicate simplex with the same vertices as an existing simplex.
         let (_, existing_simplex) = tri.tds.simplices().next().unwrap();
         let vkeys: Vec<_> = existing_simplex.vertices().to_vec();
@@ -2904,25 +2818,23 @@ mod tests {
         let owner_before = tri.tds.topology_owner_id();
         let generation_before = tri.tds.generation();
 
-        let repair = tri
-            .local_facet_repair(&all_simplices)
+        let issues = tri
+            .detect_local_facet_issues(&all_simplices)
             .unwrap()
-            .expect("over-shared facet should produce a repair guard");
-        match repair.repair(usize::MAX) {
-            Ok(removed) => {
-                assert_eq!(removed, 1);
-                tri.validate()
-                    .expect("successful public repair should leave valid topology");
-            }
-            Err(error) => {
-                assert_eq!(
-                    tri.tds, before_repair,
-                    "every typed repair failure must restore the pre-call TDS: {error:?}"
-                );
-                assert_eq!(tri.tds.topology_owner_id(), owner_before);
-                assert_eq!(tri.tds.generation(), generation_before);
-            }
+            .unwrap();
+        let result = tri.repair_local_facet_issues_transactionally(&issues, usize::MAX);
+        if let Err(error) = &result {
+            assert_eq!(
+                tri.tds, before_repair,
+                "repair failure must restore the pre-call TDS: {error:?}"
+            );
+            assert_eq!(tri.tds.topology_owner_id(), owner_before);
+            assert_eq!(tri.tds.generation(), generation_before);
         }
+        assert_eq!(result.expect("the duplicate is removable"), 1);
+        tri.validate()
+            .expect("repair restores the original topology");
+        assert_eq!(connectivity(&tri.tds), original_cells);
     }
 
     /// Return the facet index opposite the vertex not on the tested shared edge.
@@ -2944,6 +2856,87 @@ mod tests {
         let simplex = tri.tds.simplex(simplex_key).unwrap();
         let facet_idx = shared_edge_facet_index(simplex, v_a, v_b);
         simplex.neighbor_key(facet_idx).flatten()
+    }
+
+    #[test]
+    fn diagnostic_switch_keeps_neighbor_repair_local() {
+        crate::tests::check_retired_switch("DELAUNAY_FORCE_GLOBAL_NEIGHBOR_REBUILD", || {
+            let (mut tri, keys, _, _) = build_overshared_edge_fixture();
+            let issues = tri.detect_local_facet_issues(&keys).unwrap().unwrap();
+            let repair = tri
+                .repair_local_facet_issues_with_frontier(&issues, usize::MAX)
+                .unwrap();
+            // An empty frontier must leave the two unwired survivors alone.
+            let seeds = SimplexKeyBuffer::new();
+            assert_eq!(
+                tri.repair_neighbors_after_local_simplex_removal(&seeds, &[])
+                    .unwrap(),
+                0
+            );
+            assert!(
+                tri.repair_neighbors_after_local_simplex_removal(
+                    &seeds,
+                    &repair.frontier_simplices,
+                )
+                .unwrap()
+                    > 0
+            );
+        });
+    }
+
+    #[test]
+    fn failed_local_repair_preserves_frontier_error_and_unrelated_neighbors() {
+        // The first corrupt edge lies outside the frontier. A global retry would
+        // encounter that edge first and replace the local failure witness.
+        let (mut tri, unrelated, _, _) = build_overshared_edge_fixture();
+        let vertices = [[4.0, 0.0], [5.0, 0.0], [4.0, 1.0], [4.0, -1.0], [5.0, 1.0]].map(|p| {
+            tri.tds
+                .insert_vertex_with_mapping(vertex!(p).unwrap())
+                .unwrap()
+        });
+        let frontier = [2, 3, 4].map(|i| {
+            tri.tds
+                .insert_simplex_bypassing_topology_checks_for_test(
+                    Simplex::try_new_with_data(vec![vertices[0], vertices[1], vertices[i]], None)
+                        .unwrap(),
+                )
+                .unwrap()
+        });
+        let neighbors = |tds: &Tds<(), (), 2>| {
+            unrelated.map(|key| {
+                tds.simplex(key)
+                    .unwrap()
+                    .neighbor_keys()
+                    .unwrap()
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = neighbors(&tri.tds);
+        let source =
+            repair_neighbor_pointers_local(&mut tri.tds, &[], Some(&frontier)).unwrap_err();
+        assert_matches!(
+            source,
+            InsertionError::NonManifoldTopology {
+                simplex_count: 3,
+                ..
+            }
+        );
+        let (result, output) =
+            crate::tests::capture_trace("delaunay", tracing::Level::TRACE, || {
+                tri.repair_neighbors_after_local_simplex_removal(
+                    &SimplexKeyBuffer::new(),
+                    &frontier,
+                )
+            });
+        assert_eq!(
+            result,
+            Err(CavityFillingError::NeighborRebuild {
+                reason: source.into()
+            }
+            .into())
+        );
+        assert_eq!(neighbors(&tri.tds), before);
+        assert!(!output.contains("rebuilding neighbor pointers"), "{output}");
     }
 
     #[test]
@@ -3109,20 +3102,20 @@ mod tests {
     }
 
     #[test]
-    fn test_repair_local_facet_issues_rolls_back_invalid_public_repair() {
+    fn test_repair_local_facet_issues_rolls_back_invalid_internal_repair() {
         let (mut tri, original_simplices, _, _) = build_overshared_edge_fixture();
         let original_simplex_count = tri.tds.number_of_simplices();
         let original_vertex_count = tri.tds.number_of_vertices();
 
-        let result = tri
-            .local_facet_repair(&original_simplices)
+        let issues = tri
+            .detect_local_facet_issues(&original_simplices)
             .unwrap()
-            .expect("three simplices sharing one edge should produce a repair guard")
-            .repair(usize::MAX);
+            .unwrap();
+        let result = tri.repair_local_facet_issues_transactionally(&issues, usize::MAX);
 
         assert!(
             result.is_err(),
-            "public repair should reject an end state that fails full validation"
+            "internal repair should reject an end state that fails full validation"
         );
         assert_eq!(tri.tds.number_of_simplices(), original_simplex_count);
         assert_eq!(tri.tds.number_of_vertices(), original_vertex_count);
@@ -3139,11 +3132,11 @@ mod tests {
         let (mut tri, original_simplices, _, _) = build_overshared_edge_fixture();
         let original_simplex_count = tri.tds.number_of_simplices();
 
-        let result = tri
-            .local_facet_repair(&original_simplices)
+        let issues = tri
+            .detect_local_facet_issues(&original_simplices)
             .unwrap()
-            .expect("three simplices sharing one edge should produce a repair guard")
-            .repair(0);
+            .unwrap();
+        let result = tri.repair_local_facet_issues_transactionally(&issues, 0);
 
         assert_matches!(
             result,

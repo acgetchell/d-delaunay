@@ -24,6 +24,7 @@ from performance_artifacts import (
     ReleasePair,
     SourceState,
     ToolchainState,
+    ensure_distinct_paths,
     load_bundle,
     load_bundle_bytes,
     serialize_bundle,
@@ -48,6 +49,12 @@ HISTORICAL_RELEASE_TARGETS = (
     "locate",
     "realization_validation",
 )
+
+
+@pytest.mark.parametrize("alias", ["RUN.json", "Run.JSON"])
+def test_prospective_artifact_names_are_portably_distinct(tmp_path: Path, alias: str) -> None:
+    with pytest.raises(ValueError, match="must use distinct paths"):
+        ensure_distinct_paths({"evidence": tmp_path / "Run.json", "summary": tmp_path / alias})
 
 
 def source_state(version: str, *, current: bool) -> SourceState:
@@ -342,6 +349,8 @@ def test_smaller_suites_retain_complete_measurement_inventory(tmp_path: Path, su
         ("tool.rustc", json.dumps("rustc 1.97.0"), "rustc does not match report toolchain"),
         ("tool.rustc", None, "rustc does not match report toolchain"),
         ("tool.rustc", "not-json", "rustc must be a JSON-encoded compiler identity"),
+        ("delaunay.measurement-plan-sha256", "f" * 64, "measurement-plan-sha256 does not match"),
+        ("delaunay.configuration-sha256", "f" * 64, "configuration-sha256 does not match"),
         ("delaunay.cargo-profile", "dev", "Cargo profile does not match report toolchain"),
         ("dependency.criterion", "0.6.0", "Criterion version does not match report toolchain"),
         ("dependency.criterion", None, "Criterion version does not match report toolchain"),
@@ -690,6 +699,12 @@ def test_promotion_allows_supported_release_target_transition_with_one_sided_row
     assert transitioning.context.shared_completed_targets == RELEASE_TARGETS[:-1]
     assert transitioning.context.target_transition_blockers == ()
     transitioning.require_promotable()
+
+    # A target added by the current release cannot acquire baseline timings.
+    added = transitioning.rows[1]
+    fabricated = replace(original.rows[0], group=added.group, benchmark=added.benchmark, benchmark_id=added.benchmark_id)
+    with pytest.raises(ValueError, match=r"baseline.*locate"):
+        replace(transitioning, rows=(original.rows[0], fabricated))
 
 
 @pytest.mark.parametrize("shared_sample_count", [100, 50])

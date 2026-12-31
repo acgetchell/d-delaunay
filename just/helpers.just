@@ -52,6 +52,11 @@ _ensure-toolchain:
 _ensure-uv:
     uv run --locked --no-sync --no-python-downloads research-repo-tools --version > /dev/null
 
+# Figure recipes set DELAUNAY_BINARY to the repository-local perf binary.
+[private]
+_notebook-figure-cli:
+    {{ managed }} cargo build --locked --target-dir target --profile perf --features cli --bin delaunay
+
 [private]
 _pachner-stress-dim label vertices attempts validate_every output_dir mode:
     #!/usr/bin/env bash

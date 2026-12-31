@@ -41,9 +41,7 @@
 //! - 3D-5D: Higher-dimensional triangulations as documented in README.md
 
 use criterion::measurement::WallTime;
-use criterion::{
-    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group};
 use delaunay::DelaunayRefinementBuilder;
 use delaunay::flips::{FacetHandle, RidgeHandle, SimplexKey};
 use delaunay::prelude::collections::FastHashMap;
@@ -56,7 +54,7 @@ use delaunay::prelude::geometry::{
     AdaptiveKernel, CoordinateRange, ExactPredicates, Point, RobustKernel,
 };
 use delaunay::prelude::query::ConvexHull;
-use delaunay::prelude::tds::Tds;
+use delaunay::prelude::tds::{Tds, VertexKey};
 use delaunay::prelude::triangulation::{Triangulation, TriangulationBuilder};
 use std::{cell::LazyCell, env, hint::black_box, num::NonZeroUsize, sync::Once};
 
@@ -341,17 +339,8 @@ fn api_benchmark_entries() -> Vec<ApiBenchmarkEntry> {
 
 /// Pre-computed seeds for each calibrated (dimension, count) pair.
 ///
-/// These were discovered using `DELAUNAY_BENCH_DISCOVER_SEEDS=1` and eliminate
-/// the expensive runtime seed search from the benchmark hot path.
-///
-/// To refresh seeds (e.g. after algorithm changes that invalidate them), run:
-///
-/// ```bash
-/// DELAUNAY_BENCH_DISCOVER_SEEDS=1 cargo bench --profile perf --bench ci_performance_suite
-/// ```
-///
-/// (Use a Criterion filter for individual cases, e.g.
-///  `-- "tds_new_5d/tds_new/12"`)
+/// Refresh candidates explicitly with `--discover-seeds [filter] [limit]`.
+/// Normal Criterion runs always verify the committed inputs.
 const KNOWN_SEEDS: &[(usize, usize, u64)] = &[
     (2, CANARY_COUNT_2D, 4042),
     (3, CANARY_COUNT_3D, 873),
@@ -401,7 +390,6 @@ fn print_manifest_once() {
 /// silently changing data during a benchmark run would invalidate longitudinal
 /// comparisons.
 fn prepare_data<const D: usize>(
-    dim_seed: u64,
     count: usize,
     bounds: CoordinateRange<f64>,
     attempts: NonZeroUsize,
@@ -409,67 +397,50 @@ fn prepare_data<const D: usize>(
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    // Fast path: use the pre-computed seed (single verification construction)
-    if let Some(seed) = known_seed(D, count) {
-        if let Some(result) = find_seed_vertices::<D>(seed, count, bounds, 1, attempts) {
-            return result;
-        }
-
-        if !discover_seeds_enabled() {
-            abort_benchmark(format_args!(
-                "committed well-conditioned benchmark fixture failed for {D}D/{count} at seed {seed}; rerun with DELAUNAY_BENCH_DISCOVER_SEEDS=1 to discover and review a replacement"
-            ));
-        }
-    } else if !discover_seeds_enabled() {
-        abort_benchmark(format_args!(
-            "no committed well-conditioned benchmark fixture exists for {D}D/{count}; discovery must be requested explicitly"
-        ));
-    }
-
-    // Explicit discovery path only.
-    let base_seed = dim_seed.wrapping_add(count as u64);
-    let search_limit = seed_search_limit();
-    find_seed_vertices::<D>(base_seed, count, bounds, search_limit, attempts).or_abort(
-        format_args!(
-            "No stable benchmark seed found for {D}D/{count}: \
-                 start_seed={base_seed}; search_limit={search_limit}; bounds={bounds}"
-        ),
-    )
+    let seed =
+        known_seed(D, count).or_abort(format_args!("missing committed fixture for {D}D/{count}"));
+    find_seed_vertices::<D>(seed, count, bounds, 1, attempts).or_abort(format_args!(
+        "committed fixture failed for {D}D/{count} at seed {seed}. Run --discover-seeds to review a replacement"
+    ))
 }
 
-fn prepare_dt<const D: usize>(dim_seed: u64, count: usize) -> BenchTriangulation<D>
+fn prepare_dt<const D: usize>(count: usize) -> BenchTriangulation<D>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
     let attempts = retry_attempts(6);
-    let (seed, _, vertices) = prepare_data::<D>(dim_seed, count, bounds, attempts);
+    let (seed, _, vertices) = prepare_data::<D>(count, bounds, attempts);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
         base_seed: Some(seed),
     });
 
-    DelaunayTriangulation::builder(&vertices)
+    let owner = DelaunayTriangulation::builder(&vertices)
         .construction_options(options)
         .build()
-        .or_abort()
+        .or_abort();
+    require_vertex_count(&owner, count);
+    owner
 }
 
-fn prepare_adv_dt<const D: usize>(dim_seed: u64, count: usize) -> BenchTriangulation<D>
+fn prepare_adv_dt<const D: usize>(count: usize) -> BenchTriangulation<D>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
     let attempts = retry_attempts(8);
-    let (seed, _, vertices) = prepare_adv_data::<D>(dim_seed, count, attempts);
+    let (seed, _, vertices) = prepare_adv_data::<D>(count, attempts);
     let options = ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
         attempts,
         base_seed: Some(seed),
     });
 
-    DelaunayTriangulation::builder(&vertices)
+    let owner = DelaunayTriangulation::builder(&vertices)
         .construction_options(options)
         .build()
-        .or_abort()
+        .or_abort();
+    require_vertex_count(&owner, count);
+    owner
 }
 
 /// Export a valid Delaunay triangulation through public iterators for explicit reimport.
@@ -601,7 +572,7 @@ where
         if DelaunayTriangulation::builder(&vertices)
             .construction_options(options)
             .build()
-            .is_ok()
+            .is_ok_and(|owner| owner.number_of_vertices() == count)
         {
             return Some((candidate_seed, points, vertices));
         }
@@ -628,47 +599,43 @@ where
     DelaunayTriangulation::builder(&vertices)
         .construction_options(options)
         .build()
-        .is_ok()
+        .is_ok_and(|owner| owner.number_of_vertices() == count)
         .then_some((seed, points, vertices))
 }
 
 fn prepare_adv_data<const D: usize>(
-    dim_seed: u64,
     count: usize,
     attempts: NonZeroUsize,
 ) -> (u64, Vec<Point<D>>, Vec<Vertex<(), D>>)
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    if !discover_seeds_enabled()
-        && let Some(seed) = known_adv_seed(D, count)
-    {
-        if let Some(result) = stable_adv_points::<D>(seed, count, attempts) {
-            return result;
-        }
+    let seed = known_adv_seed(D, count).or_abort(format_args!(
+        "missing committed adversarial fixture for {D}D/{count}"
+    ));
+    stable_adv_points::<D>(seed, count, attempts).or_abort(format_args!(
+        "committed adversarial fixture failed for {D}D/{count} at seed {seed}. Run --discover-seeds to review a replacement"
+    ))
+}
 
-        abort_benchmark(format_args!(
-            "committed adversarial benchmark fixture failed for {D}D/{count} at seed {seed}; rerun with DELAUNAY_BENCH_DISCOVER_SEEDS=1 to discover and review a replacement"
-        ));
-    } else if !discover_seeds_enabled() {
-        abort_benchmark(format_args!(
-            "no committed adversarial benchmark fixture exists for {D}D/{count}; discovery must be requested explicitly"
-        ));
-    }
-
+fn discover_adversarial_seed<const D: usize>(
+    dim_seed: u64,
+    count: usize,
+    attempts: NonZeroUsize,
+    search_limit: usize,
+) where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
     let start_seed = dim_seed
         .wrapping_mul(17)
         .wrapping_add(count as u64)
         .wrapping_add(0xA5A5_A5A5);
-    let search_limit = seed_search_limit();
 
     for offset in 0..search_limit {
         let candidate_seed = start_seed.wrapping_add(offset as u64);
-        if let Some(result) = stable_adv_points::<D>(candidate_seed, count, attempts) {
-            if discover_seeds_enabled() {
-                println!("ADV_SEED {D} {count} {candidate_seed}");
-            }
-            return result;
+        if stable_adv_points::<D>(candidate_seed, count, attempts).is_some() {
+            println!("ADV_SEED {D} {count} {candidate_seed}");
+            return;
         }
     }
 
@@ -953,42 +920,120 @@ fn bench_k3_roundtrip_case<const D: usize>(
     });
 }
 
-fn discover_seeds_enabled() -> bool {
-    env::var("DELAUNAY_BENCH_DISCOVER_SEEDS").is_ok_and(|value| value != "0")
+/// Diagnostics run before Criterion is created and never enter its measurement loop.
+#[derive(Clone, Copy)]
+enum ConstructionTask {
+    DiscoverSeeds { limit: usize },
+    ExportMetrics,
 }
 
-/// Return positional Criterion filter arguments from the current benchmark invocation.
-fn criterion_filters() -> Vec<String> {
-    env::args()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .collect()
+fn construction_task<const D: usize>(
+    task: ConstructionTask,
+    filter: &str,
+    dim_seed: u64,
+    count: usize,
+) -> usize
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let mut matched = 0;
+    for adversarial in [false, true] {
+        let dataset = if adversarial {
+            "tds_new_adversarial"
+        } else {
+            "tds_new"
+        };
+        let id = format!("tds_new_{D}d/{dataset}/{count}");
+        if !id.contains(filter) {
+            continue;
+        }
+        matched += 1;
+        let attempts = retry_attempts(if adversarial { 8 } else { 6 });
+        let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
+        match task {
+            ConstructionTask::DiscoverSeeds { limit } => {
+                if adversarial {
+                    discover_adversarial_seed::<D>(dim_seed, count, attempts, limit);
+                } else {
+                    let start = dim_seed.wrapping_add(count as u64);
+                    let (seed, _, _) = find_seed_vertices::<D>(
+                        start, count, bounds, limit, attempts,
+                    )
+                    .or_abort(format_args!(
+                        "seed_search_failed dim={D} count={count} start_seed={start} limit={limit}"
+                    ));
+                    println!("seed_search_found dim={D} count={count} seed={seed}");
+                }
+            }
+            ConstructionTask::ExportMetrics => {
+                let (seed, _, vertices) = if adversarial {
+                    prepare_adv_data::<D>(count, attempts)
+                } else {
+                    prepare_data::<D>(count, bounds, attempts)
+                };
+                let options =
+                    ConstructionOptions::default().with_retry_policy(RetryPolicy::Shuffled {
+                        attempts,
+                        base_seed: Some(seed),
+                    });
+                emit_construction_metric::<D>(&id, &vertices, options);
+            }
+        }
+    }
+    matched
 }
 
-/// Return whether a benchmark ID matches at least one Criterion-style substring filter.
-fn filter_matches_benchmark(filters: &[String], benchmark_id: &str) -> bool {
-    filters.iter().any(|filter| benchmark_id.contains(filter))
+fn main() {
+    // Cargo appends --bench. All ordinary invocations belong to Criterion,
+    // including --test, --list and their filters.
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    if args.last().is_some_and(|arg| arg == "--bench") {
+        args.pop();
+    }
+    let task = match args.first().map(String::as_str) {
+        Some("--discover-seeds") => {
+            let limit = args.get(2).map_or(2000, |arg| {
+                arg.parse::<NonZeroUsize>()
+                    .unwrap_or_else(|_| {
+                        abort_benchmark(format_args!("expected a positive seed search limit"))
+                    })
+                    .get()
+            });
+            ConstructionTask::DiscoverSeeds { limit }
+        }
+        Some("--export-metrics") if args.len() <= 2 => ConstructionTask::ExportMetrics,
+        Some("--export-metrics") => {
+            abort_benchmark(format_args!("expected --export-metrics [filter]"))
+        }
+        _ => {
+            benches();
+            Criterion::default().configure_from_args().final_summary();
+            return;
+        }
+    };
+    let filter = args.get(1).map_or("", String::as_str);
+    if args.len() > 3 || filter.starts_with('-') {
+        abort_benchmark(format_args!(
+            "expected a construction filter, optionally followed by a discovery limit"
+        ));
+    }
+    let matched = construction_task::<2>(task, filter, 42, CANARY_COUNT_2D)
+        + construction_task::<3>(task, filter, 123, CANARY_COUNT_3D)
+        + construction_task::<4>(task, filter, 456, CANARY_COUNT_4D)
+        + construction_task::<5>(task, filter, 789, CANARY_COUNT_5D);
+    if matched == 0 {
+        abort_benchmark(format_args!("no construction cases match {filter:?}"));
+    }
 }
 
-/// Return whether a benchmark ID should run for the provided filters.
-fn benchmark_selected(filters: &[String], benchmark_id: &str) -> bool {
-    filters.is_empty() || filter_matches_benchmark(filters, benchmark_id)
-}
-
-/// Return whether the benchmark should emit construction metrics without sampling.
-///
-/// This is a release-tooling escape hatch for refreshing generated simplex
-/// counts with a filtered `tds_new` run. Any present value except `0` enables
-/// the metric-only path.
-fn export_metrics_enabled() -> bool {
-    env::var("DELAUNAY_BENCH_EXPORT_METRICS").is_ok_and(|value| value != "0")
-}
-
-fn seed_search_limit() -> usize {
-    env::var("DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(2000)
+/// The label and throughput must describe the constructed mesh.
+fn require_vertex_count<const D: usize>(owner: &BenchTriangulation<D>, expected: usize) {
+    let actual = owner.number_of_vertices();
+    if actual != expected {
+        abort_benchmark(format_args!(
+            "{D}D construction retained {actual} vertices, expected {expected}"
+        ));
+    }
 }
 
 /// Emit one parseable construction metric line for the generated report.
@@ -1008,117 +1053,22 @@ fn emit_construction_metric<const D: usize>(
         .construction_options(options)
         .build()
         .or_abort();
+    require_vertex_count(&dt, vertices.len());
     println!(
         "api_benchmark_metric benchmark_id={benchmark_id} vertices={} simplices={}",
-        vertices.len(),
+        dt.number_of_vertices(),
         dt.number_of_simplices()
     );
 }
 
-/// Fixed seeds for deterministic triangulation generation across benchmark runs.
-/// Reusing each seed keeps fixture selection reproducible for performance comparisons.
-/// Each dimension has its own seed; this does not establish statistical independence.
-///
-/// Macro to reduce duplication in dimensional benchmark functions
+/// Use the committed construction inputs for each calibrated dimension.
 macro_rules! benchmark_tds_new_dimension {
-    ($dim:literal, $func_name:ident, $seed:literal, $count:expr) => {
+    ($dim:literal, $func_name:ident, $count:expr) => {
         /// Benchmark triangulation creation for D-dimensional triangulations
-        #[expect(
-            clippy::too_many_lines,
-            reason = "dimension-specific benchmark macro keeps setup and measurements together"
-        )]
         fn $func_name(c: &mut Criterion) {
             print_manifest_once();
             let count = $count;
 
-            // Opt-in helper for discovering stable seeds without paying Criterion warmup/
-            // measurement cost per seed.
-            //
-            // NOTE: This helper is intentionally per calibrated benchmark case.
-            // It returns early on the first successful seed (and panics on failure),
-            // so it is meant to be run with a Criterion filter, for example:
-            //
-            //     cargo bench --profile perf --bench ci_performance_suite -- 'tds_new_3d/tds_new/750'
-            //
-            // The seed table should contain exactly this calibrated count for each
-            // dimension/dataset pair; runtime search is only a refresh fallback.
-            //
-            // We avoid `std::process::exit` here so that destructors run and Criterion
-            // can clean up state on both success and failure.
-            if discover_seeds_enabled() {
-                let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
-                let filters = criterion_filters();
-
-                let bench_id = format!("tds_new_{}d/tds_new/{count}", stringify!($dim));
-                let adv_bench_id =
-                    format!("tds_new_{}d/tds_new_adversarial/{count}", stringify!($dim));
-
-                if !filters.is_empty() && filter_matches_benchmark(&filters, &adv_bench_id) {
-                    let attempts = retry_attempts(8);
-                    let _ = prepare_adv_data::<$dim>($seed, count, attempts);
-                    return;
-                }
-
-                if benchmark_selected(&filters, &bench_id) {
-                    let seed = ($seed as u64).wrapping_add(count as u64);
-                    let limit = seed_search_limit();
-                    let attempts = retry_attempts(6);
-
-                    if let Some((candidate_seed, _, _)) =
-                        find_seed_vertices::<$dim>(seed, count, bounds, limit, attempts)
-                    {
-                        println!(
-                            "seed_search_found dim={} count={} seed={}",
-                            $dim, count, candidate_seed
-                        );
-                        return;
-                    }
-
-                    abort_benchmark(format_args!(
-                        "seed_search_failed dim={} count={} start_seed={} limit={}",
-                        $dim, count, seed, limit
-                    ));
-                }
-
-                // No filter matched this benchmark function; do nothing.
-                return;
-            }
-
-            if export_metrics_enabled() {
-                let filters = criterion_filters();
-                let bench_id = format!("tds_new_{}d/tds_new/{count}", stringify!($dim));
-                let adv_bench_id =
-                    format!("tds_new_{}d/tds_new_adversarial/{count}", stringify!($dim));
-
-                if benchmark_selected(&filters, &bench_id) {
-                    let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
-                    let attempts = retry_attempts(6);
-                    let (seed, _, vertices) = prepare_data::<$dim>($seed, count, bounds, attempts);
-                    let options = ConstructionOptions::default().with_retry_policy(
-                        RetryPolicy::Shuffled {
-                            attempts,
-                            base_seed: Some(seed),
-                        },
-                    );
-                    emit_construction_metric::<$dim>(&bench_id, &vertices, options);
-                }
-
-                if benchmark_selected(&filters, &adv_bench_id) {
-                    let attempts = retry_attempts(8);
-                    let (seed, _, vertices) = prepare_adv_data::<$dim>($seed, count, attempts);
-                    let options = ConstructionOptions::default().with_retry_policy(
-                        RetryPolicy::Shuffled {
-                            attempts,
-                            base_seed: Some(seed),
-                        },
-                    );
-                    emit_construction_metric::<$dim>(&adv_bench_id, &vertices, options);
-                }
-                return;
-            }
-
-            let bench_id = format!("tds_new_{}d/tds_new/{count}", stringify!($dim));
-            let adv_bench_id = format!("tds_new_{}d/tds_new_adversarial/{count}", stringify!($dim));
             let mut group = c.benchmark_group(concat!("tds_new_", stringify!($dim), "d"));
 
             // The calibrated construction cases are intentionally larger than
@@ -1134,7 +1084,7 @@ macro_rules! benchmark_tds_new_dimension {
                     let bounds = CoordinateRange::try_new(-100.0_f64, 100.0).or_abort();
                     let attempts = retry_attempts(6);
                     let (seed, points, vertices) =
-                        prepare_data::<$dim>($seed, count, bounds, attempts);
+                        prepare_data::<$dim>(count, bounds, attempts);
                     let sample_points = points.iter().take(5).collect::<Vec<_>>();
 
                     // In benchmarks we compile in release mode, where the default retry policy is
@@ -1145,7 +1095,6 @@ macro_rules! benchmark_tds_new_dimension {
                         attempts,
                         base_seed: Some(seed),
                     });
-                    emit_construction_metric::<$dim>(&bench_id, &vertices, options);
 
                     b.iter_batched(|| (), |()| {
                         match DelaunayTriangulation::builder(&vertices)
@@ -1176,7 +1125,7 @@ macro_rules! benchmark_tds_new_dimension {
                 |b, &count| {
                         let attempts = retry_attempts(8);
                         let (seed, points, vertices) =
-                            prepare_adv_data::<$dim>($seed, count, attempts);
+                            prepare_adv_data::<$dim>(count, attempts);
                         let sample_points = points.iter().take(5).collect::<Vec<_>>();
                         let options = ConstructionOptions::default().with_retry_policy(
                             RetryPolicy::Shuffled {
@@ -1184,7 +1133,6 @@ macro_rules! benchmark_tds_new_dimension {
                                 base_seed: Some(seed),
                             },
                         );
-                        emit_construction_metric::<$dim>(&adv_bench_id, &vertices, options);
 
                         b.iter_batched(|| (), |()| {
                             match DelaunayTriangulation::builder(&vertices)
@@ -1215,10 +1163,10 @@ macro_rules! benchmark_tds_new_dimension {
 }
 
 // Generate benchmark functions using the macro
-benchmark_tds_new_dimension!(2, benchmark_tds_new_2d, 42, CANARY_COUNT_2D);
-benchmark_tds_new_dimension!(3, benchmark_tds_new_3d, 123, CANARY_COUNT_3D);
-benchmark_tds_new_dimension!(4, benchmark_tds_new_4d, 456, CANARY_COUNT_4D);
-benchmark_tds_new_dimension!(5, benchmark_tds_new_5d, 789, CANARY_COUNT_5D);
+benchmark_tds_new_dimension!(2, benchmark_tds_new_2d, CANARY_COUNT_2D);
+benchmark_tds_new_dimension!(3, benchmark_tds_new_3d, CANARY_COUNT_3D);
+benchmark_tds_new_dimension!(4, benchmark_tds_new_4d, CANARY_COUNT_4D);
+benchmark_tds_new_dimension!(5, benchmark_tds_new_5d, CANARY_COUNT_5D);
 
 fn bench_boundary_case<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
@@ -1450,6 +1398,21 @@ fn bench_delaunay_validation_case<const D: usize>(
     );
 }
 
+fn insert_batch<const D: usize>(
+    dt: &mut BenchTriangulation<D>,
+    vertices: &[Vertex<(), D>],
+    mut inserted: impl FnMut(VertexKey),
+) {
+    for &vertex in vertices {
+        match black_box(dt.insert_vertex(vertex)) {
+            Ok(key) => inserted(key),
+            Err(error) => abort_benchmark(format_args!(
+                "{D}D incremental insert should succeed: {error}"
+            )),
+        }
+    }
+}
+
 fn bench_insert_case<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     dimension: usize,
@@ -1457,24 +1420,33 @@ fn bench_insert_case<const D: usize>(
     count: usize,
     base_dt: &BenchTriangulation<D>,
     insert_vertices: &[Vertex<(), D>],
-) {
+) where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let preflight = Once::new();
     group.throughput(Throughput::Elements(count as u64));
     group.bench_function(
         BenchmarkId::new(format!("insert_{dimension}d{}", dataset.suffix()), count),
         |b| {
+            preflight.call_once(|| {
+                assert_eq!(insert_vertices.len(), count);
+                let mut dt = base_dt.clone();
+                let mut keys = Vec::with_capacity(count);
+                insert_batch(&mut dt, insert_vertices, |key| keys.push(key));
+                assert_eq!(
+                    dt.number_of_vertices(),
+                    base_dt.number_of_vertices() + count
+                );
+                assert_eq!(keys.len(), count);
+                for (key, vertex) in keys.into_iter().zip(insert_vertices) {
+                    assert_eq!(dt.vertex_uuid_from_key(key), Some(vertex.uuid()));
+                }
+                dt.validate().or_abort();
+            });
             b.iter_batched_ref(
                 || (base_dt.clone(), insert_vertices.to_vec()),
                 |(dt, vertices)| {
-                    for &vertex in vertices.iter() {
-                        match black_box(dt.insert_vertex(vertex)) {
-                            Ok(_) => {}
-                            Err(error) => {
-                                abort_benchmark(format_args!(
-                                    "{dimension}D incremental insert should succeed: {error}"
-                                ));
-                            }
-                        }
-                    }
+                    insert_batch(dt, vertices, |_| {});
                     black_box(dt);
                 },
                 BatchSize::LargeInput,
@@ -1581,13 +1553,10 @@ fn bench_proof_boundary_case<const D: usize>(
 
 fn benchmark_boundary_facets(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("boundary_facets");
     group.sample_size(25);
 
-    let dt_2d = prepare_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d = prepare_dt::<2>(CANARY_COUNT_2D);
     bench_boundary_case(
         &mut group,
         2,
@@ -1595,7 +1564,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         CANARY_COUNT_2D,
         &dt_2d,
     );
-    let dt_2d_adversarial = prepare_adv_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d_adversarial = prepare_adv_dt::<2>(CANARY_COUNT_2D);
     bench_boundary_case(
         &mut group,
         2,
@@ -1604,7 +1573,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         &dt_2d_adversarial,
     );
 
-    let dt_3d = prepare_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d = prepare_dt::<3>(CANARY_COUNT_3D);
     bench_boundary_case(
         &mut group,
         3,
@@ -1612,7 +1581,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         CANARY_COUNT_3D,
         &dt_3d,
     );
-    let dt_3d_adversarial = prepare_adv_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d_adversarial = prepare_adv_dt::<3>(CANARY_COUNT_3D);
     bench_boundary_case(
         &mut group,
         3,
@@ -1621,7 +1590,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         &dt_3d_adversarial,
     );
 
-    let dt_4d = prepare_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d = prepare_dt::<4>(CANARY_COUNT_4D);
     bench_boundary_case(
         &mut group,
         4,
@@ -1629,7 +1598,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         CANARY_COUNT_4D,
         &dt_4d,
     );
-    let dt_4d_adversarial = prepare_adv_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d_adversarial = prepare_adv_dt::<4>(CANARY_COUNT_4D);
     bench_boundary_case(
         &mut group,
         4,
@@ -1638,7 +1607,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         &dt_4d_adversarial,
     );
 
-    let dt_5d = prepare_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d = prepare_dt::<5>(CANARY_COUNT_5D);
     bench_boundary_case(
         &mut group,
         5,
@@ -1646,7 +1615,7 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
         CANARY_COUNT_5D,
         &dt_5d,
     );
-    let dt_5d_adversarial = prepare_adv_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d_adversarial = prepare_adv_dt::<5>(CANARY_COUNT_5D);
     bench_boundary_case(
         &mut group,
         5,
@@ -1660,13 +1629,10 @@ fn benchmark_boundary_facets(c: &mut Criterion) {
 
 fn benchmark_convex_hull(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("convex_hull");
     group.sample_size(20);
 
-    let dt_2d = prepare_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d = prepare_dt::<2>(CANARY_COUNT_2D);
     bench_hull_case(
         &mut group,
         2,
@@ -1674,7 +1640,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         CANARY_COUNT_2D,
         &dt_2d,
     );
-    let dt_2d_adversarial = prepare_adv_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d_adversarial = prepare_adv_dt::<2>(CANARY_COUNT_2D);
     bench_hull_case(
         &mut group,
         2,
@@ -1683,7 +1649,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         &dt_2d_adversarial,
     );
 
-    let dt_3d = prepare_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d = prepare_dt::<3>(CANARY_COUNT_3D);
     bench_hull_case(
         &mut group,
         3,
@@ -1691,7 +1657,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         CANARY_COUNT_3D,
         &dt_3d,
     );
-    let dt_3d_adversarial = prepare_adv_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d_adversarial = prepare_adv_dt::<3>(CANARY_COUNT_3D);
     bench_hull_case(
         &mut group,
         3,
@@ -1700,7 +1666,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         &dt_3d_adversarial,
     );
 
-    let dt_4d = prepare_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d = prepare_dt::<4>(CANARY_COUNT_4D);
     bench_hull_case(
         &mut group,
         4,
@@ -1708,7 +1674,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         CANARY_COUNT_4D,
         &dt_4d,
     );
-    let dt_4d_adversarial = prepare_adv_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d_adversarial = prepare_adv_dt::<4>(CANARY_COUNT_4D);
     bench_hull_case(
         &mut group,
         4,
@@ -1717,7 +1683,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         &dt_4d_adversarial,
     );
 
-    let dt_5d = prepare_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d = prepare_dt::<5>(CANARY_COUNT_5D);
     bench_hull_case(
         &mut group,
         5,
@@ -1725,7 +1691,7 @@ fn benchmark_convex_hull(c: &mut Criterion) {
         CANARY_COUNT_5D,
         &dt_5d,
     );
-    let dt_5d_adversarial = prepare_adv_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d_adversarial = prepare_adv_dt::<5>(CANARY_COUNT_5D);
     bench_hull_case(
         &mut group,
         5,
@@ -1739,13 +1705,10 @@ fn benchmark_convex_hull(c: &mut Criterion) {
 
 fn benchmark_convex_hull_queries(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("convex_hull_queries");
     group.sample_size(20);
 
-    let dt_3d = prepare_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d = prepare_dt::<3>(CANARY_COUNT_3D);
     bench_hull_query_case(
         &mut group,
         3,
@@ -1753,7 +1716,7 @@ fn benchmark_convex_hull_queries(c: &mut Criterion) {
         CANARY_COUNT_3D,
         &dt_3d,
     );
-    let dt_3d_adversarial = prepare_adv_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d_adversarial = prepare_adv_dt::<3>(CANARY_COUNT_3D);
     bench_hull_query_case(
         &mut group,
         3,
@@ -1768,13 +1731,12 @@ fn benchmark_convex_hull_queries(c: &mut Criterion) {
 fn bench_validation_dimension<const D: usize>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     dimension: usize,
-    seed: u64,
     count: usize,
     include_cumulative_validation: bool,
 ) where
     AdaptiveKernel<f64>: ExactPredicates<D>,
 {
-    let triangulation = prepare_dt::<D>(seed, count);
+    let triangulation = prepare_dt::<D>(count);
     if include_cumulative_validation {
         bench_validate_case(
             group,
@@ -1792,7 +1754,7 @@ fn bench_validation_dimension<const D: usize>(
         &triangulation,
     );
 
-    let adversarial = prepare_adv_dt::<D>(seed, count);
+    let adversarial = prepare_adv_dt::<D>(count);
     if include_cumulative_validation {
         bench_validate_case(group, dimension, Dataset::Adversarial, count, &adversarial);
     }
@@ -1801,29 +1763,23 @@ fn bench_validation_dimension<const D: usize>(
 
 fn benchmark_validation(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("validation");
     group.sample_size(15);
 
-    bench_validation_dimension::<2>(&mut group, 2, 42, CANARY_COUNT_2D, true);
-    bench_validation_dimension::<3>(&mut group, 3, 123, CANARY_COUNT_3D, true);
-    bench_validation_dimension::<4>(&mut group, 4, 456, CANARY_COUNT_4D, true);
-    bench_validation_dimension::<5>(&mut group, 5, 789, CANARY_COUNT_5D, true);
+    bench_validation_dimension::<2>(&mut group, 2, CANARY_COUNT_2D, true);
+    bench_validation_dimension::<3>(&mut group, 3, CANARY_COUNT_3D, true);
+    bench_validation_dimension::<4>(&mut group, 4, CANARY_COUNT_4D, true);
+    bench_validation_dimension::<5>(&mut group, 5, CANARY_COUNT_5D, true);
 
     group.finish();
 }
 
 fn benchmark_insert(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("incremental_insert");
     group.sample_size(15);
 
-    let dt_2d = prepare_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d = prepare_dt::<2>(CANARY_COUNT_2D);
     let insert_2d = prepare_inserts::<2>(42, INSERT_BATCH_COUNT_2D_3D, Dataset::WellConditioned);
     bench_insert_case(
         &mut group,
@@ -1833,7 +1789,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &dt_2d,
         &insert_2d,
     );
-    let dt_2d_adversarial = prepare_adv_dt::<2>(42, CANARY_COUNT_2D);
+    let dt_2d_adversarial = prepare_adv_dt::<2>(CANARY_COUNT_2D);
     let insert_2d_adversarial =
         prepare_inserts::<2>(42, INSERT_BATCH_COUNT_2D_3D, Dataset::Adversarial);
     bench_insert_case(
@@ -1845,7 +1801,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &insert_2d_adversarial,
     );
 
-    let dt_3d = prepare_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d = prepare_dt::<3>(CANARY_COUNT_3D);
     let insert_3d = prepare_inserts::<3>(123, INSERT_BATCH_COUNT_2D_3D, Dataset::WellConditioned);
     bench_insert_case(
         &mut group,
@@ -1855,7 +1811,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &dt_3d,
         &insert_3d,
     );
-    let dt_3d_adversarial = prepare_adv_dt::<3>(123, CANARY_COUNT_3D);
+    let dt_3d_adversarial = prepare_adv_dt::<3>(CANARY_COUNT_3D);
     let insert_3d_adversarial =
         prepare_inserts::<3>(123, INSERT_BATCH_COUNT_2D_3D, Dataset::Adversarial);
     bench_insert_case(
@@ -1867,7 +1823,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &insert_3d_adversarial,
     );
 
-    let dt_4d = prepare_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d = prepare_dt::<4>(CANARY_COUNT_4D);
     let insert_4d = prepare_inserts::<4>(456, INSERT_BATCH_COUNT_4D, Dataset::WellConditioned);
     bench_insert_case(
         &mut group,
@@ -1877,7 +1833,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &dt_4d,
         &insert_4d,
     );
-    let dt_4d_adversarial = prepare_adv_dt::<4>(456, CANARY_COUNT_4D);
+    let dt_4d_adversarial = prepare_adv_dt::<4>(CANARY_COUNT_4D);
     let insert_4d_adversarial =
         prepare_inserts::<4>(456, INSERT_BATCH_COUNT_4D, Dataset::Adversarial);
     bench_insert_case(
@@ -1889,7 +1845,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &insert_4d_adversarial,
     );
 
-    let dt_5d = prepare_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d = prepare_dt::<5>(CANARY_COUNT_5D);
     let insert_5d = prepare_inserts::<5>(789, INSERT_BATCH_COUNT_5D, Dataset::WellConditioned);
     bench_insert_case(
         &mut group,
@@ -1899,7 +1855,7 @@ fn benchmark_insert(c: &mut Criterion) {
         &dt_5d,
         &insert_5d,
     );
-    let dt_5d_adversarial = prepare_adv_dt::<5>(789, CANARY_COUNT_5D);
+    let dt_5d_adversarial = prepare_adv_dt::<5>(CANARY_COUNT_5D);
     let insert_5d_adversarial =
         prepare_inserts::<5>(789, INSERT_BATCH_COUNT_5D, Dataset::Adversarial);
     bench_insert_case(
@@ -1916,9 +1872,6 @@ fn benchmark_insert(c: &mut Criterion) {
 
 fn benchmark_explicit_import(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("explicit_import");
     group.sample_size(10);
 
@@ -1932,9 +1885,6 @@ fn benchmark_explicit_import(c: &mut Criterion) {
 
 fn benchmark_proof_boundaries(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
     let mut group = c.benchmark_group("proof_boundaries");
     group.sample_size(10);
 
@@ -1949,9 +1899,6 @@ fn benchmark_proof_boundaries(c: &mut Criterion) {
 /// Registers the complete 2D-5D public bistellar flip benchmark matrix.
 fn benchmark_bistellar_flips(c: &mut Criterion) {
     print_manifest_once();
-    if discover_seeds_enabled() {
-        return;
-    }
 
     bench_bistellar_flips_2d(c);
     bench_bistellar_flips_3d(c);
@@ -2121,4 +2068,3 @@ criterion_group!(
         benchmark_proof_boundaries,
         benchmark_bistellar_flips
 );
-criterion_main!(benches);

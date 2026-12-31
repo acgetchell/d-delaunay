@@ -353,10 +353,10 @@ mod tests {
         // Error mapping is dimension-independent; the Delaunay owner itself
         // requires an exact-predicate dimension supported by its kernel.
         for mapped in [
-            crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::map_orientation_canonicalization_error(*source.clone()),
+            crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::map_orientation_canonicalization_error(*source.clone()).into(),
             crate::DelaunayTriangulation::<AdaptiveKernel<f64>, (), (), 2>::map_insertion_error(*source.clone()),
         ] {
-            assert_matches!(&mapped, crate::TriangulationConstructionError::InsertionRealizationValidation {
+            assert_matches!(&mapped, crate::DelaunayConstructionFailure::InsertionRealizationValidation {
                 source: TriangulationRealizationValidationError::PredicateFailed {
                     source: CoordinateConversionError::UnsupportedMatrixDimension { requested: 8, max: 7 }, ..
                 }

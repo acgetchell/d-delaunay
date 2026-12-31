@@ -169,7 +169,7 @@ pub enum InsertionResult {
     Inserted,
     /// The vertex was skipped due to duplicate coordinates.
     SkippedDuplicate,
-    /// The vertex was skipped due to geometric degeneracy after retries.
+    /// A dependent bootstrap prefix was skipped immediately or geometric retries were exhausted.
     SkippedDegeneracy,
 }
 
@@ -191,7 +191,8 @@ pub enum InsertionResult {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InsertionStatistics {
-    /// Number of insertion attempts (1 = success on first try, >1 = needed perturbation)
+    /// Number of insertion attempts. A single attempt can insert, reject a duplicate,
+    /// or skip a dependent bootstrap point. Check [`Self::success`] for the outcome.
     pub attempts: usize,
     /// Number of simplices removed during repair
     pub simplices_removed_during_repair: usize,
@@ -343,6 +344,16 @@ impl DelaunayInsertionState {
             use_global_repair_fallback: true,
         }
     }
+}
+
+/// Published vertex and optional starting simplex returned by strict insertion.
+/// A later edit can invalidate the hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsertedVertex {
+    /// Key of the inserted vertex in this owner.
+    pub vertex_key: VertexKey,
+    /// An incident simplex, when one exists at publication.
+    pub hint: Option<SimplexKey>,
 }
 
 /// Outcome of a single-vertex insertion attempt.

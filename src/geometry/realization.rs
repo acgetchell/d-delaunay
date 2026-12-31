@@ -41,6 +41,7 @@
 
 use std::cmp::Ordering;
 
+use la_stack::BigRational;
 use thiserror::Error;
 
 use crate::core::collections::{MAX_PRACTICAL_DIMENSION_SIZE, SmallBuffer, collect_bounded};
@@ -50,7 +51,7 @@ use crate::geometry::predicates::Orientation;
 use crate::geometry::robust_predicates::robust_orientation;
 use crate::geometry::traits::coordinate::{CoordinateConversionError, InvalidCoordinateValue};
 use crate::geometry::util::simplex_lp::{
-    IntersectionLinearProgramResult, coordinates_are_identical,
+    IntersectionLinearProgramResult, coordinates_are_identical, intersection_of_exact_lifts,
     intersection_via_legacy_active_sets, intersection_via_linear_program,
     shared_face_fast_confinement,
 };
@@ -227,7 +228,9 @@ impl<L, const D: usize> LabeledSimplexRealization<L, D> {
     /// # Errors
     ///
     /// Returns [`LabeledSimplexRealizationError::NonFiniteCoordinate`] if translating by
-    /// `shift * period` produces a NaN or infinite coordinate.
+    /// `shift * period` produces a NaN or infinite coordinate. Returns
+    /// [`LabeledSimplexRealizationError::DuplicateLabel`] if cloned labels
+    /// are no longer distinct.
     ///
     /// # Examples
     ///
@@ -255,8 +258,10 @@ impl<L, const D: usize> LabeledSimplexRealization<L, D> {
         shift: &[i32; D],
     ) -> Result<Self, LabeledSimplexRealizationError>
     where
-        L: Clone,
+        L: Clone + Eq,
     {
+        let labels = self.labels.clone();
+        validate_labels(&labels)?;
         let periods = domain.periods();
         let mut translated_coordinates = self.coordinates.clone();
         for coords in &mut translated_coordinates {
@@ -266,7 +271,7 @@ impl<L, const D: usize> LabeledSimplexRealization<L, D> {
         }
         validate_coordinate_rows(&translated_coordinates)?;
         Ok(Self {
-            labels: self.labels.clone(),
+            labels,
             coordinates: translated_coordinates,
         })
     }
@@ -581,7 +586,8 @@ pub fn periodic_simplex_span<L, const D: usize>(
 /// Returns [`SimplexIntersectionFailure::SingularBarycentricBasis`] when the
 /// first simplex cannot define barycentric coordinates, or
 /// [`SimplexIntersectionFailure::IntersectionOutsideSharedFace`] when the
-/// two simplex interiors overlap away from their shared labels.
+/// intersection extends beyond the common labeled face. This includes touching
+/// at an unshared vertex even when the interiors are disjoint.
 ///
 /// # Examples
 ///
@@ -658,6 +664,23 @@ where
         second,
         &shared_labels(),
         false,
+    ))
+}
+
+/// Validate an image pair with a previously certified, nonsingular first basis.
+pub(crate) fn validate_lifted_intersection<L: Clone + Eq, const D: usize>(
+    first: &LabeledSimplexRealization<L, D>,
+    second: &LabeledSimplexRealization<L, D>,
+    basis: &[[BigRational; D]],
+    points: &[[BigRational; D]],
+) -> Result<(), SimplexIntersectionFailure<L>> {
+    let face = SharedFace::try_new(first, second)?;
+    intersection_result(intersection_of_exact_lifts(
+        first,
+        second,
+        &face.labels(first),
+        basis,
+        points,
     ))
 }
 
@@ -854,9 +877,6 @@ mod tests {
 
     use super::*;
 
-    #[derive(Clone)]
-    struct CloneOnlyLabel;
-
     #[test]
     fn intersection_result_preserves_solver_failure_and_budget() {
         use crate::geometry::matrix::{LaError, StackMatrixDispatchError};
@@ -926,6 +946,13 @@ mod tests {
         )
         .unwrap();
         first.labels()[1].set(0);
+        assert!(matches!(
+            first.try_translated(&ToroidalDomain::unit(), &[1, 0]),
+            Err(LabeledSimplexRealizationError::DuplicateLabel {
+                first_index: 0,
+                duplicate_index: 1
+            })
+        ));
         first.labels()[2].set(0);
         for (index, (a, b)) in [(&first, &second), (&second, &first)]
             .into_iter()
@@ -1114,21 +1141,18 @@ mod tests {
     }
 
     #[test]
-    fn translated_realization_requires_only_clone_labels() {
-        let simplex = LabeledSimplexRealization {
-            labels: vec![CloneOnlyLabel, CloneOnlyLabel, CloneOnlyLabel]
-                .into_iter()
-                .collect(),
-            coordinates: vec![[0.0, 0.0], [0.5, 0.0], [0.0, 0.5]]
-                .into_iter()
-                .collect(),
-        };
+    fn translated_realization_clones_non_copy_labels() {
+        let simplex = LabeledSimplexRealization::try_new(
+            ["a", "b", "c"].map(String::from),
+            [[0.0, 0.0], [0.5, 0.0], [0.0, 0.5]],
+        )
+        .unwrap();
 
         let translated = simplex
             .try_translated(&ToroidalDomain::unit(), &[1, 0])
             .expect("translation preserves already-validated labels");
 
-        assert_eq!(translated.labels().len(), 3);
+        assert_eq!(translated.labels(), simplex.labels());
         assert_abs_diff_eq!(translated.coordinates()[1][0], 1.5, epsilon = f64::EPSILON);
     }
 

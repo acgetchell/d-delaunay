@@ -102,7 +102,12 @@ def _archive_snapshot(release: GitHubRelease) -> GitHubRelease:
 
 
 def read_published_archive(root: Path, tag: str, commit: str, archive: Path, directory: Path) -> Evidence:
-    """Check historical measurements against their published policy, acceptance, and release identity."""
+    """Verify a local archive against the published release and acceptance policy.
+
+    Queries GitHub before and after verification and downloads policy.json,
+    acceptance.json and, for indexed releases, candidate.json into caller-owned
+    scratch space. Use a fresh temporary directory. Files can remain on every
+    exit, including a late release mismatch, and the caller owns cleanup."""
     release = lookup_release(root, REPOSITORY, tag)
     if release.draft or release.prerelease or not release.immutable or release.title != tag:
         msg = "benchmark history requires an immutable stable release titled with its tag"

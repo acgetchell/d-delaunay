@@ -592,9 +592,8 @@ Topology APIs use names to make ownership visible:
   `ConvexHull::facets()` then returns views borrowed from that owned snapshot,
   so hull queries remain valid after the source triangulation changes or drops.
 - Derived mutation inputs retain their owner borrow. `ConflictRegion<'tri>`
-  binds conflict simplices and cavity facets to one immutable triangulation,
-  while `LocalFacetRepairGuard<'tri>` holds the mutable triangulation borrow
-  from issue detection through transactional repair. Raw conflict buffers and
+  binds conflict simplices and cavity facets to one immutable triangulation.
+  Local facet repair runs inside a mutation. Raw conflict buffers and
   facet-issue maps stay implementation details.
 - Transactional rollback state owns exact touched-record before-images while an
   operation is in flight. The owner-bound TDS journal preserves generational

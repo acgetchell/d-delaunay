@@ -9,11 +9,8 @@
 use core::{array::from_fn, fmt::NumBuffer};
 use std::{
     borrow::Cow,
-    env,
-    sync::{
-        Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    cell::RefCell,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -25,10 +22,6 @@ use crate::core::algorithms::insertion::{
     fill_cavity_replacing_simplices, find_exterior_conflict_region,
     split_2d_boundary_edge_in_simplex_if_needed, wire_cavity_neighbors,
 };
-#[cfg(debug_assertions)]
-use crate::core::algorithms::locate::locate;
-#[cfg(feature = "diagnostics")]
-use crate::core::algorithms::locate::verify_conflict_region_completeness;
 use crate::core::algorithms::locate::{
     ConflictError, LocateError, LocateFallbackReason, LocateResult, LocateStats,
     extract_cavity_boundary, find_conflict_region, locate_by_scan, locate_with_trace,
@@ -43,15 +36,18 @@ use crate::core::operations::{
     InsertionTelemetryMode, SuspicionFlags,
 };
 use crate::core::simplex::Simplex;
-use crate::core::tds::{SimplexKey, TdsError, VertexKey};
+use crate::core::tds::{ReplacementOperation, SimplexKey, TdsError, VertexKey};
 use crate::core::traits::data_type::DataType;
 use crate::core::util::coords_within_epsilon_inclusive;
 use crate::core::vertex::Vertex;
+use crate::diagnostics::RIDGE_SAMPLE_LIMIT;
 use crate::geometry::kernel::Kernel;
 use crate::geometry::matrix::LaVector;
 use crate::geometry::point::Point;
 use crate::geometry::traits::coordinate::{CoordinateValues, DEFAULT_TOLERANCE_F64};
+use crate::topology::traits::topological_space::GlobalTopology;
 use crate::triangulation::Triangulation;
+use crate::triangulation::construction::build_initial_simplex;
 use crate::triangulation::locality::{
     append_live_unique_simplex_seeds, collect_local_exterior_conflict_seed_simplices,
     replace_simplices_and_record_removed, retain_simplices_and_record_removed,
@@ -140,28 +136,13 @@ fn scale_aware_duplicate_coordinate_tolerance(feature_scale: f64, magnitude_scal
     tolerance
 }
 
-static DUPLICATE_DETECTION_METRICS: OnceLock<DuplicateDetectionMetricsState> = OnceLock::new();
-static DUPLICATE_DETECTION_ENABLED: OnceLock<bool> = OnceLock::new();
-static RETRYABLE_SKIP_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-static CAVITY_REDUCTION_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
-// Relaxed swap elects one tracing caller; it publishes no data and does not
-// signal completion. Which caller wins is intentionally scheduling-dependent.
-static CAVITY_REDUCTION_TRACE_EMITTED: AtomicBool = AtomicBool::new(false);
-
-fn duplicate_detection_metrics_enabled() -> bool {
-    *DUPLICATE_DETECTION_ENABLED.get_or_init(|| env::var_os("DELAUNAY_DUPLICATE_METRICS").is_some())
-}
-
-/// Caches whether retryable conflict-region skips should emit release-visible traces.
 fn retryable_skip_trace_enabled() -> bool {
-    *RETRYABLE_SKIP_TRACE_ENABLED
-        .get_or_init(|| env::var_os("DELAUNAY_DEBUG_RETRYABLE_SKIP").is_some())
-}
-
-/// Returns whether the first cavity-reduction chain should emit release-visible tracing.
-fn cavity_reduction_trace_enabled() -> bool {
-    *CAVITY_REDUCTION_TRACE_ENABLED
-        .get_or_init(|| env::var_os("DELAUNAY_DEBUG_CAVITY_REDUCTION_ONCE").is_some())
+    tracing::event_enabled!(
+        target: "delaunay::retryable_skip", tracing::Level::DEBUG,
+        message, bulk_index, uuid, attempt, max_attempts, used_perturbation,
+        rolled_back, will_retry, simplices_before_attempt, vertices_before_attempt,
+        simplices_after_rollback, vertices_after_rollback, conflict, error,
+    )
 }
 
 /// Extracts a compact one-line summary for retryable conflict-region failures.
@@ -306,11 +287,14 @@ fn cavity_conflict_error_summary(error: &ConflictError) -> String {
     }
 }
 
-/// Emits one-shot tracing for the first cavity-reduction chain in a run.
-///
-/// Routed through `tracing::debug!`; enable with `RUST_LOG=debug` (the
-/// large-scale debug harness wires this up automatically when
-/// `DELAUNAY_DEBUG_CAVITY_REDUCTION_ONCE` is set).
+/// Bound diagnostic frontier lists independently of the repair frontier.
+fn frontier_preview(field: &str, keys: &[SimplexKey]) -> String {
+    let preview = &keys[..keys.len().min(RIDGE_SAMPLE_LIMIT)];
+    let omitted = keys.len() - preview.len();
+    format!("{field}={preview:?} omitted={omitted}")
+}
+
+/// Trace the entire reduction chain once its first failure claims a sample.
 fn log_cavity_reduction_event<F>(
     enabled: bool,
     iteration: usize,
@@ -325,7 +309,7 @@ fn log_cavity_reduction_event<F>(
 
     let conflict_preview: SimplexKeyBuffer = conflict_simplices.iter().copied().take(12).collect();
     let event = event();
-    tracing::debug!(
+    tracing::trace!(
         target: "delaunay::cavity_reduction",
         iteration,
         conflict_simplices = conflict_simplices.len(),
@@ -342,9 +326,7 @@ fn log_cavity_reduction_event<F>(
 /// Emits a single structured line for a retryable conflict-region skip after rollback.
 ///
 /// Logging after rollback lets the trace report both the state we tried to modify and
-/// the restored simplex/vertex counts that future attempts will see. Routed through
-/// `tracing::debug!` so callers can filter it via `RUST_LOG`; enabled for release-mode
-/// runs by `DELAUNAY_DEBUG_RETRYABLE_SKIP`.
+/// the restored simplex/vertex counts that future attempts will see.
 fn log_retryable_conflict_skip(
     bulk_index: Option<usize>,
     uuid: Uuid,
@@ -359,10 +341,6 @@ fn log_retryable_conflict_skip(
     detail: &str,
     error: &InsertionError,
 ) {
-    if !retryable_skip_trace_enabled() {
-        return;
-    }
-
     let mut bulk_index_buffer = NumBuffer::new();
     let bulk_index_display =
         bulk_index.map_or("n/a", |index| index.format_into(&mut bulk_index_buffer));
@@ -385,6 +363,14 @@ fn log_retryable_conflict_skip(
     );
 }
 
+/// Keep the typed coordinate witness available without exposing it at DEBUG.
+fn trace_duplicate_skip(error: &InsertionError) {
+    tracing::debug!(target: "delaunay::insertion", reason = "duplicate coordinates", "skipped insertion");
+    if let InsertionError::DuplicateCoordinates { coordinates } = error {
+        tracing::trace!(target: "delaunay::insertion", ?coordinates, "duplicate vertex");
+    }
+}
+
 /// Telemetry counters for duplicate-coordinate detection.
 #[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -399,17 +385,62 @@ pub struct DuplicateDetectionMetrics {
     pub grid_candidates: u64,
 }
 
-/// Synchronized process-wide storage for the opt-in duplicate telemetry.
+/// A shareable collector for duplicate detection during synchronous operations.
 ///
-/// The four counters describe one logical observation, so writers update them
-/// under one lock and readers copy them under that same lock. The state is
-/// initialized lazily because ordinary construction leaves metrics disabled.
-#[derive(Debug, Default)]
-struct DuplicateDetectionMetricsState {
-    metrics: Mutex<DuplicateDetectionMetrics>,
+/// Clones share one coherent set of counters. Install a scope on each worker
+/// that should contribute to the same snapshot.
+///
+/// # Examples
+///
+/// ```rust
+/// use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
+/// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+///
+/// let collector = DuplicateDetectionCollector::default();
+/// collector.scope(|| {
+///     let current = Triangulation::<FastKernel<f64>, (), (), 2>::duplicate_detection_metrics();
+///     assert_eq!(current, Some(collector.snapshot()));
+/// });
+/// assert_eq!(collector.snapshot().total_checks, 0);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct DuplicateDetectionCollector {
+    metrics: Arc<Mutex<DuplicateDetectionMetrics>>,
 }
 
-impl DuplicateDetectionMetricsState {
+thread_local! {
+    static ACTIVE_COLLECTOR: RefCell<Option<DuplicateDetectionCollector>> = const { RefCell::new(None) };
+}
+
+impl DuplicateDetectionCollector {
+    /// Collects checks on this thread until the closure returns or unwinds.
+    /// Nested scopes temporarily replace their parent collector.
+    /// During thread shutdown, if the collector slot has already been destroyed,
+    /// the operation still runs with collection disabled.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    ///
+    /// let collector = DuplicateDetectionCollector::default();
+    /// let active = collector.scope(Triangulation::<FastKernel<f64>, (), (), 2>::duplicate_detection_metrics);
+    /// assert_eq!(active, Some(collector.snapshot()));
+    /// ```
+    pub fn scope<R>(&self, operation: impl FnOnce() -> R) -> R {
+        struct Restore(Option<DuplicateDetectionCollector>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_COLLECTOR.set(self.0.take());
+            }
+        }
+        let _restore = ACTIVE_COLLECTOR
+            .try_with(|slot| Restore(slot.replace(Some(self.clone()))))
+            .ok();
+        operation()
+    }
+
     fn lock(&self) -> MutexGuard<'_, DuplicateDetectionMetrics> {
         match self.metrics.lock() {
             Ok(metrics) => metrics,
@@ -433,13 +464,21 @@ impl DuplicateDetectionMetricsState {
         *metrics = next;
     }
 
-    fn snapshot(&self) -> DuplicateDetectionMetrics {
+    /// Copies all four counters under the same lock.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use delaunay::prelude::diagnostics::DuplicateDetectionCollector;
+    ///
+    /// let collector = DuplicateDetectionCollector::default();
+    /// let worker = collector.clone();
+    /// assert_eq!(worker.snapshot(), collector.snapshot());
+    /// assert_eq!(collector.snapshot().total_checks, 0);
+    /// ```
+    pub fn snapshot(&self) -> DuplicateDetectionMetrics {
         *self.lock()
     }
-}
-
-fn duplicate_detection_metrics_state() -> &'static DuplicateDetectionMetricsState {
-    DUPLICATE_DETECTION_METRICS.get_or_init(DuplicateDetectionMetricsState::default)
 }
 
 pub fn record_duplicate_detection_metrics(
@@ -447,24 +486,12 @@ pub fn record_duplicate_detection_metrics(
     candidate_count: usize,
     fell_back: bool,
 ) {
-    record_duplicate_detection_metrics_if_enabled(
-        duplicate_detection_metrics_enabled(),
-        used_grid,
-        candidate_count,
-        fell_back,
-    );
-}
-
-fn record_duplicate_detection_metrics_if_enabled(
-    enabled: bool,
-    used_grid: bool,
-    candidate_count: usize,
-    fell_back: bool,
-) {
-    if !enabled {
-        return;
-    }
-    duplicate_detection_metrics_state().record(used_grid, candidate_count, fell_back);
+    // A caller's thread-local destructor can outlive our optional collector.
+    let _ = ACTIVE_COLLECTOR.try_with(|slot| {
+        if let Some(collector) = slot.borrow().as_ref() {
+            collector.record(used_grid, candidate_count, fell_back);
+        }
+    });
 }
 
 struct TryInsertImplOk {
@@ -548,6 +575,13 @@ pub(crate) struct PreparedInsertion<U, const D: usize> {
     duplicate_tolerance: f64,
 }
 
+impl<U, const D: usize> PreparedInsertion<U, D> {
+    /// Hand the admitted site to a geometry-specific insertion path.
+    pub(crate) fn into_vertex(self) -> Vertex<U, D> {
+        self.current_vertex
+    }
+}
+
 // =============================================================================
 // Geometric Operations (Requires Extra Numeric Conversion Bounds)
 // =============================================================================
@@ -609,34 +643,24 @@ where
 }
 
 impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
-    /// Returns duplicate-detection telemetry if enabled via `DELAUNAY_DUPLICATE_METRICS`.
-    ///
-    /// This is a process-wide counter (across all triangulation instances). It reports how often
-    /// duplicate checks used the hash grid versus falling back to linear scans, along with the
-    /// total candidate count inspected during grid queries. Concurrent updates are synchronized,
-    /// so all fields in the returned value come from one coherent snapshot. Another thread may
-    /// begin updating the process-wide counters immediately after this method returns.
+    /// Returns a snapshot of the innermost [`DuplicateDetectionCollector::scope`]
+    /// active on this thread, or `None` outside a scope.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use delaunay::prelude::geometry::FastKernel;
-    /// use delaunay::prelude::{DuplicateDetectionMetrics, Triangulation};
-    ///
-    /// let metrics = Triangulation::<FastKernel<f64>, (), (), 3>
-    ///     ::duplicate_detection_metrics();
-    /// let _ = metrics; // None unless DELAUNAY_DUPLICATE_METRICS is set
+    /// use delaunay::prelude::triangulation::{FastKernel, Triangulation};
+    /// assert!(Triangulation::<FastKernel<f64>, (), (), 3>::duplicate_detection_metrics().is_none());
     /// ```
     #[must_use]
     pub fn duplicate_detection_metrics() -> Option<DuplicateDetectionMetrics> {
-        Self::duplicate_detection_metrics_if_enabled(duplicate_detection_metrics_enabled())
-    }
-
-    fn duplicate_detection_metrics_if_enabled(enabled: bool) -> Option<DuplicateDetectionMetrics> {
-        if !enabled {
-            return None;
-        }
-        Some(duplicate_detection_metrics_state().snapshot())
+        ACTIVE_COLLECTOR
+            .try_with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(DuplicateDetectionCollector::snapshot)
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -762,9 +786,15 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         let original_uuid = vertex.uuid();
         // A previous rejected insertion can grow the grid. Its candidates may
         // accelerate location, but must never set either geometric tolerance.
-        let local_scale = self.estimate_local_perturbation_scale(&original_coords, hint);
-        let duplicate_tolerance =
-            self.estimate_duplicate_coordinate_tolerance(&original_coords, hint);
+        // A distant representative must not inflate the ULP floor. The
+        // actual distance test below uses the unrounded original coordinates.
+        let scale_coords = match self.global_topology() {
+            GlobalTopology::Toroidal { domain, .. } => {
+                *domain.insertion_representative(vertex.point()).coords()
+            }
+            _ => original_coords,
+        };
+        let (local_scale, duplicate_tolerance) = self.insertion_scales(&scale_coords, hint);
         let hint = hint.or_else(|| {
             self.select_locate_hint_from_hash_grid(&original_coords, index.as_deref()?)
         });
@@ -799,8 +829,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             index,
         )?;
         prepared.stats.result = InsertionResult::SkippedDuplicate;
-        #[cfg(debug_assertions)]
-        tracing::debug!("SKIPPED: {error}");
+        trace_duplicate_skip(&error);
         Some(DetailedInsertionResult {
             outcome: InsertionOutcome::Skipped { error },
             stats: prepared.stats,
@@ -958,8 +987,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
 
                     if matches!(error, InsertionError::DuplicateCoordinates { .. }) {
                         prepared.stats.result = InsertionResult::SkippedDuplicate;
-                        #[cfg(debug_assertions)]
-                        tracing::debug!("SKIPPED: {error}");
+                        trace_duplicate_skip(&error);
                         return Ok(DetailedInsertionResult {
                             outcome: InsertionOutcome::Skipped { error },
                             stats: prepared.stats,
@@ -1082,12 +1110,20 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         best.map(|(_, simplex_key)| simplex_key)
     }
 
-    /// Estimates a duplicate-coordinate tolerance from the local simplex span plus
-    /// a small ULP-scaled floor for translated coordinate systems.
-    fn estimate_duplicate_coordinate_tolerance(
+    /// Share the raw nearest distance between perturbation and duplicate
+    /// detection. Only perturbation applies the absolute distance floor.
+    fn insertion_scales(&self, coords: &[f64; D], hint: Option<SimplexKey>) -> (f64, f64) {
+        let nearest = self.nearest_vertex_distance(coords, hint);
+        let local = nearest.unwrap_or(1.0).max(DEFAULT_TOLERANCE_F64);
+        (local, self.duplicate_tolerance(coords, hint, nearest))
+    }
+
+    /// Use the local simplex span when a valid hint exists.
+    fn duplicate_tolerance(
         &self,
         coords: &[f64; D],
         hint: Option<SimplexKey>,
+        nearest: Option<f64>,
     ) -> f64 {
         if let Some(simplex_key) = hint
             && let Some(simplex) = self.tds.simplex(simplex_key)
@@ -1102,7 +1138,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             );
         }
 
-        let Some(feature_scale) = self.nearest_vertex_distance(coords, None) else {
+        let Some(feature_scale) = nearest else {
             return DUPLICATE_RELATIVE_TOLERANCE;
         };
         let magnitude_scale = coords.iter().fold(feature_scale, |scale, coordinate| {
@@ -1164,6 +1200,18 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             InsertionError::DuplicateCoordinates { coordinates }
         };
 
+        // A Euclidean grid cannot establish absence across a periodic seam.
+        if let GlobalTopology::Toroidal { domain, .. } = self.global_topology() {
+            record_duplicate_detection_metrics(false, 0, true);
+            return self
+                .tds
+                .vertices()
+                .any(|(_, vertex)| {
+                    domain.within_distance(coords, vertex.point().coords(), tolerance)
+                })
+                .then(make_duplicate_error);
+        }
+
         if let Some(index) = index
             && index.cell_size() >= tolerance
             && index.covers_rounded_distance(coords, tolerance)
@@ -1209,21 +1257,6 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         } else {
             None
         }
-    }
-
-    /// Estimate a local length scale for perturbation based on nearby vertices.
-    ///
-    /// Uses the hint simplex when available; otherwise falls back to the closest
-    /// existing vertex. This keeps perturbations translation-invariant and
-    /// proportional to local feature size.
-    fn estimate_local_perturbation_scale(
-        &self,
-        coords: &[f64; D],
-        hint: Option<SimplexKey>,
-    ) -> f64 {
-        self.nearest_vertex_distance(coords, hint)
-            .unwrap_or(1.0)
-            .max(DEFAULT_TOLERANCE_F64)
     }
 
     /// Duplicate tests need the actual local scale, including subnormal distances.
@@ -1374,7 +1407,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         }
 
         self.repair_stale_incident_simplices(&incident_repair_vertices)?;
-        self.validate_connectedness(&new_simplices)?;
+        self.validate_connectedness(&new_simplices, ReplacementOperation::Insertion)?;
 
         let mut repair_seed_simplices = SimplexKeyBuffer::new();
         append_live_unique_simplex_seeds(&self.tds, &new_simplices, &mut repair_seed_simplices);
@@ -1533,7 +1566,6 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             return extraction_result;
         }
         let mut iterations: usize = 0;
-        let trace_enabled = cavity_reduction_trace_enabled();
         let mut trace_cavity_reduction = false;
         let mut saw_ridge_fan_shrink = false;
 
@@ -1547,8 +1579,11 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                 );
             }
             Err(err) => {
-                trace_cavity_reduction =
-                    trace_enabled && !CAVITY_REDUCTION_TRACE_EMITTED.swap(true, Ordering::Relaxed);
+                trace_cavity_reduction = tracing::event_enabled!(
+                    target: "delaunay::cavity_reduction", tracing::Level::TRACE,
+                    message, iteration, conflict_simplices, event, conflict_preview,
+                )
+                    && crate::diagnostics::TraceOptions::claim_cavity_reduction();
                 log_cavity_reduction_event(
                     trace_cavity_reduction,
                     iterations,
@@ -1584,7 +1619,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                         trace_cavity_reduction,
                         iterations,
                         conflict_simplices,
-                        || format!("ridge_fan_shrink remove_simplices={extra_simplices:?}"),
+                        || frontier_preview("ridge_fan_shrink remove_simplices", extra_simplices),
                     );
                     saw_ridge_fan_shrink = true;
                     *delaunay_repair_required = true;
@@ -1629,8 +1664,9 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                             iterations,
                             conflict_simplices,
                             || {
-                                format!(
-                                    "disconnected_boundary_expand add_simplices={simplices_to_add:?}"
+                                frontier_preview(
+                                    "disconnected_boundary_expand add_simplices",
+                                    &simplices_to_add,
                                 )
                             },
                         );
@@ -1648,8 +1684,9 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                             iterations,
                             conflict_simplices,
                             || {
-                                format!(
-                                    "disconnected_boundary_shrink remove_simplices={disconnected_simplices:?}"
+                                frontier_preview(
+                                    "disconnected_boundary_shrink remove_simplices",
+                                    disconnected_simplices,
                                 )
                             },
                         );
@@ -1866,54 +1903,6 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             fill_cavity_replacing_simplices(&mut self.tds, v_key, &boundary_facets)?;
         self.canonicalize_positive_orientation_for_simplices(&new_simplices)?;
 
-        // Post-insertion orientation audit: verify that canonicalization
-        // actually produced all-positive orientations among the new simplices.
-        #[cfg(debug_assertions)]
-        if env::var_os("DELAUNAY_DEBUG_ORIENTATION").is_some() {
-            let mut pos = 0_usize;
-            let mut neg = 0_usize;
-            let mut deg = 0_usize;
-            let mut fail = 0_usize;
-            for &ck in &new_simplices {
-                if let Some(c) = self.tds.simplex(ck) {
-                    match self.evaluate_simplex_orientation_for_context(
-                        ck,
-                        c,
-                        "post-insertion orientation audit",
-                    ) {
-                        Ok(o) if o > 0 => pos += 1,
-                        Ok(o) if o < 0 => neg += 1,
-                        Ok(_) => deg += 1,
-                        Err(ref e) => {
-                            fail += 1;
-                            tracing::warn!(
-                                simplex_key = ?ck,
-                                error = %e,
-                                "post-insertion orientation audit: evaluation failed"
-                            );
-                        }
-                    }
-                }
-            }
-            if neg > 0 || fail > 0 {
-                tracing::warn!(
-                    new_simplices = new_simplices.len(),
-                    positive = pos,
-                    negative = neg,
-                    degenerate = deg,
-                    eval_errors = fail,
-                    "post-insertion orientation audit: NEGATIVE simplices or evaluation errors after canonicalization"
-                );
-            } else {
-                tracing::debug!(
-                    new_simplices = new_simplices.len(),
-                    positive = pos,
-                    degenerate = deg,
-                    "post-insertion orientation audit: all simplices positive"
-                );
-            }
-        }
-
         // Wire neighbors (while both old and new simplices exist)
         let mut external_facets =
             external_facets_for_boundary(&self.tds, &conflict_simplices, &boundary_facets)?;
@@ -2063,7 +2052,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         // local facet-repair loop), `wire_cavity_neighbors` has already glued the cavity locally.
         //
         // If we *did* remove simplices during the repair loop, repair only the new-simplex/frontier
-        // neighborhood unless the force-rebuild diagnostic environment variable is set.
+        // neighborhood.
         if total_removed > 0 {
             let repaired = self.repair_neighbors_after_local_simplex_removal(
                 &new_simplices,
@@ -2100,35 +2089,12 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                 .map_err(|source| InsertionError::TopologyValidation { source })?;
         }
 
-        // Optional debug: validate neighbor pointers by forcing a full facet walk (no hint).
-        #[cfg(debug_assertions)]
-        if env::var_os("DELAUNAY_DEBUG_VALIDATE_LOCATE").is_some() {
-            let _ = locate(&self.tds, &self.kernel, point, None)?;
-        }
-
-        #[cfg(debug_assertions)]
-        if env::var_os("DELAUNAY_DEBUG_RIDGE_LINK").is_some() {
-            match self.validate_ridge_links() {
-                Ok(()) => {
-                    tracing::debug!(
-                        "insert_with_conflict_region: ridge-link validation passed after insertion"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = ?err,
-                        "insert_with_conflict_region: ridge-link validation failed after insertion"
-                    );
-                }
-            }
-        }
-
         // Repair stale incident-simplex pointers (e.g. pointing to deleted conflict-region
         // simplices) and error only for truly isolated vertices (in zero simplices).
         self.repair_stale_incident_simplices(&incident_repair_vertices)?;
 
         // Connectedness guard (STRUCTURAL SAFETY, NOT Level 3 validation)
-        self.validate_connectedness(&new_simplices)?;
+        self.validate_connectedness(&new_simplices, ReplacementOperation::Insertion)?;
 
         // Seed follow-up Delaunay repair from the local insertion product.  Higher layers
         // use these simplices to avoid rediscovering the inserted vertex star with a global scan.
@@ -2184,29 +2150,6 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             LocateResult::OnFacet(_, _) | LocateResult::OnEdge(_) | LocateResult::OnVertex(_) => {
                 telemetry.located_on_boundary = telemetry.located_on_boundary.saturating_add(1);
             }
-        }
-    }
-
-    /// Report verification failures without changing which insertions succeed.
-    #[cfg(feature = "diagnostics")]
-    fn trace_conflict_completeness(
-        &self,
-        point: &Point<D>,
-        start_simplex: SimplexKey,
-        computed: &SimplexKeyBuffer,
-    ) {
-        match verify_conflict_region_completeness(&self.tds, &self.kernel, point, computed) {
-            Ok(0) => {}
-            Ok(missed) => tracing::warn!(
-                missed,
-                bfs_conflict = computed.len(),
-                ?start_simplex,
-                ?point,
-                num_vertices = self.tds.number_of_vertices(),
-                num_simplices = self.tds.number_of_simplices(),
-                "try_insert_impl: INCOMPLETE conflict region at insertion"
-            ),
-            Err(error) => tracing::warn!(%error, ?start_simplex, "Conflict verification failed"),
         }
     }
 
@@ -2370,7 +2313,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         } else if num_vertices == D + 1 {
             // Build initial simplex from all D+1 vertices
             let all_vertices: Vec<_> = self.tds.vertices().map(|(_, v)| *v).collect();
-            let new_tds = Self::build_initial_simplex(&all_vertices).map_err(|source| {
+            let new_tds = build_initial_simplex::<U, V, D>(&all_vertices).map_err(|source| {
                 CavityFillingError::InitialSimplexConstruction {
                     reason: source.into(),
                 }
@@ -2453,19 +2396,15 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
         Self::record_locate_telemetry(telemetry, location, &locate_stats);
 
         #[cfg(debug_assertions)]
-        if env::var_os("DELAUNAY_DEBUG_HULL").is_some()
-            || env::var_os("DELAUNAY_DEBUG_LOCATE").is_some()
-        {
-            tracing::debug!(
-                point = ?point,
-                location = ?location,
-                start_simplex = ?locate_stats.start_simplex,
-                used_hint = locate_stats.used_hint,
-                walk_steps = locate_stats.walk_steps,
-                fallback = ?locate_stats.fallback,
-                "try_insert_impl: locate stats"
-            );
-        }
+        tracing::trace!(target: "delaunay::locate",
+            point = ?point,
+            location = ?location,
+            start_simplex = ?locate_stats.start_simplex,
+            used_hint = locate_stats.used_hint,
+            walk_steps = locate_stats.walk_steps,
+            fallback = ?locate_stats.fallback,
+            "try_insert_impl: locate stats"
+        );
 
         let local_boundary_split_simplex = match location {
             LocateResult::InsideSimplex(start_simplex)
@@ -2511,11 +2450,6 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                         telemetry,
                         Self::duration_nanos_saturating(conflict_started.elapsed()),
                     );
-                }
-
-                #[cfg(feature = "diagnostics")]
-                if env::var_os("DELAUNAY_DEBUG_CONFLICT_VERIFY").is_some() {
-                    self.trace_conflict_completeness(&point, start_simplex, &computed);
                 }
 
                 if computed.is_empty() {
@@ -2591,11 +2525,9 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
             (LocateResult::Outside, Some(simplices)) => {
                 if simplices.is_empty() {
                     #[cfg(debug_assertions)]
-                    if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                        tracing::debug!(
-                            "Outside insertion: caller provided empty conflict region; will use hull extension"
-                        );
-                    }
+                    tracing::trace!(target: "delaunay::hull",
+                        "Outside insertion: caller provided empty conflict region; will use hull extension"
+                    );
                     let repair_seed_simplices = self.collect_exterior_repair_seed_simplices(
                         &point,
                         locate_trace.terminal_simplex,
@@ -2609,12 +2541,10 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                     }
                 } else {
                     #[cfg(debug_assertions)]
-                    if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                        tracing::debug!(
-                            conflict_simplices = simplices.len(),
-                            "Outside insertion: using caller-provided conflict region"
-                        );
-                    }
+                    tracing::trace!(target: "delaunay::hull",
+                        conflict_simplices = simplices.len(),
+                        "Outside insertion: using caller-provided conflict region"
+                    );
                     InsertionSite::Exterior {
                         conflict_simplices: Some(Cow::Borrowed(simplices)),
                         repair_seed_simplices: simplices.iter().copied().collect(),
@@ -2720,12 +2650,10 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                                     "Outside insertion conflict boundary degeneracy ({err}) (conflict_simplices={conflict_len}); falling back to hull extension"
                                 );
                                 #[cfg(debug_assertions)]
-                                if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                                    tracing::debug!(
-                                        error = %err,
-                                        "Outside insertion: cavity insertion failed; using hull extension"
-                                    );
-                                }
+                                tracing::trace!(target: "delaunay::hull",
+                                    error = %err,
+                                    "Outside insertion: cavity insertion failed; using hull extension"
+                                );
                             } else {
                                 #[cfg(debug_assertions)]
                                 tracing::warn!("Outside insertion cavity insertion failed: {err}");
@@ -2736,12 +2664,10 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                 }
                 // Exterior vertex: extend convex hull
                 #[cfg(debug_assertions)]
-                if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                    tracing::debug!(
-                        point = ?point,
-                        "Outside insertion: proceeding to hull extension"
-                    );
-                }
+                tracing::trace!(target: "delaunay::hull",
+                    point = ?point,
+                    "Outside insertion: proceeding to hull extension"
+                );
                 let hull_started = Self::start_insertion_timing(telemetry_mode);
                 let hull_result = extend_hull(&mut self.tds, v_key, &point);
                 Self::record_hull_extension_telemetry(
@@ -2782,13 +2708,11 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                             );
                             if let LocateResult::InsideSimplex(start_simplex) = fallback_location {
                                 #[cfg(debug_assertions)]
-                                if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                                    tracing::warn!(
-                                        point = ?point,
-                                        start_simplex = ?start_simplex,
-                                        "Outside insertion: no visible facets; retrying as interior with star-split"
-                                    );
-                                }
+                                tracing::trace!(target: "delaunay::hull",
+                                    point = ?point,
+                                    start_simplex = ?start_simplex,
+                                    "Outside insertion: no visible facets; retrying as interior with star-split"
+                                );
                                 suspicion.fallback_star_split = true;
                                 let mut star_conflict = SimplexKeyBuffer::new();
                                 star_conflict.push(start_simplex);
@@ -2819,13 +2743,11 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                             }
                         }
                         #[cfg(debug_assertions)]
-                        if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                            tracing::warn!(
-                                point = ?point,
-                                error = %err,
-                                "Outside insertion: hull extension failed"
-                            );
-                        }
+                        tracing::trace!(target: "delaunay::hull",
+                            point = ?point,
+                            error = %err,
+                            "Outside insertion: hull extension failed"
+                        );
                         return Err(err);
                     }
                 };
@@ -2838,15 +2760,17 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                     &mut incident_repair_vertices,
                 );
                 #[cfg(debug_assertions)]
-                if env::var_os("DELAUNAY_DEBUG_HULL").is_some() {
-                    tracing::debug!(
-                        new_simplices = new_simplices.len(),
-                        "Outside insertion: hull extension succeeded"
-                    );
-                }
+                tracing::trace!(target: "delaunay::hull",
+                    new_simplices = new_simplices.len(),
+                    "Outside insertion: hull extension succeeded"
+                );
 
                 #[cfg(debug_assertions)]
-                if env::var_os("DELAUNAY_DEBUG_NEIGHBORS").is_some() {
+                if tracing::event_enabled!(
+                    target: "delaunay::neighbors", tracing::Level::TRACE,
+                    message, new_simplices, total_slots, neighbor_none, neighbor_missing,
+                    neighbor_mutual, neighbor_non_mutual,
+                ) {
                     let mut total_slots = 0usize;
                     let mut neighbor_none = 0usize;
                     let mut neighbor_missing = 0usize;
@@ -2886,7 +2810,7 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                         }
                     }
 
-                    tracing::debug!(
+                    tracing::trace!(target: "delaunay::neighbors",
                         new_simplices = new_simplices.len(),
                         total_slots,
                         neighbor_none,
@@ -3028,30 +2952,13 @@ impl<K: Kernel<D, Scalar = f64>, U: DataType, V: DataType, const D: usize>
                         .map_err(|source| InsertionError::TopologyValidation { source })?;
                 }
 
-                #[cfg(debug_assertions)]
-                if env::var_os("DELAUNAY_DEBUG_RIDGE_LINK").is_some() {
-                    match self.validate_ridge_links() {
-                        Ok(()) => {
-                            tracing::debug!(
-                                "extend_hull: ridge-link validation passed after insertion"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = ?err,
-                                "extend_hull: ridge-link validation failed after insertion"
-                            );
-                        }
-                    }
-                }
-
                 // Repair stale incident-simplex pointers (e.g. pointing to deleted
                 // conflict-region simplices) and error only for truly isolated vertices.
                 self.repair_stale_incident_simplices(&incident_repair_vertices)?;
 
                 // Connectedness guard (localized): ensure the newly created simplex set is internally
                 // connected and attached to the existing triangulation.
-                self.validate_connectedness(&new_simplices)?;
+                self.validate_connectedness(&new_simplices, ReplacementOperation::Insertion)?;
 
                 // Return vertex key and hint for next insertion
                 let mut repair_seed_simplices = SimplexKeyBuffer::new();
@@ -3104,6 +3011,19 @@ mod tests {
     use approx::assert_relative_eq;
     use slotmap::KeyData;
     use std::{assert_matches, sync::mpsc, thread};
+
+    #[test]
+    fn test_cavity_reduction_trace_bounds_frontier_without_changing_it() {
+        let keys: Vec<_> = (1..=20)
+            .map(|n| SimplexKey::from(KeyData::from_ffi(n)))
+            .collect();
+        for label in ["add_simplices", "remove_simplices"] {
+            assert_eq!(
+                frontier_preview(label, &keys),
+                format!("{label}={:?} omitted=4", &keys[..16])
+            );
+        }
+    }
 
     /// Four collinear stored points cannot span a 4-simplex with one new point.
     /// Perturbing only the candidate raises the affine rank to at most two, so
@@ -3388,25 +3308,39 @@ mod tests {
 
     #[test]
     fn test_duplicate_detection_metrics_recording() {
-        let before =
-            Triangulation::<FastKernel<f64>, (), (), 2>::duplicate_detection_metrics_if_enabled(
-                true,
-            )
-            .expect("duplicate detection metrics should be enabled");
-
-        record_duplicate_detection_metrics_if_enabled(true, true, 3, false);
-        record_duplicate_detection_metrics_if_enabled(true, false, 0, true);
-
-        let after =
-            Triangulation::<FastKernel<f64>, (), (), 2>::duplicate_detection_metrics_if_enabled(
-                true,
-            )
-            .expect("duplicate detection metrics should be enabled");
-
-        assert!(after.total_checks > before.total_checks);
-        assert!(after.grid_used > before.grid_used);
-        assert!(after.grid_fallbacks > before.grid_fallbacks);
-        assert!(after.grid_candidates >= before.grid_candidates + 3);
+        type Tri = Triangulation<FastKernel<f64>, (), (), 2>;
+        let collector = DuplicateDetectionCollector::default();
+        assert_eq!(Tri::duplicate_detection_metrics(), None);
+        collector.scope(|| {
+            record_duplicate_detection_metrics(true, 3, false);
+            let nested = DuplicateDetectionCollector::default();
+            assert!(
+                std::panic::catch_unwind(|| nested.scope(|| {
+                    record_duplicate_detection_metrics(false, 0, true);
+                    panic!("exercise restoration");
+                }))
+                .is_err()
+            );
+            assert_eq!(nested.snapshot().total_checks, 1);
+            assert_eq!(
+                Tri::duplicate_detection_metrics(),
+                Some(collector.snapshot())
+            );
+            record_duplicate_detection_metrics(false, 0, true);
+            thread::spawn(|| assert_eq!(Tri::duplicate_detection_metrics(), None))
+                .join()
+                .unwrap();
+        });
+        assert_eq!(Tri::duplicate_detection_metrics(), None);
+        assert_eq!(
+            collector.snapshot(),
+            DuplicateDetectionMetrics {
+                total_checks: 2,
+                grid_used: 1,
+                grid_fallbacks: 1,
+                grid_candidates: 3,
+            }
+        );
     }
 
     fn wait_for_checkpoints(receivers: Vec<mpsc::Receiver<()>>) -> Result<(), mpsc::RecvError> {
@@ -3437,7 +3371,7 @@ mod tests {
         const WORKER_COUNT: usize = 4;
         const RECORDS_PER_WORKER: usize = 200;
 
-        let state = DuplicateDetectionMetricsState::default();
+        let state = DuplicateDetectionCollector::default();
 
         thread::scope(|scope| {
             // Dropping the senders on partial startup also releases every waiter.
@@ -3452,19 +3386,25 @@ mod tests {
                 let (start, ready) = mpsc::channel();
                 starts.push(start);
                 scope.spawn(move || {
-                    if ready.recv().is_err() {
-                        return;
-                    }
-                    for record_id in 0..RECORDS_PER_WORKER {
-                        if record_id == RECORDS_PER_WORKER / 2
-                            && (checkpoint.send(()).is_err() || ready.recv().is_err())
-                        {
+                    state.scope(|| {
+                        if ready.recv().is_err() {
                             return;
                         }
-                        let used_grid = (worker_id + record_id) % 2 == 0;
-                        state.record(used_grid, if used_grid { 3 } else { 0 }, !used_grid);
-                        thread::yield_now();
-                    }
+                        for record_id in 0..RECORDS_PER_WORKER {
+                            if record_id == RECORDS_PER_WORKER / 2
+                                && (checkpoint.send(()).is_err() || ready.recv().is_err())
+                            {
+                                return;
+                            }
+                            let used_grid = (worker_id + record_id) % 2 == 0;
+                            record_duplicate_detection_metrics(
+                                used_grid,
+                                if used_grid { 3 } else { 0 },
+                                !used_grid,
+                            );
+                            thread::yield_now();
+                        }
+                    });
                 });
             }
 
@@ -3611,8 +3551,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
 
@@ -3704,7 +3644,7 @@ mod tests {
         tri.tds
             .insert_vertex_with_mapping(vertex!(negative).unwrap())
             .unwrap();
-        let tolerance = tri.estimate_duplicate_coordinate_tolerance(&positive, None);
+        let tolerance = tri.insertion_scales(&positive, None).1;
         assert_relative_eq!(tolerance, DUPLICATE_RELATIVE_TOLERANCE);
 
         // A distance outside the finite range cannot displace the finite
@@ -3742,7 +3682,7 @@ mod tests {
             .unwrap();
 
         let candidate = coords_with_first::<D>(1.0e-6 + 1.0e-11);
-        let tolerance = tri.estimate_duplicate_coordinate_tolerance(&candidate, None);
+        let tolerance = tri.insertion_scales(&candidate, None).1;
 
         assert!(
             tolerance < 1.0e-10,
@@ -3757,12 +3697,12 @@ mod tests {
 
     fn duplicate_coordinate_tolerance_uses_hint_simplex_span<const D: usize>() {
         let vertices = unit_simplex_vertices::<D>();
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), D>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), D>(&vertices)
+            .unwrap();
         let tri = Triangulation::<FastKernel<f64>, (), (), D>::new_with_tds(FastKernel::new(), tds);
         let hint = tri.tds.simplex_keys().next();
         let candidate = coords_with_first::<D>(5.0e-11);
-        let tolerance = tri.estimate_duplicate_coordinate_tolerance(&candidate, hint);
+        let tolerance = tri.insertion_scales(&candidate, hint).1;
 
         assert!(
             tolerance > 1.0e-10,
@@ -3776,12 +3716,12 @@ mod tests {
 
     fn duplicate_index_rebuilds_when_tolerance_exceeds_cell_size<const D: usize>() {
         let vertices = axis_scaled_simplex_vertices::<D>(1.0e6);
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), D>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), D>(&vertices)
+            .unwrap();
         let tri = Triangulation::<FastKernel<f64>, (), (), D>::new_with_tds(FastKernel::new(), tds);
         let hint = tri.tds.simplex_keys().next();
         let candidate = [1.0_f64; D];
-        let tolerance = tri.estimate_duplicate_coordinate_tolerance(&candidate, hint);
+        let tolerance = tri.insertion_scales(&candidate, hint).1;
         let mut index: HashGridIndex<D> = HashGridIndex::try_new(1.0e-10).unwrap();
         for (vkey, vertex) in tri.tds.vertices() {
             index.insert_vertex(vkey, vertex.point().coords());
@@ -3886,12 +3826,12 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let tri = Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
         let simplex_key = tri.tds.simplex_keys().next().unwrap();
 
-        let scale = tri.estimate_local_perturbation_scale(&[0.1, 0.0], Some(simplex_key));
+        let scale = tri.insertion_scales(&[0.1, 0.0], Some(simplex_key)).0;
         assert!((scale - 0.1).abs() < 1e-12);
     }
 
@@ -3904,7 +3844,7 @@ mod tests {
             .insert_vertex_with_mapping(vertex!([0.0, 0.0]).unwrap())
             .unwrap();
 
-        let scale = tri.estimate_local_perturbation_scale(&[0.0, 0.0], None);
+        let scale = tri.insertion_scales(&[0.0, 0.0], None).0;
         let min_scale = DEFAULT_TOLERANCE_F64;
         approx::assert_abs_diff_eq!(scale, min_scale, epsilon = f64::EPSILON);
     }
@@ -4127,8 +4067,8 @@ mod tests {
             vertex!([1.0, 0.0]).unwrap(),
             vertex!([0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
+            .unwrap();
         let mut tri =
             Triangulation::<FastKernel<f64>, (), (), 2>::new_with_tds(FastKernel::new(), tds);
 
@@ -4210,6 +4150,38 @@ mod tests {
                 _
             ))
         );
+    }
+
+    #[test]
+    fn diagnostic_switch_does_not_repeat_location() {
+        crate::tests::with_retired_switch("DELAUNAY_DEBUG_VALIDATE_LOCATE", || {
+            let insert_interior = || {
+                let mut tri: Triangulation<FastKernel<f64>, (), (), 2> =
+                    Triangulation::new_empty(FastKernel::new());
+                for coords in [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+                    insert_with_statistics(&mut tri, vertex!(coords).unwrap(), None, None).unwrap();
+                }
+                let (outcome, _) =
+                    insert_with_statistics(&mut tri, vertex![0.2, 0.3].unwrap(), None, None)
+                        .unwrap();
+                assert_matches!(outcome, InsertionOutcome::Inserted { .. });
+                tri.validate().unwrap();
+                (tri.number_of_vertices(), tri.number_of_simplices())
+            };
+            let expected = insert_interior();
+            let (observed, trace) = crate::tests::capture_trace(
+                "delaunay::locate",
+                tracing::Level::TRACE,
+                insert_interior,
+            );
+            assert_eq!(observed, expected);
+            assert_eq!(
+                trace.matches("point-location walk started").count(),
+                1,
+                "{trace}"
+            );
+            assert!(trace.contains("mode=Insertion"), "{trace}");
+        });
     }
 
     #[test]
@@ -4607,13 +4579,8 @@ mod tests {
         // Reaching here confirms the SHRINK branch executed successfully.
     }
 
-    /// Two completely disconnected 2D conflict simplices that each have one non-conflict
-    /// neighbour trigger the `DisconnectedBoundary` EXPAND path on the first iteration
-    /// (adding the neighbours), and the SHRINK-fallback on a subsequent iteration
-    /// (when `simplices_to_add` is empty but `conflict_simplices.len() > D+1`).
-    ///
-    /// Covers: EXPAND body (lines 3470-3480), SHRINK-fallback (lines 3481-3491),
-    /// and re-extraction after each reshape (line 3514).
+    /// A disconnected component first expands across its sole neighbor,
+    /// then shrinks when no further expansion is possible.
     #[test]
     fn test_cavity_reduction_disconnected_expand_then_shrink_2d() {
         let mut tri: Triangulation<FastKernel<f64>, (), (), 2> =
@@ -4660,11 +4627,11 @@ mod tests {
                 Simplex::try_new_with_data(vec![v0, v1, v2], None).unwrap(),
             )
             .unwrap();
-        // simplex_c is a non-conflict neighbour of simplex_a (not initially in conflict_simplices).
+        // Include simplex_c with simplex_a in the initial component.
         let simplex_c = tri
             .tds
             .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v0, v1, v6], None).unwrap(),
+                Simplex::try_new_with_data(vec![v1, v0, v6], None).unwrap(),
             )
             .unwrap();
         let simplex_b = tri
@@ -4677,49 +4644,47 @@ mod tests {
         let simplex_d = tri
             .tds
             .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(vec![v3, v4, v7], None).unwrap(),
+                Simplex::try_new_with_data(vec![v4, v3, v7], None).unwrap(),
             )
             .unwrap();
 
-        // Wire neighbours so EXPAND discovers simplex_c via simplex_a and simplex_d via simplex_b.
-        {
-            let simplex = tri.tds.simplex_mut(simplex_a).unwrap();
-            simplex
-                .set_neighbors_from_keys([Some(simplex_c), None, None])
-                .unwrap();
-        }
-        {
-            let simplex = tri.tds.simplex_mut(simplex_b).unwrap();
-            simplex
-                .set_neighbors_from_keys([Some(simplex_d), None, None])
-                .unwrap();
-        }
-
+        tri.tds.assign_neighbors().unwrap();
+        tri.tds.assign_incident_simplices().unwrap();
+        // Include the entire first component so adding D reaches four cells.
+        // With only A and B, the second component exhausts its neighbors at
+        // three cells and cannot enter the > D+1 shrink branch.
+        let mut region = SimplexKeyBuffer::from([simplex_a, simplex_c, simplex_b].as_slice());
+        let mut seeds = SimplexKeyBuffer::new();
+        let mut repair = false;
+        let boundary = tri
+            .reduce_conflict_region_to_cavity_boundary(&mut region, &mut seeds, &mut repair)
+            .unwrap();
+        assert!(repair);
+        assert_eq!(region.as_slice(), &[simplex_a, simplex_c]);
+        assert_eq!(boundary.len(), 4);
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds.contains(&simplex_b) && seeds.contains(&simplex_d));
         let new_v = tri
             .tds
             .insert_vertex_with_mapping(vertex!([0.5, 0.3]).unwrap())
             .unwrap();
-        let point = Point::try_new([0.5_f64, 0.3_f64]).expect("finite point coordinates");
-
-        let mut conflict_simplices = SimplexKeyBuffer::new();
-        conflict_simplices.push(simplex_a);
-        conflict_simplices.push(simplex_b);
-
-        // Iteration trace:
-        //   1. DisconnectedBoundary → EXPAND (adds simplex_c or simplex_d) → re-extract.
-        //   2. DisconnectedBoundary → EXPAND (adds the other) → re-extract.
-        //   3. DisconnectedBoundary, simplices_to_add=empty (all neighbours in conflict_set),
-        //      len=4 > D+1=3 → SHRINK-fallback removes disconnected component → re-extract.
-        //   4. Two simplices sharing an edge → connected boundary → Ok → break.
+        let point = Point::try_new([0.5, 0.3]).unwrap();
         let mut suspicion = SuspicionFlags::default();
-        let _ = tri.insert_with_conflict_region(
-            new_v,
-            &point,
-            conflict_simplices,
-            Some(simplex_a),
-            &mut suspicion,
-        );
-        // Reaching here without panic confirms EXPAND and SHRINK branches executed.
+        // The two groups are intentionally disconnected. The replacement
+        // certificate must reject the four-cell fan detached from group B.
+        assert!(matches!(
+            tri.insert_with_conflict_region(new_v, &point, region, Some(simplex_a), &mut suspicion),
+            Err(InsertionError::TopologyValidation {
+                source: crate::core::tds::TdsError::DisconnectedReplacement {
+                    visited: 4,
+                    surviving: 4,
+                    total: 6,
+                    ..
+                }
+            })
+        ));
+        assert!(!suspicion.fallback_star_split);
+        assert!(tri.tds.contains_simplex(simplex_b) && tri.tds.contains_simplex(simplex_d));
     }
 
     #[test]
@@ -4904,7 +4869,7 @@ mod tests {
     fn test_estimate_local_perturbation_scale_no_vertices() {
         let tri: Triangulation<FastKernel<f64>, (), (), 3> =
             Triangulation::new_empty(FastKernel::new());
-        let scale = tri.estimate_local_perturbation_scale(&[1.0, 2.0, 3.0], None);
+        let scale = tri.insertion_scales(&[1.0, 2.0, 3.0], None).0;
         // With no vertices, scale should be 1.0 (the default).
         approx::assert_abs_diff_eq!(scale, 1.0, epsilon = 1e-12);
     }
@@ -4993,7 +4958,7 @@ mod tests {
             vertex!([0.0_f64, 1.0]).unwrap(),
         ];
         let tds_f64 =
-            Triangulation::<AdaptiveKernel<f64>, (), (), 2>::build_initial_simplex(&initial_f64)
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&initial_f64)
                 .unwrap();
         let mut tri_f64 = Triangulation::<AdaptiveKernel<f64>, (), (), 2>::new_with_tds(
             AdaptiveKernel::<f64>::new(),

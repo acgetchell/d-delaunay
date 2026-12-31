@@ -13,7 +13,14 @@ if TYPE_CHECKING:
     from io import BytesIO
 import notebook_utils
 
+from .fixture_png import fixture_png
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _clear_cli_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("DELAUNAY_BINARY", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_numeric_defaults_are_checked_only_when_selected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,7 +160,10 @@ def test_hero_publication_preserves_last_png_on_render_failure(tmp_path: Path) -
     with pytest.raises(OSError, match="encoding interrupted"):
         notebook_utils.publish_hero_png(output, interrupted)
     assert output.read_bytes() == b"last good hero"
-    png = b"\x89PNG\r\n\x1a\nfixture"
+    png = fixture_png(b"hero")
+    with pytest.raises(ValueError, match="PNG"):
+        notebook_utils.publish_hero_png(output, lambda buffer: buffer.writelines([png[:8]]))
+    assert output.read_bytes() == b"last good hero"
     notebook_utils.publish_hero_png(output, lambda buffer: buffer.writelines([png]))
     assert output.read_bytes() == png
 
@@ -182,7 +192,7 @@ def test_delaunay_command_prefix_rejects_missing_configured_binary(tmp_path: Pat
 
 
 def test_delaunay_command_prefix_uses_required_built_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
+    _clear_cli_overrides(monkeypatch)
     binary_name = "delaunay.exe" if notebook_utils.os.name == "nt" else "delaunay"
     binary = tmp_path / "target" / "perf" / binary_name
     binary.parent.mkdir(parents=True)
@@ -191,15 +201,31 @@ def test_delaunay_command_prefix_uses_required_built_binary(tmp_path: Path, monk
     assert notebook_utils.delaunay_command_prefix(tmp_path, require_built_binary=True) == [str(binary)]
 
 
+@pytest.mark.parametrize("override", ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])
+def test_redirected_build_ignores_stale_local_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
+    _clear_cli_overrides(monkeypatch)
+    monkeypatch.setenv(override, "other target")
+    name = "delaunay.exe" if os.name == "nt" else "delaunay"
+    stale = tmp_path / "target" / "perf" / name
+    built = tmp_path / "other target" / "perf" / name
+    for binary in (stale, built):
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+    assert notebook_utils.delaunay_command_prefix(tmp_path, require_built_binary=True) == [str(built)]
+    built.unlink()
+    with pytest.raises(FileNotFoundError, match="other target"):
+        notebook_utils.delaunay_command_prefix(tmp_path, require_built_binary=True)
+
+
 def test_delaunay_command_prefix_rejects_missing_required_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
+    _clear_cli_overrides(monkeypatch)
 
     with pytest.raises(FileNotFoundError, match="build the notebook CLI first"):
         notebook_utils.delaunay_command_prefix(tmp_path, require_built_binary=True)
 
 
 def test_delaunay_command_prefix_falls_back_to_cargo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
+    _clear_cli_overrides(monkeypatch)
     tools = tmp_path / "local tools"
     tools.mkdir()
     cargo = tools / ("cargo.exe" if os.name == "nt" else "cargo")
@@ -226,7 +252,7 @@ def test_delaunay_command_prefix_falls_back_to_cargo(tmp_path: Path, monkeypatch
 
 
 def test_delaunay_command_prefix_rejects_missing_cargo_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DELAUNAY_BINARY", raising=False)
+    _clear_cli_overrides(monkeypatch)
     monkeypatch.setenv("PATH", str(tmp_path))
 
     with pytest.raises(RuntimeError, match="cargo executable was not found"):

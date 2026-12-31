@@ -1,6 +1,6 @@
-name: Performance Regression Testing
+name: Performance Comparison
 
-# Run performance regression testing on important changes
+# Compare the current revision with the latest stable release.
 # Security: All GitHub context variables are passed through safe environment variables
 # to prevent code injection attacks via malicious branch names or commit data
 on:
@@ -31,8 +31,8 @@ on:
       - "Cargo.lock"
       - "uv.lock"
 
-  # The release maintainer measures the candidate locally. The dispatched
-  # Release Benchmarks job verifies the staged archive against that evidence.
+  # The release maintainer measures the candidate locally. The separate
+  # "Verify Release Benchmark Evidence" workflow checks the staged archive.
 
 # Security: Define minimal required permissions
 permissions:
@@ -49,6 +49,7 @@ env:
 
 jobs:
   performance-regression:
+    name: Compare with latest stable release
     runs-on: ubuntu-latest
     timeout-minutes: 150 # Fresh baseline and current runs, including cold compilation.
 

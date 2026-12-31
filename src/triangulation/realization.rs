@@ -10,6 +10,7 @@
 use core::ops::ControlFlow;
 use std::array::from_fn;
 
+use la_stack::BigRational;
 use num_traits::ToPrimitive;
 use thiserror::Error;
 use uuid::Uuid;
@@ -22,11 +23,11 @@ use crate::core::simplex::Simplex;
 use crate::core::tds::{SimplexKey, Tds, TdsError, TriangulationConstructionState, VertexKey};
 use crate::geometry::periodic::ToroidalDomain;
 use crate::geometry::point::Point;
-use crate::geometry::predicates::Orientation;
+use crate::geometry::predicates::{Orientation, exact_lift_orientation, exact_periodic_image};
 use crate::geometry::realization::{
     LabeledSimplexRealization, LabeledSimplexRealizationError, SimplexIntersectionFailure,
     axis_aligned_bounding_boxes_overlap, coordinate_range_for_axis, periodic_simplex_span,
-    validate_simplex_intersection,
+    validate_lifted_intersection, validate_simplex_intersection,
 };
 use crate::geometry::robust_predicates::robust_orientation;
 use crate::geometry::traits::coordinate::{CoordinateConversionError, CoordinateValidationError};
@@ -332,11 +333,8 @@ pub enum TriangulationRealizationValidationError {
         detail: Box<TriangulationRealizationIntersectionDetail>,
     },
 
-    /// A lifted periodic simplex spans at least one full period along an axis.
-    ///
-    /// Such a simplex cannot be certified as injective in one affine covering
-    /// chart, so the quotient realization is invalid before pairwise overlap
-    /// checks run.
+    /// A lifted simplex exceeds a period or spans it without a declared
+    /// identification between two images of the same vertex.
     #[error(
         "simplex {simplex_uuid} (key {simplex_key:?}) spans {span} along periodic axis {axis}, but the period is {period}"
     )]
@@ -691,6 +689,54 @@ impl<const D: usize> RealizedSimplex<D> {
             canonical_coordinates,
             realization,
         })
+    }
+
+    /// Compose integer image shifts before rounding. A single FMA is monotone
+    /// (sufficient for box rejection), but does not preserve determinant signs.
+    fn exact_lift(&self, domain: &ToroidalDomain<D>) -> Vec<[BigRational; D]> {
+        let canonical = self
+            .canonical_coordinates
+            .as_deref()
+            .unwrap_or_else(|| self.realization.coordinates());
+        canonical
+            .iter()
+            .zip(self.realization.labels())
+            .map(|(point, label)| exact_periodic_image(point, domain.periods(), label.offset))
+            .collect()
+    }
+
+    /// Use ordinary point predicates only when every stored image is exact.
+    /// The integer times period product is a multiple of the least subnormal,
+    /// so its FMA residual cannot underflow to a false zero. `FastTwoSum` then
+    /// checks the addition with the larger magnitude first.
+    fn needs_exact_lift(&self, domain: &ToroidalDomain<D>) -> bool {
+        let Some(canonical) = self.canonical_coordinates.as_deref() else {
+            return false;
+        };
+        canonical
+            .iter()
+            .zip(self.realization.labels())
+            .any(|(point, label)| {
+                (0..D).any(|axis| {
+                    let shift = label.offset[axis];
+                    if shift == 0 {
+                        return false;
+                    }
+                    let n = shift.to_f64().expect("i8 offset plus i32 translation");
+                    let period = domain.periods()[axis];
+                    let product = n * period;
+                    if !product.is_finite() || n.mul_add(period, -product) != 0.0 {
+                        return true;
+                    }
+                    let x = point[axis];
+                    let sum = product + x;
+                    if product.abs() >= x.abs() {
+                        (sum - product) - x != 0.0
+                    } else {
+                        (sum - x) - product != 0.0
+                    }
+                })
+            })
     }
 
     /// Rehydrates one realized vertex coordinate as a validated point for exact predicates.
@@ -1146,7 +1192,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
         let mut invalid_simplex_keys = FastHashSet::default();
 
         for simplex in &simplices {
-            if let Err(error) = validate_simplex_orientation(simplex) {
+            if let Err(error) = validate_simplex_orientation(simplex, periodic_domain.as_ref()) {
                 invalid_simplex_keys.insert(simplex.key);
                 report.violations.push(error);
             }
@@ -1243,7 +1289,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                 simplex_key,
                 simplex,
             )?;
-            validate_simplex_orientation(&realized)?;
+            validate_simplex_orientation(&realized, periodic_domain.as_ref())?;
             if let Some(domain) = periodic_domain {
                 validate_periodic_simplex_chart(&realized, &domain)?;
             }
@@ -1298,7 +1344,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
             if !local_simplex_keys.contains(&simplex.key) {
                 continue;
             }
-            validate_simplex_orientation(simplex)?;
+            validate_simplex_orientation(simplex, periodic_domain.as_ref())?;
             if let Some(domain) = periodic_domain {
                 validate_periodic_simplex_chart(simplex, &domain)?;
             }
@@ -1366,7 +1412,7 @@ impl<K, U, V, const D: usize> Triangulation<K, U, V, D> {
                 simplex_key,
                 simplex,
             )?;
-            if let Err(error) = validate_simplex_orientation(&realized) {
+            if let Err(error) = validate_simplex_orientation(&realized, periodic_domain.as_ref()) {
                 return Ok(Some(error));
             }
             if let Some(domain) = periodic_domain
@@ -1408,7 +1454,7 @@ fn validate_topology_aware_simplex_pair<const D: usize>(
             if try_validate_full_facet_pair(first, second)? {
                 return Ok(());
             }
-            validate_simplex_pair_intersection(first, second)?;
+            validate_simplex_pair_intersection(first, second, None)?;
         }
         return Ok(());
     };
@@ -1557,12 +1603,24 @@ fn validate_periodic_translates<const D: usize>(
     shift: &mut [i32; D],
 ) -> Result<(), TriangulationRealizationValidationError> {
     if axis == D {
-        let translated = translated_simplex(second, domain, shift)?;
+        if std::ptr::eq(first, second) && *shift == [0; D] {
+            return Ok(());
+        }
+        let translated = match translated_simplex(second, domain, shift) {
+            Ok(translated) => translated,
+            Err(TriangulationRealizationValidationError::CoordinateValidation { .. }) => {
+                // Both stored charts are valid. A search translation can
+                // exceed binary64 even when its shared face is finite.
+                return validate_exact_translate(first, second, domain, shift);
+            }
+            Err(error) => return Err(error),
+        };
         if bounding_boxes_overlap(first, &translated) {
-            if try_validate_full_facet_pair(first, &translated)? {
+            let lifted = first.needs_exact_lift(domain) || translated.needs_exact_lift(domain);
+            if !lifted && try_validate_full_facet_pair(first, &translated)? {
                 return Ok(());
             }
-            validate_simplex_pair_intersection(first, &translated)?;
+            validate_simplex_pair_intersection(first, &translated, lifted.then_some(domain))?;
         }
         return Ok(());
     }
@@ -1573,6 +1631,39 @@ fn validate_periodic_translates<const D: usize>(
         validate_periodic_translates(first, second, domain, shift_ranges, axis + 1, shift)?;
     }
     Ok(())
+}
+
+/// Keep labels in the original finite chart. The exact solver uses the
+/// rational lifts below for all geometry, including the translated basis.
+fn validate_exact_translate<const D: usize>(
+    first: &RealizedSimplex<D>,
+    second: &RealizedSimplex<D>,
+    domain: &ToroidalDomain<D>,
+    shift: &[i32; D],
+) -> Result<(), TriangulationRealizationValidationError> {
+    let canonical = second
+        .canonical_coordinates
+        .as_deref()
+        .unwrap_or_else(|| second.realization.coordinates());
+    let labels = second
+        .realization
+        .labels()
+        .iter()
+        .map(|label| label.translated(shift));
+    let chart = LabeledSimplexRealization::try_new(labels, canonical.iter().copied())
+        .map_err(|source| labeled_simplex_error_to_realized_simplex_error(source, second))?;
+    let points: Vec<_> = canonical
+        .iter()
+        .zip(chart.labels())
+        .map(|(point, label)| exact_periodic_image(point, domain.periods(), label.offset))
+        .collect();
+    let result = validate_lifted_intersection(
+        &first.realization,
+        &chart,
+        &first.exact_lift(domain),
+        &points,
+    );
+    intersection_validation_result(first, second, result)
 }
 
 /// Computes the finite integer shift range needed to test possible periodic overlaps.
@@ -1676,37 +1767,107 @@ fn translated_simplex<const D: usize>(
     })
 }
 
-/// Rejects a periodic simplex whose lifted vertices cannot fit in one chart.
+/// A full-period edge between images of a single vertex is legitimate in
+/// a quotient. Check all touching self-translates for unintended intersections
+/// in that case, using the same lifted identities as for distinct simplices.
 fn validate_periodic_simplex_chart<const D: usize>(
     simplex: &RealizedSimplex<D>,
     domain: &ToroidalDomain<D>,
 ) -> Result<(), TriangulationRealizationValidationError> {
-    let span = periodic_simplex_span(&simplex.realization, domain);
-    if let Some(span) = span {
+    let labels = simplex.realization.labels();
+    let mut self_shifts = [(0, 0); D];
+    let repeated = labels
+        .iter()
+        .enumerate()
+        .any(|(i, a)| labels[..i].iter().any(|b| a.key == b.key));
+    let violation = if repeated || simplex.needs_exact_lift(domain) {
+        let points = simplex.exact_lift(domain);
+        domain
+            .periods()
+            .iter()
+            .enumerate()
+            .find_map(|(axis, &period)| {
+                let values = points.iter().map(|p| &p[axis]);
+                let min = values.clone().min()?;
+                let max = values.max()?;
+                let span = max - min;
+                let limit = BigRational::from_float(period).expect("finite period");
+                if span == limit
+                    && labels.iter().enumerate().any(|(i, a)| {
+                        labels[..i]
+                            .iter()
+                            .any(|b| a.key == b.key && a.offset[axis] != b.offset[axis])
+                    })
+                {
+                    self_shifts[axis] = (-1, 1);
+                    return None;
+                }
+                (span >= limit).then(|| {
+                    (
+                        axis,
+                        span.to_f64().expect("nonnegative rational span"),
+                        period,
+                    )
+                })
+            })
+    } else {
+        periodic_simplex_span(&simplex.realization, domain)
+            .map(|span| (span.axis(), span.span(), span.period()))
+    };
+    if let Some((axis, span, period)) = violation {
         return Err(
             TriangulationRealizationValidationError::PeriodicSimplexSpansDomain {
                 simplex_key: simplex.key,
                 simplex_uuid: simplex.uuid,
                 detail: Box::new(simplex.detail()),
-                axis: span.axis(),
-                span: span.span(),
-                period: span.period(),
+                axis,
+                span,
+                period,
             },
         );
     }
+    if repeated {
+        validate_periodic_translates(simplex, simplex, domain, &self_shifts, 0, &mut [0; D])?;
+    }
     Ok(())
+}
+
+/// Use the same source coordinates when a mutation chooses its orientation
+/// as when Level 4 later certifies the published simplex.
+pub(super) fn periodic_orientation<U, V, const D: usize>(
+    tds: &Tds<U, V, D>,
+    model: &impl GlobalTopologyModel<D>,
+    domain: &ToroidalDomain<D>,
+    key: SimplexKey,
+    simplex: &Simplex<V, D>,
+) -> Result<Orientation, TriangulationRealizationValidationError> {
+    let realized = RealizedSimplex::try_from_simplex(tds, model, key, simplex)?;
+    exact_lift_orientation(&realized.exact_lift(domain)).map_err(|source| {
+        TriangulationRealizationValidationError::PredicateFailed {
+            simplex_key: key,
+            simplex_uuid: simplex.uuid(),
+            detail: Box::new(realized.detail()),
+            source,
+        }
+    })
 }
 
 /// Rejects non-positive simplex orientation before pairwise overlap validation runs.
 fn validate_simplex_orientation<const D: usize>(
     simplex: &RealizedSimplex<D>,
+    domain: Option<&ToroidalDomain<D>>,
 ) -> Result<(), TriangulationRealizationValidationError> {
-    let points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
-        (0..simplex.realization.labels().len())
-            .map(|index| simplex.point_at(index))
-            .collect::<Result<_, _>>()?;
-
-    match robust_orientation(&points) {
+    let orientation = if let Some(domain) = domain.filter(|domain| simplex.needs_exact_lift(domain))
+    {
+        exact_lift_orientation(&simplex.exact_lift(domain))
+    } else {
+        let points: SmallBuffer<Point<D>, MAX_PRACTICAL_DIMENSION_SIZE> =
+            (0..simplex.realization.labels().len())
+                .map(|index| simplex.point_at(index))
+                .collect::<Result<_, _>>()?;
+        robust_orientation(&points)
+    };
+    match orientation {
         Ok(Orientation::POSITIVE) => Ok(()),
         Ok(Orientation::NEGATIVE) => Err(
             TriangulationRealizationValidationError::NegativeSimplexOrientation {
@@ -1745,8 +1906,28 @@ fn bounding_boxes_overlap<const D: usize>(
 fn validate_simplex_pair_intersection<const D: usize>(
     first: &RealizedSimplex<D>,
     second: &RealizedSimplex<D>,
+    domain: Option<&ToroidalDomain<D>>,
 ) -> Result<(), TriangulationRealizationValidationError> {
-    match validate_simplex_intersection(&first.realization, &second.realization) {
+    let result = domain.map_or_else(
+        || validate_simplex_intersection(&first.realization, &second.realization),
+        |domain| {
+            validate_lifted_intersection(
+                &first.realization,
+                &second.realization,
+                &first.exact_lift(domain),
+                &second.exact_lift(domain),
+            )
+        },
+    );
+    intersection_validation_result(first, second, result)
+}
+
+fn intersection_validation_result<const D: usize>(
+    first: &RealizedSimplex<D>,
+    second: &RealizedSimplex<D>,
+    result: Result<(), SimplexIntersectionFailure<RealizedVertexIdentity<D>>>,
+) -> Result<(), TriangulationRealizationValidationError> {
+    match result {
         Ok(()) => Ok(()),
         Err(SimplexIntersectionFailure::InvalidLabels { operand, source }) => {
             Err(labeled_simplex_error_to_realized_simplex_error(
@@ -2371,7 +2552,8 @@ mod tests {
                 realization,
             }
         });
-        let error = validate_simplex_pair_intersection(&realized[0], &realized[1]).unwrap_err();
+        let error =
+            validate_simplex_pair_intersection(&realized[0], &realized[1], None).unwrap_err();
         assert_matches!(
             error,
             TriangulationRealizationValidationError::UnsupportedIntersectionDimension {
@@ -3110,6 +3292,120 @@ mod tests {
                 topology: TopologyKind::Spherical,
                 dimension: 2,
             }
+        );
+    }
+
+    #[test]
+    fn certified_geometry_t2_common_image_shift_preserves_orientation() {
+        // The determinant of [0, 4, 1] is y/2 - x/4. The two choices
+        // give opposite signs of magnitude 2^-53, even in image 32.
+        let y = 0.125 + 2.0_f64.powi(-52);
+        for shift in [0, 32] {
+            for (x, inverted) in [(0.25, false), (0.25 + 2.0_f64.powi(-50), true)] {
+                let (mut tds, _) =
+                    Tds::periodic_grid_t2_with_displacement_for_test(Some((1, [x, y])));
+                let keys: Vec<_> = tds.simplex_keys().collect();
+                for key in keys {
+                    let simplex = tds.simplex_mut(key).unwrap();
+                    for offset in simplex.periodic_vertex_offsets.as_mut().unwrap() {
+                        offset[0] += shift;
+                    }
+                }
+                let topology = GlobalTopology::try_toroidal(
+                    [1.0; 2],
+                    ToroidalConstructionMode::PeriodicImagePoint,
+                )
+                .unwrap();
+                let tri = tri_from_tds_with_topology(tds, topology);
+                tri.is_valid_topology()
+                    .expect("unchanged grid connectivity");
+                let result = tri.validate_realization();
+                let orientation = tri.validate_geometric_simplex_orientation();
+                if inverted {
+                    assert_matches!(
+                        orientation,
+                        Err(
+                            TriangulationRealizationValidationError::NegativeSimplexOrientation { .. }
+                        )
+                    );
+                    assert_matches!(
+                        result,
+                        Err(
+                            TriangulationRealizationValidationError::NegativeSimplexOrientation {
+                                dimension: 2,
+                                ..
+                            }
+                        ),
+                        "image {shift}"
+                    );
+                } else {
+                    orientation.expect("mutation and validation must agree");
+                    result.expect("positive grid must remain valid in every image");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_period_edge_accepts_exact_self_translates() {
+        let topology = GlobalTopology::try_toroidal(
+            [f64::MAX, 1.0],
+            ToroidalConstructionMode::PeriodicImagePoint,
+        )
+        .unwrap();
+        let mut tds = Tds::<(), (), 2>::empty();
+        let a = tds
+            .insert_vertex_with_mapping(test_vertex([0.0, 0.0]))
+            .unwrap();
+        let b = tds
+            .insert_vertex_with_mapping(test_vertex([0.0, 0.5]))
+            .unwrap();
+        tds.insert_simplex_with_mapping(
+            Simplex::try_new_periodic([a, a, b], [[0, 0], [1, 0], [0, 0]]).unwrap(),
+        )
+        .unwrap();
+        // The neighboring charts touch only at a. The far endpoint of
+        // the positive translate lies at 2 * MAX, outside binary64.
+        let tri = tri_from_tds_with_topology(tds, topology);
+        tri.is_valid_realization().unwrap();
+    }
+
+    #[test]
+    fn periodic_identifications_must_match_every_touching_translate() {
+        let topology =
+            GlobalTopology::try_toroidal([1.0; 2], ToroidalConstructionMode::PeriodicImagePoint)
+                .unwrap();
+        let mut tds = Tds::<(), (), 2>::empty();
+        let a = tds
+            .insert_vertex_with_mapping(vertex![0.0, 0.0].unwrap())
+            .unwrap();
+        let b = tds
+            .insert_vertex_with_mapping(vertex![1.0, 0.0].unwrap())
+            .unwrap();
+        // The diagonal identifies two images of a, but a horizontal
+        // translate also brings a into contact with a distinct label b.
+        let key = tds
+            .insert_simplex_with_mapping(
+                Simplex::try_new_periodic([a, b, a], [[0, 0], [0, 0], [1, 1]]).unwrap(),
+            )
+            .unwrap();
+        let tri = tri_from_tds_with_topology(tds.clone(), topology);
+        assert_matches!(
+            tri.is_valid_realization(),
+            Err(TriangulationRealizationValidationError::SimplexIntersectionOutsideSharedFace {
+                first_simplex_key, second_simplex_key, ..
+            }) if first_simplex_key == key && second_simplex_key == key
+        );
+        tds.simplex_mut(key)
+            .unwrap()
+            .set_periodic_vertex_offsets(vec![[0, 0], [0, 0], [1, 2]])
+            .unwrap();
+        let tri = tri_from_tds_with_topology(tds, topology);
+        assert_matches!(
+            tri.is_valid_realization(),
+            Err(
+                TriangulationRealizationValidationError::PeriodicSimplexSpansDomain { axis: 1, .. }
+            )
         );
     }
 

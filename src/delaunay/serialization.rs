@@ -1064,6 +1064,16 @@ pub enum DelaunayCheckpointError {
     /// A payload emitted an invalid Serde representation of a CBOR tag.
     #[error("cannot canonicalize a malformed CBOR tag in a checkpoint payload")]
     InvalidPayloadCborTag,
+    /// The embedded CBOR decoder would normalize an explicit bignum tag to an integer.
+    #[error(
+        "checkpoint payload CBOR tag {tag} on {length} bytes loses its identity during decoding"
+    )]
+    AmbiguousBignumTag {
+        /// Explicit positive or negative bignum tag.
+        tag: u64,
+        /// Size of the tagged magnitude in bytes.
+        length: usize,
+    },
     /// A present payload uses Serde null/unit states that the canonical payload
     /// model cannot distinguish injectively.
     #[error(
@@ -1285,18 +1295,72 @@ impl CanonicalSink for Sha256 {
 /// Canonical encoder that streams into its sink except for sortable map fragments.
 struct CanonicalEncoder<S> {
     sink: S,
+    remaining: usize,
+    transparent_remaining: usize,
 }
 
 impl<S: CanonicalSink> CanonicalEncoder<S> {
     /// Starts a domain-separated checkpoint representation.
     fn new(mut sink: S) -> Self {
         sink.write(CANONICAL_CHECKPOINT_DOMAIN);
-        Self { sink }
+        Self {
+            sink,
+            remaining: MAX_CBOR_PAYLOAD_DEPTH,
+            transparent_remaining: MAX_CBOR_PAYLOAD_DEPTH,
+        }
     }
 
     /// Starts a fragment without the checkpoint domain prefix.
     const fn fragment(sink: S) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            remaining: MAX_CBOR_PAYLOAD_DEPTH,
+            transparent_remaining: MAX_CBOR_PAYLOAD_DEPTH,
+        }
+    }
+
+    /// Reserve only the depth that will appear in the encoded CBOR value.
+    fn descend(&self, levels: usize) -> Result<usize, DelaunayCheckpointError> {
+        self.remaining
+            .checked_sub(levels)
+            .ok_or(DelaunayCheckpointError::UnsupportedPayloadValue)
+    }
+
+    fn fragment_at<T: ?Sized + Serialize>(
+        &self,
+        levels: usize,
+        value: &T,
+    ) -> Result<Vec<u8>, DelaunayCheckpointError> {
+        let mut child = CanonicalEncoder {
+            sink: Vec::new(),
+            remaining: self.descend(levels)?,
+            transparent_remaining: self.transparent_remaining,
+        };
+        value.serialize(&mut child)?;
+        Ok(child.into_sink())
+    }
+
+    // Restore the sibling budget even when serialization fails.
+    fn nested<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), DelaunayCheckpointError> {
+        self.remaining = self.descend(1)?;
+        let result = value.serialize(&mut *self);
+        self.remaining += 1;
+        result
+    }
+
+    // Serde options and newtypes have no CBOR container of their own.
+    // Limit their recursion independently, including across buffered fragments.
+    fn transparent<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), DelaunayCheckpointError> {
+        self.transparent_remaining = self
+            .transparent_remaining
+            .checked_sub(1)
+            .ok_or(DelaunayCheckpointError::UnsupportedPayloadValue)?;
+        let result = value.serialize(&mut *self);
+        self.transparent_remaining += 1;
+        result
     }
 
     /// Finishes encoding and returns the underlying sink.
@@ -1535,7 +1599,20 @@ impl<'bytes> CanonicalPayloadCursor<'bytes> {
             6..=8 if remaining == 0 => Err(DelaunayCheckpointError::UnsupportedPayloadValue),
             6 => {
                 let tag = self.u64()?;
-                Ok(Value::Tag(tag, Box::new(self.value(remaining - 1)?)))
+                let inner = self.value(remaining - 1)?;
+                // Ciborium's deserialize_any interprets definite magnitudes
+                // up to 128 bits as integers. Digest-v1 distinguishes those
+                // from tagged bytes, including in map keys and nested values.
+                if matches!(tag, 2 | 3)
+                    && let Value::Bytes(bytes) = &inner
+                    && bytes.len() <= 16
+                {
+                    return Err(DelaunayCheckpointError::AmbiguousBignumTag {
+                        tag,
+                        length: bytes.len(),
+                    });
+                }
+                Ok(Value::Tag(tag, Box::new(inner)))
             }
             7 => {
                 let len = self.len()?;
@@ -1593,7 +1670,7 @@ impl<S: CanonicalSink> CanonicalSequence<'_, S> {
                 actual: self.actual + 1,
             });
         }
-        value.serialize(&mut *self.encoder)?;
+        self.encoder.nested(value)?;
         self.actual += 1;
         Ok(())
     }
@@ -1665,8 +1742,10 @@ impl<S: CanonicalSink> CanonicalMap<'_, S> {
         key: &str,
         value: &T,
     ) -> Result<(), DelaunayCheckpointError> {
-        self.entries
-            .push((canonical_fragment(key)?, canonical_fragment(value)?));
+        self.entries.push((
+            self.encoder.fragment_at(1, key)?,
+            self.encoder.fragment_at(1, value)?,
+        ));
         Ok(())
     }
 
@@ -1698,7 +1777,7 @@ impl<S: CanonicalSink> SerializeMap for CanonicalMap<'_, S> {
         if self.pending_key.is_some() {
             return Err(DelaunayCheckpointError::IncompletePayloadMapEntry);
         }
-        self.pending_key = Some(canonical_fragment(key)?);
+        self.pending_key = Some(self.encoder.fragment_at(1, key)?);
         Ok(())
     }
 
@@ -1707,7 +1786,8 @@ impl<S: CanonicalSink> SerializeMap for CanonicalMap<'_, S> {
             .pending_key
             .take()
             .ok_or(DelaunayCheckpointError::IncompletePayloadMapEntry)?;
-        self.entries.push((key, canonical_fragment(value)?));
+        self.entries
+            .push((key, self.encoder.fragment_at(1, value)?));
         Ok(())
     }
 
@@ -1772,11 +1852,14 @@ impl<S: CanonicalSink> SerializeTupleVariant for CanonicalTupleVariant<'_, S> {
                 *actual += 1;
             }
             Self::Tagged {
-                tag, value, actual, ..
+                tag,
+                value,
+                actual,
+                encoder,
             } => {
                 match *actual {
                     0 => {
-                        let encoded = canonical_fragment(field)?;
+                        let encoded = encoder.fragment_at(1, field)?;
                         let bytes: [u8; 16] = encoded
                             .get(1..)
                             .and_then(|bytes| bytes.try_into().ok())
@@ -1787,7 +1870,7 @@ impl<S: CanonicalSink> SerializeTupleVariant for CanonicalTupleVariant<'_, S> {
                                 .map_err(|_| DelaunayCheckpointError::InvalidPayloadCborTag)?,
                         );
                     }
-                    1 => *value = Some(canonical_fragment(field)?),
+                    1 => *value = Some(encoder.fragment_at(1, field)?),
                     _ => {
                         return Err(DelaunayCheckpointError::PayloadCollectionLengthMismatch {
                             expected: 2,
@@ -1856,8 +1939,10 @@ impl<S: CanonicalSink> SerializeStructVariant for CanonicalStructVariant<'_, S> 
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        self.entries
-            .push((canonical_fragment(key)?, canonical_fragment(value)?));
+        self.entries.push((
+            self.encoder.fragment_at(2, key)?,
+            self.encoder.fragment_at(2, value)?,
+        ));
         Ok(())
     }
 
@@ -1971,7 +2056,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Self::Error> {
-        value.serialize(self)
+        self.transparent(value)
     }
 
     fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
@@ -1996,7 +2081,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         _name: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        value.serialize(self)
+        self.transparent(value)
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -2007,13 +2092,14 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
         if (name, variant) == ("@@TAG@@", "@@UNTAGGED@@") {
-            value.serialize(self)
+            self.transparent(value)
         } else {
-            self.named_value(variant, canonical_fragment(value)?)
+            self.named_value(variant, self.fragment_at(1, value)?)
         }
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        self.descend(1)?;
         let expected = len.ok_or(DelaunayCheckpointError::UnboundedPayloadSequence)?;
         self.tag(7);
         self.len(expected)?;
@@ -2044,6 +2130,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
         if (name, variant) == ("@@TAG@@", "@@TAGGED@@") {
+            self.descend(1)?;
             Ok(CanonicalTupleVariant::Tagged {
                 encoder: self,
                 tag: None,
@@ -2051,7 +2138,11 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
                 actual: 0,
             })
         } else {
-            let mut value = CanonicalEncoder::fragment(Vec::new());
+            let mut value = CanonicalEncoder {
+                sink: Vec::new(),
+                remaining: self.descend(2)?,
+                transparent_remaining: self.transparent_remaining,
+            };
             value.tag(7);
             value.len(len)?;
             Ok(CanonicalTupleVariant::Named {
@@ -2065,6 +2156,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        self.descend(1)?;
         Ok(CanonicalMap {
             encoder: self,
             entries: Vec::new(),
@@ -2078,6 +2170,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         _name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
+        self.descend(1)?;
         Ok(CanonicalMap {
             encoder: self,
             entries: Vec::new(),
@@ -2093,6 +2186,7 @@ impl<'a, S: CanonicalSink> Serializer for &'a mut CanonicalEncoder<S> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        self.descend(2)?;
         Ok(CanonicalStructVariant {
             encoder: self,
             name: variant,
@@ -2810,13 +2904,13 @@ impl<U, V, const D: usize> fmt::Debug for DelaunayCheckpoint<U, V, D> {
 /// #     Load(#[from] DelaunayCheckpointLoadError),
 /// # }
 /// # fn main() -> Result<(), MigrationError> {
-/// let legacy_json = std::fs::read_to_string("checkpoint-v1.json")?;
+/// let legacy_json = std::fs::read_to_string("checkpoint.json")?;
 /// let checkpoint: DelaunayCheckpointV1<(), (), 3> =
 ///     serde_json::from_str(&legacy_json)?;
 /// let triangulation = checkpoint.try_into_delaunay()?;
 ///
 /// let schema_v2_json = serde_json::to_string_pretty(&triangulation)?;
-/// std::fs::write("checkpoint-v2.json", schema_v2_json)?;
+/// std::fs::write("migrated-checkpoint.json", schema_v2_json)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -3471,6 +3565,8 @@ where
     ///   [`DelaunayCheckpointError::SignedPayloadIntegerOutOfRange`],
     ///   [`DelaunayCheckpointError::UnsignedPayloadIntegerOutOfRange`],
     ///   [`DelaunayCheckpointError::InvalidPayloadCborTag`],
+    ///   [`DelaunayCheckpointError::AmbiguousBignumTag`] for explicit tags 2 or 3
+    ///   on byte strings of at most 16 bytes,
     ///   [`DelaunayCheckpointError::AmbiguousPayload`],
     ///   [`DelaunayCheckpointError::DuplicatePayloadMapKey`],
     ///   [`DelaunayCheckpointError::UnboundedPayloadSequence`],
@@ -3559,6 +3655,8 @@ where
     ///   [`DelaunayCheckpointError::SignedPayloadIntegerOutOfRange`],
     ///   [`DelaunayCheckpointError::UnsignedPayloadIntegerOutOfRange`],
     ///   [`DelaunayCheckpointError::InvalidPayloadCborTag`],
+    ///   [`DelaunayCheckpointError::AmbiguousBignumTag`] for explicit tags 2 or 3
+    ///   on byte strings of at most 16 bytes,
     ///   [`DelaunayCheckpointError::AmbiguousPayload`],
     ///   [`DelaunayCheckpointError::DuplicatePayloadMapKey`],
     ///   [`DelaunayCheckpointError::UnboundedPayloadSequence`],
@@ -3753,7 +3851,72 @@ mod tests {
     use crate::triangulation::Triangulation;
     use crate::triangulation::flips::BistellarFlips;
     use crate::vertex;
+    use ciborium::tag::Required;
     use std::{assert_matches, cell::Cell, collections::BTreeMap};
+
+    type TaggedPayload<const T: u64> = Vec<Required<Value, T>>;
+    type TaggedOwner<const T: u64> =
+        DelaunayTriangulation<RobustKernel<f64>, TaggedPayload<T>, TaggedPayload<T>, 2>;
+
+    struct Nested<'a>(usize, &'a Cell<usize>);
+    impl Serialize for Nested<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 {
+                self.1.set(self.1.get() + 1);
+                return serializer.serialize_u8(1);
+            }
+            let child = Nested(self.0 - 1, self.1);
+            if self.0.is_multiple_of(2) {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&child)?;
+                seq.end()
+            } else {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("child", &child)?;
+                map.end()
+            }
+        }
+    }
+
+    fn check_bignum_tag<const TAG: u64>() {
+        for length in [1, 16, 17] {
+            let data = vec![Required::<_, TAG>(Value::Bytes(vec![1; length]))];
+            for vertex_slot in [true, false] {
+                let mut owner: TaggedOwner<TAG> =
+                    serde_json::from_value(triangle_checkpoint()).unwrap();
+                if vertex_slot {
+                    let key = owner.vertices().next().unwrap().0;
+                    owner.set_vertex_data(key, Some(data.clone())).unwrap();
+                } else {
+                    let key = owner.simplices().next().unwrap().0;
+                    owner.set_simplex_data(key, Some(data.clone())).unwrap();
+                }
+                let mut cbor = Vec::new();
+                if length <= 16 {
+                    assert_eq!(
+                        owner.checkpoint_manifest().unwrap_err(),
+                        DelaunayCheckpointError::AmbiguousBignumTag { tag: TAG, length }
+                    );
+                    assert!(serde_json::to_vec(&owner).is_err());
+                    assert!(ciborium::ser::into_writer(&owner, &mut cbor).is_err());
+                } else {
+                    let json = serde_json::to_vec(&owner).unwrap();
+                    ciborium::ser::into_writer(&owner, &mut cbor).unwrap();
+                    for restored in [
+                        serde_json::from_slice::<TaggedOwner<TAG>>(&json).unwrap(),
+                        ciborium::de::from_reader::<TaggedOwner<TAG>, _>(cbor.as_slice()).unwrap(),
+                    ] {
+                        let actual = if vertex_slot {
+                            restored.vertices().find_map(|(_, v)| v.data())
+                        } else {
+                            restored.simplices().find_map(|(_, s)| s.data())
+                        };
+                        assert_eq!(actual, Some(&data));
+                    }
+                }
+            }
+        }
+    }
 
     /// Establishes the proof before encoding a test fixture.
     fn encode_tds_for_test<U, V, const D: usize>(
@@ -4423,6 +4586,21 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_depth_stops_before_visiting_over_budget_child() {
+        let visits = Cell::new(0);
+        let wrapped_visits = Cell::new(0);
+        PreparedPayload::capture(&Some(Nested(248, &wrapped_visits))).unwrap();
+        assert_eq!(wrapped_visits.get(), 1);
+        PreparedPayload::capture(&Nested(248, &visits)).unwrap();
+        assert_eq!(visits.get(), 1);
+        assert_matches!(
+            PreparedPayload::capture(&Nested(249, &visits)),
+            Err(DelaunayCheckpointError::UnsupportedPayloadValue)
+        );
+        assert_eq!(visits.get(), 1);
+    }
+
+    #[test]
     fn checkpoint_payload_depth_reserves_room_for_snapshot_fields() {
         type Owner = DelaunayTriangulation<RobustKernel<f64>, Value, (), 2>;
 
@@ -4478,6 +4656,12 @@ mod tests {
             decode_canonical_payload_value(&scalar, 0).unwrap(),
             Value::from(5)
         );
+    }
+
+    #[test]
+    fn explicit_bignum_tags_cannot_change_identity_after_capture() {
+        check_bignum_tag::<2>();
+        check_bignum_tag::<3>();
     }
 
     #[test]

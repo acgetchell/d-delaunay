@@ -3119,7 +3119,7 @@ rules:
     languages:
       - regex
     severity: WARNING
-    message: "Use uv run --locked in GitHub Actions workflows."
+    message: "Place --locked on the outer uv run command in workflows and composite actions."
     metadata:
       category: reproducibility
       rationale: >-
@@ -3131,8 +3131,34 @@ rules:
         - "/.github/workflows/**/*.yaml"
         - "/tests/semgrep/.github/workflows/**/*.yml"
         - "/tests/semgrep/.github/workflows/**/*.yaml"
+        - "/.github/actions/**/*.yml"
+        - "/.github/actions/**/*.yaml"
+        - "/tests/semgrep/.github/actions/**/*.yml"
+        - "/tests/semgrep/.github/actions/**/*.yaml"
+    # Only value-taking options from 'uv run --help' can consume a separate
+    # operand. Stop at the child command, a bare '--' or a shell comment.
+    # A backslash and the following character stay in the same shell word.
     patterns:
-      - pattern-regex: '(?m)^\s*(?:run:\s*)?uv\s+run\b(?![^\n]*\s--locked\b)[^\n]*$' # yamllint disable-line rule:line-length
+      - pattern-regex: |-
+          (?mx) ^[ \t]*(?:(?:-[ \t]+)?run:[ \t]*)?uv[ \t]+run\b
+          (?!
+            (?:[ \t]+(?:
+              (?:-[wifPCp]|--(?:
+                (?:no-)?extra|(?:no-|only-|upgrade-)?group|no-editable-package|env-file|
+                with(?:-editable|-requirements)?|package|python(?:-platform)?|
+                (?:default-)?index|(?:extra-)?index-url|find-links|index-strategy|keyring-provider|
+                upgrade-package|resolution|prerelease(?:-package)?|fork-strategy|
+                exclude-newer(?:-package)?|no-sources-package|reinstall-package|link-mode|
+                config-setting|config-settings-package|no-build(?:-isolation)?-package|
+                no-binary-package|cache-dir|refresh-package|color|tls-ca-store|
+                allow-insecure-host|directory|project|config-file
+              ))[ \t]+
+              (?!-)(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\\.|[^\s#'"\\])+
+              | --?\w[\w-]*(?:=(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\\.|[^\s#'"\\])+)?
+            ))*
+            [ \t]+(?:--locked|"--locked"|'--locked')(?=[ \t]|$)
+          )
+          [^\n]*$
 
   - id: delaunay.python.no-broad-exception
     languages:

@@ -31,54 +31,43 @@
 //! case and the exact global empty-circumsphere check when the stronger local
 //! flip-normal-form check is inconclusive.
 
+#[path = "common/owner_snapshot.rs"]
+mod owner_snapshot;
 #[macro_use]
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
+#[path = "common/proptest_tracing.rs"]
+mod proptest_tracing;
+use proptest_tracing::{init_tracing, report_cases};
 
 use delaunay::prelude::construction::{
     ConstructionOptions, DedupPolicy, DelaunayIncrementalBuilder, DelaunayTriangulation,
-    TopologyGuarantee, Vertex,
+    InsertionOrderStrategy, TopologyGuarantee, Vertex,
 };
 use delaunay::prelude::geometry::*;
-use delaunay::prelude::insertion::InsertionOutcome;
+use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
 use delaunay::prelude::validation::ValidationPolicy;
 use delaunay::vertex;
 use delaunay::vertices_from_points;
 use la_stack::{BigInt, BigRational};
 use num_traits::{One, Zero};
+use owner_snapshot::{FailureSnapshot, snapshot_failure_state};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use proptest_config::{repository_default, with_default_cases};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{array, cell::RefCell, collections::HashSet, time::Instant};
 
-/// Captures the exact serialized TDS plus its runtime topology generation.
+/// Include runtime identities and incidence omitted by UUID-based serialization.
 fn rollback_state<K, const D: usize>(
     triangulation: &DelaunayTriangulation<K, (), (), D>,
-) -> Result<(u64, serde_json::Value), serde_json::Error>
+) -> Result<(FailureSnapshot<D>, serde_json::Value), serde_json::Error>
 where
     K: Clone,
 {
-    let generation = triangulation.as_triangulation().topology_generation();
+    let state = snapshot_failure_state(triangulation.as_triangulation());
     let tds = triangulation.clone().into_triangulation().into_tds();
-    serde_json::to_value(tds).map(|snapshot| (generation, snapshot))
-}
-
-fn init_tracing() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let default_filter = if cfg!(feature = "diagnostics") {
-            "info"
-        } else {
-            "warn"
-        };
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
+    serde_json::to_value(tds).map(|snapshot| (state, snapshot))
 }
 
 // =============================================================================
@@ -471,7 +460,7 @@ fn shuffle_points<const D: usize>(mut points: Vec<Point<D>>, seed: u64) -> Vec<P
 /// validation succeeds after each attempted insertion and at the end of the
 /// sequence.
 fn assert_on_suspicion_sequence_valid<const D: usize>(
-    points: Vec<Point<D>>,
+    points: &[Point<D>],
 ) -> Result<(), TestCaseError>
 where
     AdaptiveKernel<f64>: ExactPredicates<D>,
@@ -481,8 +470,13 @@ where
     dt.try_set_validation_policy(ValidationPolicy::OnSuspicion)
         .unwrap();
 
-    for (idx, point) in points.into_iter().enumerate() {
+    for (idx, point) in points.iter().copied().enumerate() {
         let result = dt.insert_best_effort_with_statistics(vertex!(point.into()).unwrap());
+        prop_assert!(
+            matches!(&result, Ok((InsertionOutcome::Inserted { .. }, _))),
+            "{D}D corner {idx} {point:?}: {result:?}"
+        );
+        prop_assert_eq!(dt.number_of_vertices(), idx + 1);
 
         if dt.number_of_simplices() > 0 {
             let structure_validation = dt.validate_structure();
@@ -508,12 +502,19 @@ where
         "{D}D OnSuspicion cospherical sequence did not create any simplices"
     );
 
-    let validation = dt.finish();
-    prop_assert!(
-        validation.is_ok(),
-        "{D}D OnSuspicion final Levels 1-5 validation failed after cospherical sequence: {:?}",
-        validation.err()
-    );
+    let owner = dt.finish().map_err(|failure| TestCaseError::fail(format!(
+        "{D}D OnSuspicion final Levels 1-5 validation failed after cospherical sequence: {failure:?}"
+    )))?;
+    prop_assert_eq!(owner.number_of_vertices(), points.len());
+    for point in points {
+        prop_assert!(
+            owner
+                .vertices()
+                .any(|(_, vertex)| vertex.point().coords().map(f64::to_bits)
+                    == point.coords().map(f64::to_bits)),
+            "missing {D}D corner {point:?}"
+        );
+    }
 
     Ok(())
 }
@@ -719,6 +720,151 @@ fn regression_insertion_order_3d_case_001() {
 // INCREMENTAL INSERTION VALIDITY TESTS
 // =============================================================================
 
+/// A hint simplex can span at most the bounds of its containing point set.
+fn duplicate_tolerance_bound<const D: usize>(lo: &[f64; D], hi: &[f64; D]) -> f64 {
+    let span = lo
+        .iter()
+        .zip(hi)
+        .fold(0.0_f64, |length, (a, b)| length.hypot(b - a));
+    let scale = lo.iter().chain(hi).fold(0.0_f64, |m, x| m.max(x.abs()));
+    (1e-10 * span).max(16.0 * f64::EPSILON * scale)
+}
+
+/// Bound the duplicate policy independently of the private cached location hint.
+/// With no hint, the relative term is a fraction of the nearest distance and
+/// cannot admit a nonzero distance. A live hint can also use its simplex span.
+fn duplicate_distance_bounds<const D: usize>(
+    dt: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>,
+    candidate: &[f64; D],
+) -> (f64, f64, f64) {
+    let nearest = dt
+        .vertices()
+        .map(|(_, vertex)| {
+            candidate
+                .iter()
+                .zip(vertex.point().coords())
+                .fold(0.0_f64, |length, (a, b)| length.hypot(a - b))
+        })
+        .reduce(f64::min)
+        .expect("nonempty fixture");
+    let magnitude = candidate.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let floor = 16.0 * f64::EPSILON * magnitude;
+    // Building just the initial simplex leaves no bulk insertion hint.
+    if nearest <= floor || dt.number_of_vertices() == D + 1 {
+        return (nearest, floor, floor);
+    }
+    let mut upper = floor;
+    for (_, simplex) in dt.simplices() {
+        let mut lo = *candidate;
+        let mut hi = *candidate;
+        for &key in simplex.vertices() {
+            let coords = dt.vertex(key).unwrap().point().coords();
+            for i in 0..D {
+                lo[i] = lo[i].min(coords[i]);
+                hi[i] = hi[i].max(coords[i]);
+            }
+        }
+        upper = upper.max(duplicate_tolerance_bound(&lo, &hi));
+    }
+    (nearest, floor, upper)
+}
+
+fn check_incremental_insertion<const D: usize>(
+    initial_vertices: &[Vertex<(), D>],
+    additional_vertex: Vertex<(), D>,
+) -> Result<(), TestCaseError>
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let add_coords = *additional_vertex.point().coords();
+    let mut dt = DelaunayTriangulation::builder(initial_vertices)
+        .topology_guarantee(TopologyGuarantee::PLManifold)
+        .build()
+        .map_err(|error| TestCaseError::fail(format!(
+            "{D}D incremental-insertion fixture construction failed after input admission: {error:?}"
+        )))?;
+    prop_assert_levels_1_to_3_valid!(D, &dt, "initial triangulation");
+
+    let (nearest, floor, upper) = duplicate_distance_bounds(&dt, &add_coords);
+    let vertex_count_before = dt.number_of_vertices();
+    let simplex_count_before = dt.number_of_simplices();
+    let rollback_state_before = rollback_state(&dt).map_err(|error| {
+        TestCaseError::fail(format!(
+            "{D}D failed-insertion rollback snapshot could not be encoded: {error:?}"
+        ))
+    })?;
+    let expected_uuid = additional_vertex.uuid();
+    let result = dt.insert_vertex(additional_vertex);
+
+    prop_assert_levels_1_to_3_valid!(D, &dt, "after insertion attempt");
+    if result.is_err() {
+        prop_assert_eq!(
+            dt.number_of_vertices(),
+            vertex_count_before,
+            "{}D failed insertion must preserve the vertex count: {:?}",
+            D,
+            result
+        );
+        prop_assert_eq!(
+            dt.number_of_simplices(),
+            simplex_count_before,
+            "{}D failed insertion must preserve the simplex count: {:?}",
+            D,
+            result
+        );
+        let rollback_state_after = rollback_state(&dt).map_err(|error| {
+            TestCaseError::fail(format!(
+                "{D}D failed-insertion rollback result could not be encoded: {error:?}"
+            ))
+        })?;
+        prop_assert_eq!(
+            rollback_state_after,
+            rollback_state_before,
+            "{}D failed insertion must restore the exact TDS and topology generation: {:?}",
+            D,
+            result
+        );
+    }
+    match result {
+        Err(InsertionError::DuplicateCoordinates { .. }) => {
+            prop_assert!(
+                nearest <= upper,
+                "{D}D rejected distinct point {add_coords:?}, distance {nearest} exceeds {upper}"
+            );
+        }
+        Err(error) => {
+            return Err(TestCaseError::fail(format!(
+                "{D}D admitted insertion {add_coords:?} failed: {error:?}"
+            )));
+        }
+        Ok(key) => {
+            prop_assert!(
+                nearest > floor,
+                "{D}D accepted duplicate {add_coords:?} within {floor}"
+            );
+            prop_assert_eq!(dt.number_of_vertices(), vertex_count_before + 1);
+            prop_assert_eq!(dt.vertex(key).map(Vertex::uuid), Some(expected_uuid));
+        }
+    }
+    dt.validate().map_err(|error| {
+        TestCaseError::fail(format!(
+            "{D}D validation after inserting {add_coords:?}: {error:?}"
+        ))
+    })?;
+    Ok(())
+}
+
+#[test]
+fn incremental_insertion_rejects_near_duplicate_without_mutation() {
+    let initial = [
+        vertex![32.0, 32.0].unwrap(),
+        vertex![64.0, 32.0].unwrap(),
+        vertex![32.0, 64.0].unwrap(),
+    ];
+    let near = 32.0 + 2.0_f64.powi(-45);
+    check_incremental_insertion(&initial, vertex![near, near].unwrap()).unwrap();
+}
+
 macro_rules! gen_incremental_insertion_validity {
     ($dim:literal, $min:literal, $max:literal $(, cases = $cases:literal)? $(, #[$attr:meta])*) => {
         pastey::paste! {
@@ -751,66 +897,7 @@ macro_rules! gen_incremental_insertion_validity {
                         vertex!(additional_point.into())
                             .unwrap();
 
-                    // Avoid duplicate insertion cases here; duplicate-handling is tested in dedicated suites.
-                    let add_coords = *additional_vertex.point().coords();
-                    let is_dup = initial_vertices.iter().any(|u| {
-                        let uc = *u.point().coords();
-                        add_coords
-                            .iter()
-                            .zip(uc.iter())
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                    });
-                    prop_assume!(!is_dup);
-
-                    let mut dt = DelaunayTriangulation::builder(&initial_vertices)
-                        .topology_guarantee(TopologyGuarantee::PLManifold)
-                        .build()
-                        .map_err(|error| TestCaseError::fail(format!(
-                            "{}D incremental-insertion fixture construction failed after input admission: {error:?}",
-                            $dim,
-                        )))?;
-                    prop_assert_levels_1_to_3_valid!($dim, &dt, "initial triangulation");
-
-                    let vertex_count_before = dt.number_of_vertices();
-                    let simplex_count_before = dt.number_of_simplices();
-                    let rollback_state_before = rollback_state(&dt).map_err(|error| {
-                        TestCaseError::fail(format!(
-                            "{}D failed-insertion rollback snapshot could not be encoded: {error:?}",
-                            $dim,
-                        ))
-                    })?;
-                    let result = dt.insert_vertex(additional_vertex);
-
-                    prop_assert_levels_1_to_3_valid!($dim, &dt, "after insertion attempt");
-                    if result.is_err() {
-                        prop_assert_eq!(
-                            dt.number_of_vertices(),
-                            vertex_count_before,
-                            "{}D failed insertion must preserve the vertex count: {:?}",
-                            $dim,
-                            result
-                        );
-                        prop_assert_eq!(
-                            dt.number_of_simplices(),
-                            simplex_count_before,
-                            "{}D failed insertion must preserve the simplex count: {:?}",
-                            $dim,
-                            result
-                        );
-                        let rollback_state_after = rollback_state(&dt).map_err(|error| {
-                            TestCaseError::fail(format!(
-                                "{}D failed-insertion rollback result could not be encoded: {error:?}",
-                                $dim,
-                            ))
-                        })?;
-                        prop_assert_eq!(
-                            rollback_state_after,
-                            rollback_state_before,
-                            "{}D failed insertion must restore the exact TDS and topology generation: {:?}",
-                            $dim,
-                            result
-                        );
-                    }
+                    check_incremental_insertion(&initial_vertices, additional_vertex)?;
                 }
             }
         }
@@ -910,7 +997,7 @@ repo_proptest! {
         init_tracing();
         let points = shuffle_points(rectangle_corners_2d(origin, side_lengths), seed);
 
-        assert_on_suspicion_sequence_valid(points)?;
+        assert_on_suspicion_sequence_valid(&points)?;
     }
 
     #[test]
@@ -924,7 +1011,7 @@ repo_proptest! {
         let tail = points.split_off(4);
         points.extend(shuffle_points(tail, seed));
 
-        assert_on_suspicion_sequence_valid(points)?;
+        assert_on_suspicion_sequence_valid(&points)?;
     }
 }
 
@@ -960,6 +1047,48 @@ gen_non_finite_insert_rejection_tests!(2, 3, 4, 5);
 // =============================================================================
 // DUPLICATE COORDINATE REJECTION TESTS
 // =============================================================================
+
+fn check_duplicate_rejection<const D: usize>(
+    dt: &mut DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>,
+    duplicate: Vertex<(), D>,
+) -> Result<(), TestCaseError>
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    let incidences = |owner: &DelaunayTriangulation<AdaptiveKernel<f64>, (), (), D>| {
+        owner
+            .vertices()
+            .map(|(key, v)| {
+                (
+                    key,
+                    v.uuid(),
+                    owner
+                        .as_triangulation()
+                        .adjacent_simplices(key)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let state = rollback_state(dt).unwrap();
+    let keys = incidences(dt);
+    let result = dt.insert_vertex(duplicate);
+    let Err(InsertionError::DuplicateCoordinates { coordinates }) = result else {
+        return Err(TestCaseError::fail(format!(
+            "{D}D expected duplicate coordinates for {duplicate:?}, got {result:?}"
+        )));
+    };
+    prop_assert_eq!(
+        coordinates,
+        CoordinateValues::from(*duplicate.point().coords())
+    );
+    prop_assert_eq!(rollback_state(dt).unwrap(), state);
+    prop_assert_eq!(incidences(dt), keys);
+    dt.validate().map_err(|error| {
+        TestCaseError::fail(format!("duplicate rejection invalidated owner: {error:?}"))
+    })?;
+    Ok(())
+}
 
 macro_rules! gen_duplicate_coords_test {
     ($dim:literal, $min:literal, $max:literal $(, #[$attr:meta])*) => {
@@ -1004,11 +1133,7 @@ macro_rules! gen_duplicate_coords_test {
                         .expect("builder construction returned Ok but has no vertices");
                     let p = *existing_vertex.point();
                     let dup = vertices_from_points(&[p])[0];
-                    let result = dt.insert_vertex(dup);
-                    prop_assert!(
-                        result.is_err(),
-                        "expected insertion error for duplicate coordinates, got {result:?}"
-                    );
+                    check_duplicate_rejection(&mut dt,dup)?;
                 }
             }
         }
@@ -1203,12 +1328,7 @@ macro_rules! gen_high_dim_delaunay_smoke {
                         .next()
                         .expect("successfully constructed triangulation should contain vertices");
                     let duplicate = vertices_from_points(&[*existing_vertex.point()])[0];
-                    let duplicate_result = dt.insert_vertex(duplicate);
-                    prop_assert!(
-                        duplicate_result.is_err(),
-                        "{}D active smoke should reject duplicate coordinate insertion",
-                        $dim
-                    );
+                    check_duplicate_rejection(&mut dt,duplicate)?;
 
                     let mut cloud_points: Vec<Point<$dim>> =
                         vertices.iter().map(|v| *v.point()).collect();
@@ -1253,32 +1373,14 @@ macro_rules! gen_high_dim_delaunay_smoke {
                 });
 
                 let stats = stats.into_inner();
-                let generated = stats.generated.max(1);
-                let acceptance_rate_percent_x100: u128 =
-                    (stats.accepted as u128 * 10_000u128) / (generated as u128);
-                let acceptance_rate_whole = acceptance_rate_percent_x100 / 100;
-                let acceptance_rate_frac = acceptance_rate_percent_x100 % 100;
-
-                let print_stats =
-                    std::env::var_os("DELAUNAY_PROPTEST_REJECT_STATS").is_some() || run_result.is_err();
-                if print_stats {
-                    let rejected_total = stats.generated.saturating_sub(stats.accepted);
-                    tracing::warn!(
-                        "prop_high_dim_delaunay_active_smoke_{}d stats: target_cases={target_cases} generated={} accepted={} acceptance_rate={}.{:02}% rejected_total={} too_few_unique={} coord_hyperplane={} construction_failures={} duplicate_cloud_failures={}",
-                        $dim,
-                        stats.generated,
-                        stats.accepted,
-                        acceptance_rate_whole,
-                        acceptance_rate_frac,
-                        rejected_total,
-                        stats.rejected_too_few_unique,
-                        stats.rejected_coordinate_hyperplane,
-                        stats.construction_failures,
-                        stats.duplicate_cloud_failures
-                    );
-                }
-
-                run_result.unwrap();
+                report_cases(
+                    concat!("prop_high_dim_delaunay_active_smoke_", stringify!($dim), "d"),
+                    target_cases,
+                    stats.generated,
+                    stats.accepted,
+                    &stats,
+                    run_result,
+                );
                 let expected_accepted = usize::try_from(target_cases)
                     .expect("configured proptest case count should fit usize");
                 assert_eq!(
@@ -1298,6 +1400,105 @@ gen_high_dim_delaunay_smoke!(5, 7, 9);
 // =============================================================================
 // INSERTION-ORDER INVARIANCE (2D-5D)
 // =============================================================================
+
+fn check_input_orders<const D: usize>(
+    a: &[Vertex<(), D>],
+    b: &[Vertex<(), D>],
+) -> Result<(), TestCaseError>
+where
+    AdaptiveKernel<f64>: ExactPredicates<D>,
+{
+    prop_assert!(!a.iter().map(Vertex::uuid).eq(b.iter().map(Vertex::uuid)));
+    for input in [a, b] {
+        let builder = || {
+            DelaunayTriangulation::builder(input)
+                .topology_guarantee(TopologyGuarantee::PLManifold)
+                .construction_options(
+                    ConstructionOptions::default()
+                        .with_insertion_order(InsertionOrderStrategy::Input),
+                )
+        };
+        let dt = builder()
+            .build()
+            .map_err(|error| TestCaseError::fail(format!("{D}D input order failed: {error:?}")))?;
+        dt.validate()
+            .map_err(|error| TestCaseError::fail(format!("{D}D input order invalid: {error:?}")))?;
+        let retained: HashSet<_> = dt.vertices().map(|(_, vertex)| vertex.uuid()).collect();
+        let missing: Vec<_> = input
+            .iter()
+            .filter(|vertex| !retained.contains(&vertex.uuid()))
+            .collect();
+        prop_assert_eq!(dt.number_of_vertices() + missing.len(), input.len());
+        if missing.is_empty() {
+            continue;
+        }
+
+        // Bit-distinct sites can be duplicates for a particular insertion hint.
+        // Verify both the reported reason and a geometric bound independent
+        // of the hint, which may no longer exist in the finished triangulation.
+        let (reported, stats) = builder().build_with_statistics().map_err(|error| {
+            TestCaseError::fail(format!("{D}D statistics build failed: {error:?}"))
+        })?;
+        prop_assert_eq!(
+            reported
+                .vertices()
+                .map(|(_, v)| v.uuid())
+                .collect::<HashSet<_>>(),
+            retained
+        );
+        prop_assert_eq!(stats.skipped_degeneracy, 0);
+        prop_assert_eq!(stats.skipped_duplicate, missing.len());
+        let mut lo = *input[0].point().coords();
+        let mut hi = lo;
+        for v in input {
+            for (axis, &x) in v.point().coords().iter().enumerate() {
+                lo[axis] = lo[axis].min(x);
+                hi[axis] = hi[axis].max(x);
+            }
+        }
+        let bound = duplicate_tolerance_bound(&lo, &hi);
+        for v in &missing {
+            let (nearest, _, _) = duplicate_distance_bounds(&dt, v.point().coords());
+            prop_assert!(
+                nearest <= bound,
+                "missing vertex {:?} is {nearest} from the nearest site, beyond {bound}",
+                v.uuid()
+            );
+        }
+        for sample in &stats.skip_samples {
+            prop_assert!(missing.iter().any(|v| v.uuid() == sample.uuid));
+            prop_assert!(
+                matches!(sample.error, InsertionError::DuplicateCoordinates { .. }),
+                "unexpected skip: {:?}",
+                sample.error
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn input_orders_account_for_near_duplicates() {
+    let a = [
+        vertex!([1.0, 1.0]).unwrap(),
+        vertex!([2.0, 1.0]).unwrap(),
+        vertex!([1.0, 2.0]).unwrap(),
+        vertex!([1.25, 1.25]).unwrap(),
+        vertex!([1.25_f64.next_up(), 1.25]).unwrap(),
+    ];
+    let mut b = a;
+    b.swap(3, 4);
+    check_input_orders(&a, &b).unwrap();
+}
+
+#[test]
+fn distinct_orders_after_bootstrap() {
+    let mut a = unit_simplex_vertices::<2>();
+    a.extend([vertex!([0.2, 0.3]).unwrap(), vertex!([0.4, 0.2]).unwrap()]);
+    let mut b = a.clone();
+    b.swap(3, 4);
+    check_input_orders(&a, &b).unwrap();
+}
 
 macro_rules! gen_insertion_order_robustness_test {
     ($dim:literal, $min_vertices:literal, $max_vertices:literal) => {
@@ -1358,8 +1559,12 @@ macro_rules! gen_insertion_order_robustness_test {
 
                     // Build second triangulation with shuffled order
                     let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
-                    let mut points_shuffled = points;
+                    let mut points_shuffled = points.clone();
                     points_shuffled.shuffle(&mut rng);
+                    if points_shuffled.iter().map(Vertex::uuid).eq(points.iter().map(Vertex::uuid)) {
+                        points_shuffled.rotate_left(1);
+                    }
+                    check_input_orders(&points,&points_shuffled)?;
 
                     let dt_b = DelaunayTriangulation::builder(&points_shuffled)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -1439,7 +1644,7 @@ fn prop_insertion_order_robustness_3d() {
     /// input passes these independently computed scope filters.
     ///
     /// To print the summary (captured unless `cargo test -- --nocapture`):
-    ///   `DELAUNAY_PROPTEST_REJECT_STATS=1 cargo test prop_insertion_order_robustness_3d --test proptest_delaunay_triangulation -- --nocapture`
+    ///   `RUST_LOG=delaunay::proptest::rejects=debug cargo test prop_insertion_order_robustness_3d --test proptest_delaunay_triangulation -- --nocapture`
     #[derive(Debug, Default)]
     struct RejectStats {
         generated: usize,
@@ -1593,39 +1798,15 @@ fn prop_insertion_order_robustness_3d() {
         Ok(())
     });
 
-    // Emit a one-line reject summary on demand (or automatically if the run aborted).
-    let print_stats =
-        std::env::var_os("DELAUNAY_PROPTEST_REJECT_STATS").is_some() || run_result.is_err();
-
     let stats = stats.into_inner();
-
-    // Report acceptance rate as a percentage with 2 decimals using integer arithmetic
-    // (avoids `usize as f64` precision-loss lints under strict clippy settings).
-    //
-    // percent_x100: 100.00% => 10_000
-    let generated = stats.generated.max(1);
-    let acceptance_rate_percent_x100: u128 =
-        (stats.accepted as u128 * 10_000u128) / (generated as u128);
-    let acceptance_rate_whole = acceptance_rate_percent_x100 / 100;
-    let acceptance_rate_frac = acceptance_rate_percent_x100 % 100;
-
-    if print_stats {
-        let rejected_total = stats.generated.saturating_sub(stats.accepted);
-
-        tracing::warn!(
-            "prop_insertion_order_robustness_3d stats: target_cases={target_cases} generated={} accepted={} acceptance_rate={}.{:02}% rejected_total={} too_few_unique={} nearly_coplanar={} cospherical={}",
-            stats.generated,
-            stats.accepted,
-            acceptance_rate_whole,
-            acceptance_rate_frac,
-            rejected_total,
-            stats.rejected_too_few_unique,
-            stats.rejected_nearly_coplanar,
-            stats.rejected_cospherical
-        );
-    }
-
-    run_result.unwrap();
+    report_cases(
+        "prop_insertion_order_robustness_3d",
+        target_cases,
+        stats.generated,
+        stats.accepted,
+        &stats,
+        run_result,
+    );
     let expected_accepted =
         usize::try_from(target_cases).expect("configured proptest case count should fit usize");
     assert_eq!(
@@ -1647,7 +1828,7 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                 /// Rejection-rate tracking for the high-dimensional insertion-order property.
                 ///
                 /// To print the summary (captured unless `cargo test -- --nocapture`):
-                ///   `DELAUNAY_PROPTEST_REJECT_STATS=1 cargo test prop_insertion_order_robustness_4d --test proptest_delaunay_triangulation -- --nocapture`
+                ///   `RUST_LOG=delaunay::proptest::rejects=debug cargo test prop_insertion_order_robustness_4d --test proptest_delaunay_triangulation -- --nocapture`
                 #[derive(Debug, Default)]
                 struct RejectStats {
                     generated: usize,
@@ -1714,8 +1895,12 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                     })?;
 
                     let mut rng = StdRng::seed_from_u64(0x00DE_C0DE);
-                    let mut points_shuffled = points;
+                    let mut points_shuffled = points.clone();
                     points_shuffled.shuffle(&mut rng);
+                    if points_shuffled.iter().map(Vertex::uuid).eq(points.iter().map(Vertex::uuid)) {
+                        points_shuffled.rotate_left(1);
+                    }
+                    check_input_orders(&points,&points_shuffled)?;
 
                     let dt_b = DelaunayTriangulation::builder(&points_shuffled)
                         .topology_guarantee(TopologyGuarantee::PLManifold)
@@ -1755,34 +1940,14 @@ macro_rules! gen_insertion_order_robustness_high_dim_impl {
                 });
 
                 let stats = stats.into_inner();
-
-                // Report acceptance rate as a percentage with 2 decimals using integer arithmetic.
-                let generated = stats.generated.max(1);
-                let acceptance_rate_percent_x100: u128 =
-                    (stats.accepted as u128 * 10_000u128) / (generated as u128);
-                let acceptance_rate_whole = acceptance_rate_percent_x100 / 100;
-                let acceptance_rate_frac = acceptance_rate_percent_x100 % 100;
-
-                let print_stats =
-                    std::env::var_os("DELAUNAY_PROPTEST_REJECT_STATS").is_some() || run_result.is_err();
-
-                if print_stats {
-                    let rejected_total = stats.generated.saturating_sub(stats.accepted);
-
-                    tracing::warn!(
-                        "prop_insertion_order_robustness_{}d stats: target_cases={target_cases} generated={} accepted={} acceptance_rate={}.{:02}% rejected_total={} too_few_unique={} coord_hyperplane={}",
-                        $dim,
-                        stats.generated,
-                        stats.accepted,
-                        acceptance_rate_whole,
-                        acceptance_rate_frac,
-                        rejected_total,
-                        stats.rejected_too_few_unique,
-                        stats.rejected_coordinate_hyperplane
-                    );
-                }
-
-                run_result.unwrap();
+                report_cases(
+                    concat!("prop_insertion_order_robustness_", stringify!($dim), "d"),
+                    target_cases,
+                    stats.generated,
+                    stats.accepted,
+                    &stats,
+                    run_result,
+                );
                 let expected_accepted = usize::try_from(target_cases)
                     .expect("configured proptest case count should fit usize");
                 assert_eq!(
@@ -1874,8 +2039,6 @@ macro_rules! gen_duplicate_cloud_test {
                     points in [<cloud_with_duplicates_ $dim d>]()
                 ) {
                     init_tracing();
-                    let log_coverage = std::env::var_os("DELAUNAY_PROPTEST_COVERAGE_LOGS").is_some()
-                        && $dim >= 4;
                     // Require at least D+1 distinct points
                     let unique = count_unique_coords_by_bits(&points);
                     prop_assume!(unique > $min_vertices);
@@ -1883,7 +2046,10 @@ macro_rules! gen_duplicate_cloud_test {
                     let vertices: Vec<Vertex<(), $dim>> =
                         vertices_from_points(&points);
 
-                    let build_start = Instant::now();
+                    let build_start = ($dim >= 4 && tracing::event_enabled!(
+                        target: "delaunay::proptest::coverage", tracing::Level::INFO,
+                        message, dim, points, unique, kept_vertices, build_elapsed
+                    )).then(Instant::now);
                     let options = ConstructionOptions::default()
                         .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
                     let dt = DelaunayTriangulation::builder(&vertices)
@@ -1893,14 +2059,13 @@ macro_rules! gen_duplicate_cloud_test {
                             "{}D duplicate-cloud construction failed: {error:?}",
                             $dim,
                         )))?;
-                    let build_elapsed = build_start.elapsed();
-                    if log_coverage {
-                        tracing::info!(
+                    if let Some(start) = build_start {
+                        tracing::info!(target: "delaunay::proptest::coverage",
                             dim = $dim,
                             points = points.len(),
                             unique = unique,
                             kept_vertices = dt.number_of_vertices(),
-                            build_elapsed = ?build_elapsed,
+                            build_elapsed = ?start.elapsed(),
                             "prop_cloud_with_duplicates_is_delaunay build complete"
                         );
                     }
@@ -1909,13 +2074,15 @@ macro_rules! gen_duplicate_cloud_test {
                     prop_assert_levels_1_to_3_valid!($dim, &dt, "triangulation (kept subset)");
 
                     // Delaunay validity (Level 5) for kept subset
-                    let validate_start = Instant::now();
+                    let validate_start = ($dim >= 4 && tracing::event_enabled!(
+                        target: "delaunay::proptest::coverage", tracing::Level::INFO,
+                        message, dim, validate_elapsed
+                    )).then(Instant::now);
                     let delaunay = dt.is_valid_delaunay();
-                    let validate_elapsed = validate_start.elapsed();
-                    if log_coverage {
-                        tracing::info!(
+                    if let Some(start) = validate_start {
+                        tracing::info!(target: "delaunay::proptest::coverage",
                             dim = $dim,
-                            validate_elapsed = ?validate_elapsed,
+                            validate_elapsed = ?start.elapsed(),
                             "prop_cloud_with_duplicates_is_delaunay is_valid complete"
                         );
                     }

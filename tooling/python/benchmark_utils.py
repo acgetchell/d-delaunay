@@ -18,10 +18,12 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
@@ -555,6 +557,8 @@ def _load_ci_performance_manifest_ids(criterion_dir: Path) -> set[str] | None:
     try:
         contents = manifest_path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if manifest_path.is_symlink():
+            raise OSError(f"Dangling CI performance manifest: {manifest_path}") from None
         return None
     except OSError as error:
         raise OSError(f"Cannot read CI performance manifest {manifest_path}: {error}") from error
@@ -718,6 +722,27 @@ class BenchmarkPlanSectionEvidence:
         return bool(self.result_ids) and not self.missing_group_prefixes
 
 
+def _missing_locate_cases(result_ids: tuple[str, ...]) -> tuple[str, ...]:
+    """Verify both hint modes for each calibrated fixture in benches/locate.rs."""
+    missing = []
+    for dimension, sizes in ((2, (100, 500, 2000)), (3, (50, 150, 500)), (4, (50, 100)), (5, (25, 40))):
+        for count in sizes:
+            seed_base = 0x10CA_0000_0000_0000 + dimension
+            seed = seed_base ^ ((count * 0x9E37_79B9_7F4A_7C15) % (1 << 64)) ^ (dimension << 32)
+            suffix = f"_seed_{seed:016x}_input_hull_queries_v1_64"
+            meshes = set()
+            for mode in ("no_hint", "exact_hint"):
+                prefix = f"locate/{mode}/{dimension}d/vertices_{count}_simplices_"
+                matches = [name for name in result_ids if re.fullmatch(rf"{prefix}[1-9][0-9]*{suffix}", name)]
+                if len(matches) != 1:
+                    missing.append(prefix + "*" + suffix)
+                else:
+                    meshes.add(matches[0].removeprefix(prefix))
+            if len(meshes) > 1:
+                missing.append(f"matching locate meshes for {dimension}D/{count}")
+    return tuple(missing)
+
+
 def _criterion_group_matches(result_id: str, group_prefix: str) -> bool:
     """Return whether a Criterion result belongs to one planned top-level group."""
     group = result_id.split("/", maxsplit=1)[0]
@@ -765,15 +790,63 @@ class PerformanceSummaryEvidence:
         return tuple(errors)
 
 
-def preflight_release_signal(project_root: Path, *, cargo_profile: str, bench_timeout: int) -> None:
-    """Execute every fixture once; do not publish timing or measurement metadata."""
-    for measurement in RELEASE_SIGNAL_MEASUREMENT_PLAN:
-        _print_benchmark_message(f"🔎 Preflight release-signal target {measurement.target}...", flush=True)
-        run_cargo_live(
-            ["bench", "--profile", cargo_profile, "--bench", measurement.target, "--", "--test"],
-            cwd=project_root,
-            timeout=min(bench_timeout, RELEASE_PREFLIGHT_TIMEOUT_SECONDS),
+def _discover_cases(project_root: Path, targets: tuple[str, ...], options: SamplingOptions) -> CriterionInventory:
+    """Inventory the same targets and profile used by the scientific gate."""
+    discovery = DiscoveryPlan(
+        tuple(
+            DiscoveryCommand(target, ("cargo", "bench", "--profile", options.cargo_profile, "--bench", target, "--", "--list"), timeout=options.bench_timeout)
+            for target in targets
         )
+    )
+    try:
+        inventory = discover_inventory(project_root, discovery, env=_benchmark_env(project_root))
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(format_exception_diagnostics(error)) from error
+    if tuple(target for target, _ in inventory.suites) != targets:
+        msg = "discovered benchmark inventory targets do not match requested targets"
+        raise ValueError(msg)
+    if targets == RELEASE_SIGNAL_BENCH_TARGETS:
+        _require_release_inventory(inventory)
+    else:
+        validate_suite_ownership(inventory.suites)
+    return inventory
+
+
+def _preflight_inventory(project_root: Path, inventory: CriterionInventory, options: SamplingOptions, *, criterion: Path | None = None) -> None:
+    """Require Criterion to exercise every listed case, even on a zero exit status."""
+    for target, cases in inventory.suites:
+        env = _benchmark_env(project_root)
+        if criterion is not None:
+            env["CRITERION_HOME"] = str(criterion)
+        _print_benchmark_message(f"🔎 Preflight target {target}...", flush=True)
+        # Criterion uses the same displayed ID for --list and --test. Include
+        # the line ending so a larger input cannot satisfy a shorter case ID.
+        run_cargo_live(
+            ["bench", "--profile", options.cargo_profile, "--bench", target, "--", "--test"],
+            cwd=project_root,
+            timeout=min(options.bench_timeout, RELEASE_PREFLIGHT_TIMEOUT_SECONDS),
+            env=env,
+            stdout_markers=(b"Success", *(f"Testing {case}\n".encode() for case in cases)),
+        )
+
+
+def preflight_release_signal(project_root: Path, *, cargo_profile: str, bench_timeout: int) -> None:
+    """Execute every fixture once without publishing timing or measurement metadata."""
+    options = SamplingOptions(cargo_profile, bench_timeout, None)
+    inventory = _discover_cases(project_root, RELEASE_SIGNAL_BENCH_TARGETS, options)
+    _preflight_inventory(project_root, inventory, options)
+
+
+def _require_release_inventory(inventory: CriterionInventory) -> None:
+    """Apply the same target and minimum group coverage to acquisition and retained evidence."""
+    if tuple(target for target, _ in inventory.suites) != RELEASE_SIGNAL_BENCH_TARGETS:
+        msg = "Retained measurement uses a different benchmark plan; run just bench-latest before just bench-perf-summary."
+        raise ValueError(msg)
+    validate_suite_ownership(inventory.suites)
+    for target, cases in inventory.suites:
+        for prefix in RELEASE_SIGNAL_GROUPS_BY_TARGET[target]:
+            if not any(_criterion_group_matches(case, prefix) for case in cases):
+                raise ValueError(f"Missing required benchmark group {prefix!r} in {target}")
 
 
 def _sampling_policy(expected: tuple[str, ...]) -> CompletePolicy:
@@ -800,12 +873,13 @@ def _sampling_policy(expected: tuple[str, ...]) -> CompletePolicy:
 
 
 def _preserve_saved_sample(sample: Path, replacement: str | None) -> bool:
-    """Keep named baselines unless the filesystem aliases a replaced sample."""
-    for name in ("new", "base", "change", replacement):
-        if name is not None:
-            excluded = sample.with_name(name)
-            if excluded.exists() and excluded.samefile(sample):
-                return False
+    """Only an exact spelling authorizes replacing a user-named baseline."""
+    if sample.name == replacement:
+        return False
+    for name in ("new", "base", "change"):
+        excluded = sample.with_name(name)
+        if excluded.exists() and excluded.samefile(sample):
+            return False
     return True
 
 
@@ -870,6 +944,15 @@ def _saved_baseline_inventory(criterion: Path, replacement: str | None) -> dict[
     return saved
 
 
+def _grouped_sample_paths(criterion: Path, saved: dict[str, set[str]]) -> dict[str, list[Path]]:
+    """Enumerate one complete generation for all preserved baselines."""
+    grouped: dict[str, list[Path]] = {name: [] for name in saved}
+    for path in _sample_estimate_paths(criterion):
+        if path.parent.name in grouped:
+            grouped[path.parent.name].append(path)
+    return grouped
+
+
 def _measure_suite(
     project_root: Path,
     targets: tuple[str, ...],
@@ -884,10 +967,13 @@ def _measure_suite(
     saved = _saved_baseline_inventory(destination, save_baseline)
     with publish_directory(destination) as candidate:
         outputs = _measure_suite_into(project_root, candidate, targets, SamplingOptions(cargo_profile, bench_timeout, save_baseline))
-        for name, expected in saved.items():
-            _copy_criterion_sample(source_criterion=destination, target_criterion=candidate, source_sample=name, target_sample=name)
-            if _criterion_estimates_by_id(candidate, name).keys() != expected:
-                raise ValueError(f"Preserved Criterion inventory changed for baseline {name!r}")
+        if saved:
+            for name, paths in _grouped_sample_paths(destination, saved).items():
+                _copy_criterion_sample(source_criterion=destination, target_criterion=candidate, source_sample=name, target_sample=name, paths=paths)
+            for name, paths in _grouped_sample_paths(candidate, saved).items():
+                copied = [_saved_sample_id(path, candidate) for path in paths]
+                if len(copied) != len(saved[name]) or set(copied) != saved[name]:
+                    raise ValueError(f"Preserved Criterion inventory changed for baseline {name!r}")
     return outputs
 
 
@@ -951,34 +1037,16 @@ def _measure_suite_into(
     )
     tag = _current_package_tag(project_root)
     before = capture_provenance(project_root, configuration, tag, mode="independent-release")
-    discovery = DiscoveryPlan(
-        tuple(
-            DiscoveryCommand(target, ("cargo", "bench", "--profile", options.cargo_profile, "--bench", target, "--", "--list"), timeout=options.bench_timeout)
-            for target in targets
-        )
-    )
-    try:
-        inventory = discover_inventory(project_root, discovery, env=_benchmark_env(project_root))
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(format_exception_diagnostics(error)) from error
-    if tuple(target for target, _ in inventory.suites) != targets:
-        msg = "discovered benchmark inventory targets do not match requested targets"
-        raise ValueError(msg)
-    validate_suite_ownership(inventory.suites)
+    inventory = _discover_cases(project_root, targets, options)
     policy = _sampling_policy(inventory.expected)
     plan_digest = _sampling_plan_digest(targets, cargo_profile=options.cargo_profile, policy=policy)
-    for target in targets:
-        run_cargo_live(
-            ["bench", "--profile", options.cargo_profile, "--bench", target, "--", "--test"],
-            cwd=project_root,
-            timeout=min(options.bench_timeout, RELEASE_PREFLIGHT_TIMEOUT_SECONDS),
-            env={**(_benchmark_env(project_root) or os.environ), "CRITERION_HOME": str(criterion)},
-        )
+    _preflight_inventory(project_root, inventory, options, criterion=criterion)
     if any(criterion.iterdir()):
         msg = "discovery or scientific preflight produced timing output"
         raise ValueError(msg)
     if (
         _sha256_file(controller) != controller_digest
+        or tuple(path.relative_to(project_root).as_posix() for path in _benchmark_harness_files_for_targets(project_root, targets)) != harness
         or _benchmark_configuration_digest(project_root) != configuration_digest
         or _sampling_plan_digest(targets, cargo_profile=options.cargo_profile) != plan_inputs_digest
         or _sampling_plan_digest(targets, cargo_profile=options.cargo_profile, policy=_sampling_policy(inventory.expected)) != plan_digest
@@ -989,15 +1057,17 @@ def _measure_suite_into(
     _, provenance = measure_checkout(project_root, configuration, tag, mode="independent-release")
     if (
         _sha256_file(controller) != controller_digest
+        or tuple(path.relative_to(project_root).as_posix() for path in _benchmark_harness_files_for_targets(project_root, targets)) != harness
         or _benchmark_configuration_digest(project_root) != configuration_digest
         or _sampling_plan_digest(targets, cargo_profile=options.cargo_profile, policy=_sampling_policy(inventory.expected)) != plan_digest
         or provenance != before
     ):
         msg = "measurement inputs, controller or host/tool identity changed during measurement"
         raise ValueError(msg)
-    complete = collect_complete_sample(criterion, "new", policy)
     if options.save_baseline is not None:
-        validate_saved_sample(criterion, options.save_baseline, policy, raw_files=("benchmark.json", "estimates.json", "sample.json", "tukey.json"))
+        complete = validate_saved_sample(criterion, options.save_baseline, policy, raw_files=("benchmark.json", "estimates.json", "sample.json", "tukey.json"))
+    else:
+        complete = collect_complete_sample(criterion, "new", policy)
     # Keep the shared file-fingerprint framing and full discovery/count policy.
     ci_cases = dict(inventory.suites).get("ci_performance_suite")
     if ci_cases is not None and _load_ci_performance_manifest_ids(criterion) != set(ci_cases):
@@ -1016,7 +1086,7 @@ def _measure_suite_into(
             ("delaunay.completed-at", datetime.now(UTC).isoformat()),
             ("delaunay.sample", options.save_baseline or "new"),
             ("delaunay.construction-metrics", _construction_metrics_json(criterion, inventory)),
-            ("delaunay.raw-sample-sha256", _criterion_sample_digest(criterion, options.save_baseline or "new")),
+            ("delaunay.raw-sample-sha256", _criterion_sample_digest(criterion, options.save_baseline or "new", cases=complete.cases)),
         ),
     )
     evidence = Evidence(
@@ -1075,12 +1145,10 @@ def _load_fresh_measurement(criterion: Path, *, require_release_plan: bool = Fal
     metadata = dict(source.context)
     require_release_tag("release", metadata.get("release", ""))
     _measurement_completed_at(metadata)
+    parse_host(metadata["host"].encode())
     inventory = parse_inventory((criterion / MEASUREMENT_INVENTORY_FILE).read_bytes())
     if require_release_plan:
-        if tuple(target for target, _ in inventory.suites) != RELEASE_SIGNAL_BENCH_TARGETS:
-            msg = "Retained measurement uses a different benchmark plan; run just bench-latest before just bench-perf-summary."
-            raise ValueError(msg)
-        validate_suite_ownership(inventory.suites)
+        _require_release_inventory(inventory)
     policy = parse_policy((criterion / MEASUREMENT_POLICY_FILE).read_bytes())
     if (
         policy != _sampling_policy(inventory.expected)
@@ -1101,7 +1169,9 @@ def _load_fresh_measurement(criterion: Path, *, require_release_plan: bool = Fal
     sample_name = metadata["delaunay.sample"]
     complete = collect_complete_sample(criterion, sample_name, policy)
     sample = Sample(tuple((case.full_id, case.estimate("median")) for case in complete.cases))
-    if parse_sample(evidence.payload) != sample or metadata.get("delaunay.raw-sample-sha256") != _criterion_sample_digest(criterion, sample_name):
+    if parse_sample(evidence.payload) != sample or metadata.get("delaunay.raw-sample-sha256") != _criterion_sample_digest(
+        criterion, sample_name, cases=complete.cases
+    ):
         msg = "raw Criterion observations differ from the retained measurement"
         raise ValueError(msg)
     # Use only the bytes RRT validated, keyed by the producer's canonical IDs.
@@ -1111,9 +1181,18 @@ def _load_fresh_measurement(criterion: Path, *, require_release_plan: bool = Fal
 
 def _benchmark_harness_files_for_targets(project_root: Path, targets: tuple[str, ...]) -> tuple[Path, ...]:
     """Select workload and build inputs that affect Delaunay benchmark identity."""
+    common = project_root / "benches" / "common"
+    try:
+        common.lstat()
+    except FileNotFoundError:
+        helpers: list[Path] = []
+    else:
+        if common.is_symlink() or common.is_junction():
+            raise ValueError(f"Unsupported benchmark helper directory: {common}")
+        helpers = [path for path in _digest_files(common) if path.suffix == ".rs"]
     return (
         *(project_root / "benches" / f"{target}.rs" for target in targets),
-        *sorted((project_root / "benches" / "common").rglob("*.rs")),
+        *helpers,
         project_root / "Cargo.toml",
         project_root / "Cargo.lock",
         project_root / "rust-toolchain.toml",
@@ -1139,6 +1218,29 @@ def run_release_signal_measurement_plan(
     return _measure_suite(project_root, RELEASE_SIGNAL_BENCH_TARGETS, cargo_profile=cargo_profile, bench_timeout=bench_timeout, save_baseline=save_baseline)
 
 
+def _run_benchmark_target(project_root: Path, criterion: Path, options: SamplingOptions, target: str, args: list[str]) -> str:
+    """Keep the same isolated environment for sampling and explicitly requested metadata."""
+    try:
+        result = run_cargo_command(
+            ["bench", "--profile", options.cargo_profile, "--bench", target, *args],
+            cwd=project_root,
+            timeout=options.bench_timeout,
+            check=False,
+            env={**_benchmark_env(project_root), "CRITERION_HOME": str(criterion)},
+        )
+    except subprocess.TimeoutExpired as error:
+        _print_benchmark_message(format_exception_diagnostics(error), error=True)
+        raise
+    if result.stdout:
+        _print_benchmark_message(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.stderr:
+        _print_benchmark_message(result.stderr, error=True, end="" if result.stderr.endswith("\n") else "\n")
+    if result.returncode != 0:
+        msg = f"Delaunay target {target} exited with status {result.returncode}"
+        raise RuntimeError(msg)
+    return result.stdout
+
+
 def _sample_delaunay_targets(project_root: Path, criterion: Path, targets: tuple[str, ...], options: SamplingOptions) -> None:
     """Execute selected scientific workloads and retain their domain diagnostics.
 
@@ -1146,40 +1248,27 @@ def _sample_delaunay_targets(project_root: Path, criterion: Path, targets: tuple
     preflight, provenance checks and completeness are owned by its caller.
     """
     _validate_sampling_request(targets, options)
+    _require_disjoint_summary_path(criterion, project_root / "target" / "criterion")
+    if criterion.is_symlink() or criterion.is_junction() or (criterion.exists() and any(criterion.iterdir())):
+        raise ValueError(f"Sampling requires a fresh staging directory: {criterion}")
+
     outputs: dict[str, str] = {}
     for target in targets:
-        cargo_args = ["bench", "--profile", options.cargo_profile, "--bench", target]
-        criterion_arguments: list[str] = []
-        if options.save_baseline is not None:
-            criterion_arguments.append(f"--save-baseline={options.save_baseline}")
-        if criterion_arguments:
-            cargo_args.extend(["--", *criterion_arguments])
-
+        cargo_args = [] if options.save_baseline is None else ["--", f"--save-baseline={options.save_baseline}"]
         _print_benchmark_message(f"Running Delaunay benchmark target {target}...", flush=True)
-        try:
-            result = run_cargo_command(
-                cargo_args,
-                cwd=project_root,
-                timeout=options.bench_timeout,
-                check=False,
-                env={**(_benchmark_env(project_root) or os.environ), "CRITERION_HOME": str(criterion)},
-            )
-        except subprocess.TimeoutExpired as error:
-            _print_benchmark_message(format_exception_diagnostics(error), error=True)
-            raise
-        if result.stdout:
-            _print_benchmark_message(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
-        if result.stderr:
-            _print_benchmark_message(result.stderr, error=True, end="" if result.stderr.endswith("\n") else "\n")
-        if result.returncode != 0:
-            msg = f"Delaunay target {target} exited with status {result.returncode}"
-            raise RuntimeError(msg)
-        outputs[target] = result.stdout
+        stdout = _run_benchmark_target(project_root, criterion, options, target, cargo_args)
+        outputs[target] = stdout
 
         if target == "ci_performance_suite":
             completed_at = datetime.now(UTC)
-            _write_ci_performance_manifest_ids(project_root, result.stdout, criterion_dir=criterion)
-            _write_ci_performance_metrics(project_root, result.stdout, require_metrics=True, criterion_dir=criterion)
+            inline = _parse_ci_performance_metrics(stdout)
+            _write_ci_performance_manifest_ids(project_root, stdout, criterion_dir=criterion)
+            # Older release checkouts emitted their metrics inline. Current
+            # harnesses keep export entirely outside the sampling callback.
+            if not inline:
+                metrics = _run_benchmark_target(project_root, criterion, options, target, ["--", "--export-metrics"])
+                outputs[target] = stdout + ("" if stdout.endswith("\n") else "\n") + metrics
+            _write_ci_performance_metrics(project_root, outputs[target], require_metrics=True, criterion_dir=criterion)
             _write_ci_performance_run_metadata(
                 project_root,
                 completed_at=completed_at,
@@ -1252,7 +1341,9 @@ class PerformanceSummaryGenerator:
             if output_path is None:
                 output_path = self.project_root / "benches" / "PERFORMANCE_RESULTS.md"
 
-            # Create output directory if it doesn't exist
+            # A fresh run replaces the entire tree. Even a new file within a
+            # retained sample changes the digest used to verify the next run.
+            _require_disjoint_summary_path(output_path, self.circumsphere_results_dir)
             output_path.parent.mkdir(parents=True, exist_ok=True)
 
             # Optionally run fresh benchmarks
@@ -1345,6 +1436,8 @@ class PerformanceSummaryGenerator:
             missing_prefixes = tuple(
                 prefix for prefix in measurement.required_group_prefixes if not any(_criterion_group_matches(result_id, prefix) for result_id in matching_ids)
             )
+            if measurement.target == "locate":
+                missing_prefixes += _missing_locate_cases(matching_ids)
             sections.append(
                 BenchmarkPlanSectionEvidence(
                     target=measurement.target,
@@ -2051,6 +2144,23 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _require_disjoint_summary_path(output_path: Path, criterion_dir: Path) -> None:
+    """Reject overlap even before a fresh run creates the Criterion tree."""
+    output = output_path.resolve()
+    criterion = criterion_dir.resolve()
+    # samefile can only check existing directories. Compare absent components
+    # under the same case and Unicode rules used for portable report names.
+    report = Path(unicodedata.normalize("NFC", str(output)).casefold())
+    tree = Path(unicodedata.normalize("NFC", str(criterion)).casefold())
+    if (
+        report.is_relative_to(tree)
+        or tree.is_relative_to(report)
+        or (criterion.exists() and any(parent.exists() and parent.samefile(criterion) for parent in output.parents))
+    ):
+        msg = f"Summary destination must be outside the Criterion measurement tree: {output_path}"
+        raise ValueError(msg)
+
+
 def _write_text_atomic(path: Path, text: str) -> None:
     """Publish UTF-8 report bytes through the shared transaction."""
     replace_many({path: text.encode("utf-8")})
@@ -2081,7 +2191,7 @@ def _get_git_info(repo_root: Path) -> tuple[str, str]:
 def _benchmark_report_environment_lines(repo_root: Path, criterion_dir: Path) -> list[str]:
     """Return compact environment metadata for benchmark report reproducibility."""
     lines = [
-        "## Environment",
+        "## Report generator environment",
         "",
         "- **Cargo profile**: unverified",
         f"- **Raw Criterion data**: `{criterion_dir.as_posix()}/`",
@@ -2306,7 +2416,7 @@ def _criterion_comparison_table(comparisons: list[Comparison], baseline_name: st
         lines = [
             f"### {group}",
             "",
-            f"| Benchmark | {baseline_name} | Latest | Change | Speedup |",
+            f"| Benchmark | {baseline_name} | `new` | Change | Baseline / `new` |",
             "|-----------|-------:|-------:|-------:|--------:|",
         ]
         for comparison in sorted(by_group[group], key=lambda item: item.benchmark):
@@ -2381,7 +2491,7 @@ def render_criterion_comparison_report(
     lines = [
         "# Benchmark Performance",
         "",
-        f"**delaunay** v{version} · `{short_hash}` ({branch}) · {now}",
+        f"**Report generator checkout** · **delaunay** v{version} · `{short_hash}` ({branch}) · {now}",
         f"**Statistic**: {settings.stat}",
         f"**Suite**: {settings.suite}",
         f"**Scope**: {settings.scope}",
@@ -2392,7 +2502,7 @@ def render_criterion_comparison_report(
         "",
         f"Comparison against baseline **{settings.baseline_name}**:",
         "",
-        "Negative change = faster. Speedup > 1.00x = improvement.",
+        "The ratios are exploratory because measurement provenance and comparability are unverified.",
         "",
         table,
         "",
@@ -2449,6 +2559,7 @@ def write_criterion_comparison_report(repo_root: Path, request: CriterionReportR
         return False
 
     output_path = request.output if request.output.is_absolute() else repo_root / request.output
+    _require_disjoint_summary_path(output_path, criterion_dir)
     report = render_criterion_comparison_report(
         repo_root,
         comparisons,
@@ -2698,15 +2809,16 @@ def _current_rust_toolchain(checkout: Path) -> str | None:
     return channel if isinstance(channel, str) else None
 
 
-def _benchmark_env(checkout: Path) -> dict[str, str] | None:
-    """Set RUSTUP_TOOLCHAIN from rust-toolchain.toml unless the user already did."""
-    if "RUSTUP_TOOLCHAIN" in os.environ:
-        return None
-    toolchain = _current_rust_toolchain(checkout)
-    if toolchain is None:
-        return None
+_RETIRED_BENCH_SWITCHES = frozenset({"DELAUNAY_BENCH_DISCOVER_SEEDS", "DELAUNAY_BENCH_DISCOVER_SEEDS_LIMIT", "DELAUNAY_BENCH_EXPORT_METRICS"})
+
+
+def _benchmark_env(checkout: Path) -> dict[str, str]:
+    """Keep release checks in measurement mode, including when running older checkouts."""
     env = os.environ.copy()
-    env["RUSTUP_TOOLCHAIN"] = toolchain
+    for name in _RETIRED_BENCH_SWITCHES:
+        env.pop(name, None)
+    if "RUSTUP_TOOLCHAIN" not in env and (toolchain := _current_rust_toolchain(checkout)) is not None:
+        env["RUSTUP_TOOLCHAIN"] = toolchain
     return env
 
 
@@ -2719,40 +2831,67 @@ def _sha256_file(path: Path) -> str:
         raise OSError(msg) from exc
 
 
+def _digest_files(directory: Path) -> list[Path]:
+    """Enumerate files in portable component order without suppressing I/O errors."""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    files = []
+    for parent, children, names in directory.walk(on_error=fail):
+        for name in (*children, *names):
+            path = parent / name
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                files.append(path)
+            elif not stat.S_ISDIR(mode) or path.is_junction():
+                raise ValueError(f"Unsupported performance evidence entry: {path}")
+    return sorted(files, key=lambda path: path.relative_to(directory).parts)
+
+
 def _directory_digest(directory: Path) -> str:
     """Hash every relative file path and payload below a required directory."""
     if not directory.is_dir():
         msg = f"could not hash required performance directory {directory}"
         raise FileNotFoundError(msg)
-    files = tuple(path for path in sorted(directory.rglob("*"), key=lambda item: item.relative_to(directory).parts) if path.is_file())
+    files = tuple(_digest_files(directory))
     if not files:
         msg = f"performance directory contains no files: {directory}"
         raise ValueError(msg)
     return _path_content_digest(directory, files).hex()
 
 
-def _criterion_sample_digest(criterion_dir: Path, sample_name: str) -> str:
-    """Hash one named sample across a Criterion tree."""
+def _criterion_sample_digest(criterion_dir: Path, sample_name: str, *, cases: tuple[CompleteCase, ...] | None = None) -> str:
+    """Hash validated observation bytes and any supplementary sample files."""
+    captured: dict[Path, bytes] = {}
+    if cases is not None:
+        for case in cases:
+            directory = criterion_dir / case.storage_path / sample_name
+            captured[directory / "benchmark.json"] = case.benchmark
+            captured[directory / "sample.json"] = case.sample
+            captured[directory / "estimates.json"] = case.estimates
     files: list[Path] = []
     # A baseline may share its name with a group (for example, validation).
     # Only directories with Criterion records identify sample roots.
     directories = {path.parent for path in _sample_estimate_paths(criterion_dir) if path.parent.name == sample_name}
     for sample_dir in sorted(directories, key=lambda item: item.relative_to(criterion_dir).parts):
-        children = sorted(sample_dir.rglob("*"), key=lambda item: item.relative_to(sample_dir).parts)
-        files.extend(path for path in children if path.is_file())
+        files.extend(_digest_files(sample_dir))
     if not files:
         msg = f"Criterion sample {sample_name!r} contains no files under {criterion_dir}"
         raise FileNotFoundError(msg)
-    return _path_content_digest(criterion_dir, tuple(files)).hex()
+    if cases is not None and ({path.parent for path in captured} != directories or not captured.keys() <= set(files)):
+        msg = "Criterion inventory changed while hashing validated observations"
+        raise ValueError(msg)
+    return _path_content_digest(criterion_dir, tuple(files), captured=captured).hex()
 
 
-def _path_content_digest(checkout: Path, paths: tuple[Path, ...]) -> bytes:
+def _path_content_digest(checkout: Path, paths: tuple[Path, ...], *, captured: Mapping[Path, bytes] | None = None) -> bytes:
     """Hash relative paths and contents into a deterministic identity."""
     digest = hashlib.sha256()
     for path in paths:
         digest.update(path.relative_to(checkout).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        digest.update(captured[path] if captured is not None and path in captured else path.read_bytes())
         digest.update(b"\0")
     return digest.digest()
 
@@ -2792,7 +2931,9 @@ def _sampling_plan_digest(
         ],
     }
     # RRT's build-policy probe covers Cargo, rustup, compiler and target overrides.
-    payload["environment"] = {key: value for key, value in os.environ.items() if key.startswith(("BENCH_", "CRIT_", "DELAUNAY_BENCH_"))}
+    payload["environment"] = {
+        key: value for key, value in os.environ.items() if key.startswith(("BENCH_", "CRIT_", "DELAUNAY_BENCH_")) and key not in _RETIRED_BENCH_SWITCHES
+    }
     if policy is not None:
         payload["sampling_policy"] = json.loads(serialize_policy(policy))
     return sha256(deterministic_json(payload))
@@ -3183,15 +3324,22 @@ def _download_release_baseline(*, tag: str, download_dir: Path, repo_root: Path)
         REPOSITORY,
         tag,
         artifact.name,
-        str(artifact),
+        f"<download-dir>/{artifact.name}",
     )
     return DownloadedReleaseAsset(archive=artifact, command=command)
 
 
-def _copy_criterion_sample(*, source_criterion: Path, target_criterion: Path, source_sample: str, target_sample: str) -> int:
+def _copy_criterion_sample(
+    *,
+    source_criterion: Path,
+    target_criterion: Path,
+    source_sample: str,
+    target_sample: str,
+    paths: list[Path] | None = None,
+) -> int:
     """Copy one Criterion sample name into a target Criterion tree."""
     copied = 0
-    for estimates_json in _sample_estimate_paths(source_criterion):
+    for estimates_json in paths if paths is not None else _sample_estimate_paths(source_criterion):
         if estimates_json.parent.name != source_sample:
             continue
         criterion_sample = _criterion_sample(estimates_json, source_criterion)
@@ -3616,8 +3764,6 @@ def _path_from_root(project_root: Path, path: Path) -> Path:
 def _cmd_profile(args: argparse.Namespace, project_root: Path) -> None:
     """Let RRT own the lifetime of historical source without modifying Git worktrees."""
     toolchain, ref = args.toolchain, args.code_ref
-    if ref == "current" and toolchain and not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+){0,2}|stable|beta|nightly)(?:[-+].*)?", toolchain):
-        ref, toolchain = toolchain, ""
     runs = project_root / "target/profile-runs"
     # Resolve the revision and dirty bit against the same selected checkout.
     profile_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}

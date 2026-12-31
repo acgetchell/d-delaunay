@@ -187,7 +187,12 @@ inside that supported envelope.
 
 ### Repair attempts and diagnostics
 
-Internally, standard flip-based repair uses two bounded attempts:
+Euclidean batch construction seeds a bounded local repair from the insertion
+frontier. It uses one pass and defers the global Delaunay check to final
+certification. A local pass can leave work for final repair. A successful
+Delaunay build must still pass Level 5.
+
+Full flip-based repair uses two bounded attempts:
 
 1. Attempt 1: FIFO queue order seeded from the requested local frontier, or from
    all simplices when the caller explicitly requests a global repair.

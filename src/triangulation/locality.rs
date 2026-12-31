@@ -120,7 +120,7 @@ pub fn replace_simplices_and_record_removed(
 /// Collects local repair seeds for an exterior insertion from the terminal walk simplex.
 ///
 /// The terminal simplex is adjacent to the hull facet crossed by point location, so a
-/// BFS conflict search from it gives a bounded local frontier without scanning the
+/// DFS conflict search from it gives a bounded local frontier without scanning the
 /// entire triangulation. If no circumsphere conflict is found, the terminal simplex
 /// itself is still a useful local seed.
 ///
@@ -179,8 +179,8 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        let tds =
-            Triangulation::<FastKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap();
+        let tds = crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices)
+            .unwrap();
         Triangulation::<FastKernel<f64>, (), (), 3>::new_with_tds(FastKernel::new(), tds)
     }
 

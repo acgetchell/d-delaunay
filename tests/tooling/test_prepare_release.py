@@ -60,31 +60,35 @@ sys.exit(main(sys.argv[1:]))
     interpreter = '"$RUNNER_TEMP/test-runtime/bin/python"'
     assert script.count(interpreter) == 2
     script = script.replace(interpreter, "runtime")
-    bootstrap = f"""runtime() {{
-    [[ "$1 $2 $3 $4" == '-I -B -m research_repo_tools' ]] || return 91
+    bootstrap = f"""record() {{
+    printf '%s\\0' "$@" '' >> "$RUNNER_TEMP/calls"
+}}
+runtime() {{
+    record runtime "$@"
     shift 4
-    if [[ "$4 $5" == 'evidence wait' ]]; then return 0; fi
+    if [[ "$4" == evidence ]]; then return 0; fi
     {shlex.quote(Path(sys.executable).as_posix())} -I {shlex.quote(fake_provider.as_posix())} "$@"
 }}
 git() {{
-    case "$*" in
-        "--no-pager rev-parse $GITHUB_REF^{{commit}}") printf '%s\\n' "$TAG_COMMIT" ;;
-        "--no-pager rev-parse $GITHUB_SHA^{{commit}}") printf '%s\\n' "$GITHUB_SHA" ;;
-        "--no-pager merge-base --is-ancestor $GITHUB_SHA origin/main"|"--no-pager merge-base --is-ancestor $TAG_COMMIT origin/main")
-            [[ "$SOURCE" != outside-main ]] ;;
-        *) return 92 ;;
-    esac
+    record git "$@"
+    if [[ "$2" == merge-base ]]; then
+        return "$ANCESTOR_STATUS"
+    elif [[ "$3" == refs/tags/* ]]; then
+        printf '%s\\n' "$TAG_COMMIT"
+    else
+        printf '%s\\n' "$GITHUB_SHA"
+    fi
 }}
 gh() {{
-    [[ "$*" == "api repos/$GITHUB_REPOSITORY --jq .default_branch" ]] || return 96
+    record gh "$@"
     printf 'main\\n'
 }}
-cargo() {{ exit 93; }}
-just() {{ exit 94; }}
-uv() {{ exit 95; }}
+cargo() {{ record cargo "$@"; }}
+just() {{ record just "$@"; }}
+uv() {{ record uv "$@"; }}
 """
     environment = os.environ | {
-        "SOURCE": source,
+        "ANCESTOR_STATUS": "1" if source == "outside-main" else "0",
         "TAG_COMMIT": "b" * 40 if source == "moved-tag" else SHA,
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": f"refs/tags/{TAG}",
@@ -97,6 +101,39 @@ uv() {{ exit 95; }}
     }
     result = run_command("bash", ["-euc", bootstrap + script], cwd=checkout, env=environment, check=False)
     handoff = runner / "handoff/handoff.json"
+    expected = [
+        ["git", "--no-pager", "rev-parse", f"{SHA}^{{commit}}"],
+        ["git", "--no-pager", "rev-parse", f"refs/tags/{TAG}^{{commit}}"],
+    ]
+    if source != "moved-tag":
+        expected.append(["git", "--no-pager", "merge-base", "--is-ancestor", SHA, "origin/main"])
+    if source == "main":
+        cli = ["runtime", "-I", "-B", "-m", "research_repo_tools", "--root", checkout.as_posix(), "release"]
+        expected.extend(
+            [
+                ["gh", "api", f"repos/{REPOSITORY}", "--jq", ".default_branch"],
+                [*cli, "evidence", "wait", "--commit", SHA, "--attempts", "241", "--interval", "30"],
+                [
+                    *cli,
+                    "assets",
+                    "plan",
+                    "--repository",
+                    REPOSITORY,
+                    "--event",
+                    "push",
+                    "--tag",
+                    TAG,
+                    "--commit",
+                    SHA,
+                    "--output",
+                    handoff.as_posix(),
+                    "--github-output",
+                    output.as_posix(),
+                ],
+            ]
+        )
+    calls = (runner / "calls").read_bytes().decode().removesuffix("\0\0").split("\0\0")
+    assert [record.split("\0") for record in calls] == expected
     if source != "main":
         assert result.returncode == 1, result.stderr
         if source == "moved-tag":

@@ -1,8 +1,7 @@
 # Diagnostics
 
-This document covers the crate's diagnostic surfaces: structured validation
-reports, construction and repair telemetry, opt-in debug helpers, and runtime
-debug switches.
+Use typed errors and validation reports for failures, telemetry and counters
+for measurements, and filtered traces to inspect individual operations.
 
 ## Diagnostic Surfaces
 
@@ -15,8 +14,8 @@ Always available:
   `DelaunayViolationReport`, and `DelaunayViolationDetail` for Level 5 scans.
 - Typed construction, insertion, validation, topology, and repair errors.
 - Repair diagnostics attached to non-convergence and repair-neighbor failures.
-- Construction statistics and telemetry through
-  `delaunay::prelude::diagnostics`.
+- Batch results in `delaunay::prelude::construction::ConstructionStatistics`
+  and telemetry in `delaunay::prelude::diagnostics::ConstructionTelemetry`.
 
 Feature-gated with `diagnostics`:
 
@@ -82,16 +81,18 @@ fn main() -> DelaunayResult<()> {
 }
 ```
 
-Use `validate()` when a cumulative pass/fail result is enough. Use
-`validation_report()` when you need all violated invariants across the stack
-instead of the first error.
+Use `validate()` to stop at the first failure. Use `validation_report()` to
+collect multiple failures in one pass. For example, if UUID-to-key mappings
+are inconsistent, `dt.validation_report()` returns the Level 1–2 diagnostics
+collected so far and skips Levels 3–5. Revalidate after each repair to
+uncover any remaining violations.
 
 Layer-local diagnostics follow a standard naming pattern:
 
 - `is_valid()` for unambiguous element/TDS owners, and `is_valid_*` for
   higher-level owners with multiple validation layers.
 - `*_diagnostic`: first actionable repair/retry diagnostic for that layer.
-- `*_report`: all checkable layer-local failures.
+- `*_report` collects diagnostics for that layer until a failure blocks further checks.
 
 Orientation failures retain their owning layer. Level 2 stored-ordering
 incoherence is reported as `TdsError::OrientationViolation`; Level 3 intrinsic
@@ -176,8 +177,10 @@ The logging helper is useful when a failure is easier to inspect as a trace:
 dt.debug_print_first_delaunay_violation(None);
 ```
 
-Install a `tracing` subscriber in tests or applications to see output. In tests,
-`-- --nocapture` is often useful.
+Select `delaunay::validation::violation` at DEBUG for counts, the first
+violating simplex and witness keys, and neighbor slots. TRACE adds coordinates
+for that simplex and its witness. Clean reports emit no geometry. Use the
+structured report above to inspect additional violations.
 
 ## Conflict Region Cross-Checks
 
@@ -189,34 +192,28 @@ can contribute one to this count while still appearing in the region.
 The method returns `Result<usize, ConflictError>` so a failed lookup or
 predicate propagates to the caller.
 
-Insertion separately checks its local traversal against a full scan and
-logs a warning for missed conflicts or a failed check when both conditions hold.
+Enable `delaunay::verify::conflict` at TRACE to see counts and the first
+16 missed keys from this explicit query. Each sample reports whether a
+neighbor was in the traversal. Changing the filter during insertion leaves
+the traversal and predicate calls unchanged.
 
-- the crate was compiled with `diagnostics`
-- `DELAUNAY_DEBUG_CONFLICT_VERIFY=1` is set
+## Tracing and Metrics
 
-Use it when investigating missed conflict simplices, broken neighbor traversal, or
-cavity construction failures.
+Your application chooses the subscriber. For a repair investigation,
+start with `delaunay::repair::summary` at DEBUG. Add
+`delaunay::repair::facets` at TRACE to see vertex coordinates on
+unresolved facets. For example, a harness using `EnvFilter` can read
+`RUST_LOG=warn,delaunay::repair::summary=debug,delaunay::repair::facets=trace`.
 
-## Debug Environment Variables
-
-Runtime debug switches are documented in
-[`docs/dev/debug_env_vars.md`](dev/debug_env_vars.md). The most relevant ones
-for diagnostics work are:
-
-- `DELAUNAY_DEBUG_CONFLICT_VERIFY`: enable conflict-region completeness checks.
-- `DELAUNAY_DEBUG_CAVITY`: trace cavity boundary extraction and filling.
-- `DELAUNAY_DEBUG_NEIGHBORS`: trace neighbor wiring checks.
-- `DELAUNAY_DEBUG_RIDGE_LINK`: trace ridge-link validation failures.
-- `DELAUNAY_DEBUG_RETRYABLE_SKIP`: trace retryable conflict skips after rollback.
-- `DELAUNAY_DUPLICATE_METRICS`: emit duplicate-detection grid metrics.
-
-These switches should remain investigation tools. Normal user-facing validation
-should use `validate()`, `validation_report()`, and typed errors.
+Use `delaunay::diagnostics::TraceOptions::scope` for sampling and
+`delaunay::diagnostics::DuplicateDetectionCollector::scope` for duplicate
+checks. A collector works independently of logging. See the
+[target and sampling reference](dev/debug_env_vars.md) for defaults,
+thread ownership and examples.
 
 ## Property-Test Failures
 
 [Reproduce the failing property](../tests/README.md#running-and-reproducing-properties)
 with its seed and minimized input. Inspect the typed error or validation report
-first. Enable the `diagnostics` feature or the debug switches above if you need
+first. Enable the `diagnostics` feature or the tracing targets above if you need
 more detail about the failing operation.

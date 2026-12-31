@@ -121,6 +121,13 @@ def test_local_and_ci_setup_use_the_locked_package() -> None:
             assert push_paths == set()
 
 
+def test_python_sync_prepares_standalone_test_dependencies() -> None:
+    """The no-sync test runner needs both the development and notebook groups."""
+    commands = dry_run(REPO_ROOT, "python-sync").stderr.strip().splitlines()
+    assert commands[0] == "uv sync --locked --group dev --group notebooks"
+    assert "uv run --locked --no-sync pytest" in dry_run(REPO_ROOT, "test-python").stderr
+
+
 def test_build_pins_cargo_dev_profile() -> None:
     """An inherited Cargo default must not turn the development build into a release build."""
     result = dry_run(REPO_ROOT, "build", env=os.environ | {"CARGO_BUILD_PROFILE": "release"})
@@ -201,14 +208,24 @@ def test_feature_lane_reaches_ci_without_default_or_slow_test_runs() -> None:
     }
     assert "test-features" in {item["recipe"] for item in recipes["test-rust"]["dependencies"]}
     rendered = dry_run(REPO_ROOT, "test-features").stderr
-    assert rendered.count("--features diagnostics,count-allocations,count-calls,bench") == 6
+    assert rendered.count("--features diagnostics,count-allocations,count-calls,bench") == 7
     assert rendered.count("test(call_counts::)") == 2
     assert rendered.count("--lib") == 2
     assert rendered.count("-E '") == 3
     assert rendered.count("--test prelude_exports --features diagnostics -E 'test(=diagnostics_prelude_covers_opt_in_helpers)'") == 1
     assert "--profile debug" in rendered
     assert "--release --profile ci" in rendered
-    assert rendered.count("--doc --release") == 4
+    assert rendered.count("--doc --release") == 5
+    assert "bench bench_fixtures" in rendered
+    for case in (
+        "cavity_trace_preserves_predicate_counts_and_facet_provenance",
+        "facet_skip_counts_one_trace_group_before_filtering",
+        "shuffled_retry_trace_keeps_nested_witnesses_out_of_debug",
+        "hull_patch_trace_separates_orientation_from_connectivity",
+        "benchmark_logging_",
+    ):
+        assert rendered.count(f"test({case})") == 2
+    assert rendered.count("--lib --test regressions --features diagnostics,count-allocations,count-calls,bench,bench-logging") == 2
     assert "bench call_counts" in rendered
     assert "bench measure_with_result" in rendered
     assert "bench debug_print_first_delaunay_violation" in rendered

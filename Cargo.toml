@@ -64,7 +64,7 @@ num-traits = "0.2.19"
 ordered-float = "5.5.1"
 rand = "0.10.5"
 serde = { version = "1.0.230", features = [ "derive" ] }
-serde_json = { version = "1.0.157", optional = true }
+serde_json = { version = "1.0.158", optional = true }
 sha2 = { version = "0.11.3", default-features = false }
 same-file = { version = "1.0.6", optional = true }
 slotmap = { version = "1.1.1", features = [ "serde" ] }
@@ -79,7 +79,7 @@ criterion = { version = "0.8.2", features = [ "html_reports" ] }
 memory-stats = { version = "1.2.0", features = [ "always_use_statm" ] } # Current process RSS for benchmarks.
 pastey = "0.2.4"
 proptest = "1.12.0"
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tracing-subscriber = { version = "0.3.24", features = [ "env-filter" ] }
 
 [features]

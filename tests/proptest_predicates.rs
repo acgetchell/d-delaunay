@@ -10,6 +10,7 @@
 #[path = "common/proptest_config.rs"]
 mod proptest_config;
 
+use delaunay::prelude::geometry::Orientation::{DEGENERATE, NEGATIVE, POSITIVE};
 use delaunay::prelude::geometry::*;
 use proptest::prelude::*;
 
@@ -320,6 +321,34 @@ gen_orientation_sign_flip!(4);
 gen_orientation_sign_flip!(5);
 
 gen_orientation_cyclic_invariance!(2);
+
+repo_proptest! {
+    #[test]
+    fn prop_orientation_cyclic_sign_flip_3d(
+        base in prop::array::uniform3(finite_coordinate()),
+        side_lengths in prop::array::uniform3(well_conditioned_edge_length()),
+    ) {
+        // With a trailing column of ones the initial determinant is -dx * dy * dz.
+        // Moving the first row to the end takes three swaps, reversing its sign.
+        let tetrahedron = axis_aligned_simplex(base, side_lengths);
+        let mut coplanar = tetrahedron.clone();
+        coplanar[3] = Point::try_new([base[0] + side_lengths[0], base[1] + side_lengths[1], base[2]])
+            .map_err(|error| TestCaseError::fail(format!("3D coplanar vertex failed: {error:?}")))?;
+
+        for (mut vertices, signs) in [
+            (tetrahedron, [NEGATIVE, POSITIVE, NEGATIVE, POSITIVE]),
+            (coplanar, [DEGENERATE; 4]),
+        ] {
+            for (shift, expected) in signs.into_iter().enumerate() {
+                let actual = simplex_orientation(&vertices).map_err(|error| {
+                    TestCaseError::fail(format!("3D cyclic shift {shift} failed: {error:?}"))
+                })?;
+                prop_assert_eq!(actual, expected, "3D cyclic shift {}", shift);
+                vertices.rotate_left(1);
+            }
+        }
+    }
+}
 
 // =============================================================================
 // INSPHERE PROPERTY TESTS

@@ -205,9 +205,9 @@ impl<const D: usize> GlobalTopologyModel<D> for EuclideanModel {
 
     fn canonicalize_point_in_place(
         &self,
-        _coords: &mut [f64; D],
+        coords: &mut [f64; D],
     ) -> Result<(), GlobalTopologyModelError> {
-        Ok(())
+        validate_finite_coordinates(coords)
     }
 
     fn lift_for_orientation(
@@ -220,6 +220,7 @@ impl<const D: usize> GlobalTopologyModel<D> for EuclideanModel {
                 kind: TopologyKind::Euclidean,
             });
         }
+        validate_finite_coordinates(&coords)?;
         Ok(coords)
     }
 
@@ -391,10 +392,9 @@ impl<const D: usize> GlobalTopologyModel<D> for HyperbolicModel {
 
     fn canonicalize_point_in_place(
         &self,
-        _coords: &mut [f64; D],
+        coords: &mut [f64; D],
     ) -> Result<(), GlobalTopologyModelError> {
-        // Scaffold: full model-constrained projection is future work.
-        Ok(())
+        validate_finite_coordinates(coords)
     }
 
     fn lift_for_orientation(
@@ -407,6 +407,7 @@ impl<const D: usize> GlobalTopologyModel<D> for HyperbolicModel {
                 kind: TopologyKind::Hyperbolic,
             });
         }
+        validate_finite_coordinates(&coords)?;
         Ok(coords)
     }
 }
@@ -637,6 +638,27 @@ mod tests {
         model.canonicalize_point_in_place(&mut coords).unwrap();
         assert_relative_eq!(coords[0], 0.5);
         assert_relative_eq!(coords[1], 2.0);
+    }
+
+    #[test]
+    fn identity_charts_reject_nonfinite_coordinates() {
+        for model in [
+            GlobalTopology::<2>::Euclidean.model(),
+            GlobalTopology::Hyperbolic.model(),
+        ] {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut coords = [0.0, value];
+                for result in [
+                    model.canonicalize_point_in_place(&mut coords),
+                    model.lift_for_orientation(coords, None).map(|_| ()),
+                ] {
+                    assert!(matches!(
+                        result,
+                        Err(GlobalTopologyModelError::NonFiniteCoordinate { axis: 1, .. })
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

@@ -512,7 +512,10 @@ impl FacetHandle {
     ///
     /// The handle stores only runtime-local slotmap identity. This method rechecks that the
     /// simplex key still resolves in `tds` and that the facet index is still in range before
-    /// returning a view with borrowed accessors.
+    /// returning a view with borrowed accessors. Orientation normalization can
+    /// reorder vertices without changing the simplex key. After an edit, resolve
+    /// the facet again by its vertices and relative periodic offsets if you
+    /// need the original face. This handle always selects the current slot.
     ///
     /// # Errors
     ///
@@ -2270,8 +2273,6 @@ mod tests {
     use crate::core::tds::TdsBuilder;
     use crate::core::test_support::single_simplex_tds;
 
-    use crate::geometry::kernel::AdaptiveKernel;
-    use crate::triangulation::Triangulation;
     use crate::vertex;
     use slotmap::{KeyData, SlotMap};
     use std::assert_matches;
@@ -2764,7 +2765,7 @@ mod tests {
             vertex!([0.0, 1.0]).unwrap(),
         ];
         let mut tds =
-            Triangulation::<AdaptiveKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)
+            crate::triangulation::construction::build_initial_simplex::<(), (), 2>(&vertices)
                 .unwrap();
         let simplex_key = tds.simplex_keys().next().unwrap();
         let first_vertex = tds.simplex(simplex_key).unwrap().vertices()[0];
@@ -2786,7 +2787,7 @@ mod tests {
             vertex!([0.0, 1.0, 0.0]).unwrap(),
             vertex!([0.0, 0.0, 1.0]).unwrap(),
         ];
-        Triangulation::<AdaptiveKernel<f64>, (), (), 3>::build_initial_simplex(&vertices).unwrap()
+        crate::triangulation::construction::build_initial_simplex::<(), (), 3>(&vertices).unwrap()
     }
 
     fn first_facet_view(tds: &Tds<(), (), 3>) -> FacetView<'_, (), (), 3> {

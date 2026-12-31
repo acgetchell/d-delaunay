@@ -269,7 +269,7 @@ impl<U, V, const D: usize> Default for PlManifoldRepairStats<U, V, D> {
 ///     delaunay::vertex![1.0, 0.0]?,
 ///     delaunay::vertex![0.0, 1.0]?,
 /// ];
-/// let tds = Triangulation::<FastKernel<f64>, (), (), 2>::build_initial_simplex(&vertices)?;
+/// let tds = delaunay::prelude::triangulation::build_initial_simplex::<(), (), 2>(&vertices)?;
 /// let repaired: PlManifoldTdsRepairResult<(), (), 2> = repair_pl_manifold_tds(
 ///     tds,
 ///     GlobalTopology::Euclidean,
