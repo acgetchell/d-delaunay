@@ -5,26 +5,31 @@
 //! roundtrip diagnostics so tests certify the same public flip workflows that
 //! Criterion measures.
 
-use std::{collections::HashSet, fmt, num::TryFromIntError};
+#![forbid(unsafe_code)]
 
 use delaunay::flips::{
     BistellarFlips, FacetHandle, FlipError, RidgeHandle, SimplexKey, TriangleHandle,
     TriangleHandleError,
 };
 use delaunay::prelude::construction::{
-    ConstructionOptions, DelaunayTriangulationBuilder, DelaunayTriangulationConstructionError,
-    InsertionOrderStrategy, TopologyGuarantee, Vertex, vertex,
+    ConstructionOptions, DelaunayTriangulation, DelaunayTriangulationBuilder,
+    DelaunayTriangulationConstructionError, InsertionOrderStrategy, TopologyGuarantee, Vertex,
+    vertex,
 };
 use delaunay::prelude::geometry::{
-    CoordinateConversionError, ExactPredicates, Point, RobustKernel, simplex_volume,
+    CircumcenterError, CoordinateConversionError, ExactPredicates, LaError, Point, RobustKernel,
+    simplex_volume,
 };
 use delaunay::prelude::query::{JaccardComputationError, QueryError, format_jaccard_report};
 use delaunay::prelude::tds::{EdgeKeyError, FacetError, VertexKey};
 use delaunay::prelude::topology::validation::{ManifoldError, RidgeCandidate, RidgeCandidateError};
 use delaunay::prelude::triangulation::Triangulation;
 use delaunay::prelude::validation::TriangulationRealizationValidationError;
+
 use thiserror::Error;
 use uuid::Uuid;
+
+use std::{collections::HashSet, fmt, num::TryFromIntError};
 
 /// Robust-kernel triangulation type used by explicit public flip fixtures.
 pub type FlipTriangulation<const D: usize> = Triangulation<RobustKernel<f64>, (), (), D>;
@@ -157,8 +162,18 @@ pub enum FlipWorkflowError {
         actual: Box<TopologySnapshot>,
     },
 
+    /// An eligible simplex could not be ranked by volume.
+    #[error("failed to measure flip support {simplex_key:?}: {source}")]
+    Volume {
+        /// Eligible support whose volume computation failed.
+        simplex_key: SimplexKey,
+        /// Original measure failure.
+        #[source]
+        source: Box<CircumcenterError>,
+    },
+
     /// No non-degenerate simplex satisfied the selection policy.
-    #[error("flip benchmark triangulation has no non-degenerate {filter:?} simplex")]
+    #[error("{dimension}D flip benchmark triangulation has no non-degenerate {filter:?} simplex")]
     NoNondegenerateSimplex {
         /// Fixture dimension.
         dimension: usize,
@@ -294,13 +309,6 @@ pub enum FlipWorkflowError {
     },
 
     /// A flip reported three inserted triangle vertices that do not form a real triangle.
-    #[cfg_attr(
-        not(feature = "slow-tests"),
-        allow(
-            dead_code,
-            reason = "k=3 inverse roundtrip diagnostics are exercised by slow 4D/5D fixture tests"
-        )
-    )]
     #[error("{move_kind} flip reported an invalid inserted triangle: {source}")]
     InvalidInsertedTriangle {
         /// Flip move kind.
@@ -393,6 +401,7 @@ pub enum FlipWorkflowContext {
 
 impl FlipWorkflowContext {
     /// Constructs a forward-only topology comparison context.
+    #[must_use]
     pub const fn forward_only<const D: usize>(move_kind: FlipMoveKind) -> Self {
         Self::ForwardOnly {
             dimension: D,
@@ -401,6 +410,7 @@ impl FlipWorkflowContext {
     }
 
     /// Constructs an exact roundtrip topology comparison context.
+    #[must_use]
     pub const fn roundtrip<const D: usize>(move_kind: FlipMoveKind) -> Self {
         Self::Roundtrip {
             dimension: D,
@@ -550,7 +560,7 @@ where
         .topology_guarantee(TopologyGuarantee::PLManifold)
         .construction_options(options)
         .build_with_kernel(&RobustKernel::new())
-        .map(delaunay::DelaunayTriangulation::into_triangulation)
+        .map(DelaunayTriangulation::into_triangulation)
         .map_err(|source| FlipWorkflowError::Construction {
             dimension: D,
             source: Box::new(source),
@@ -677,6 +687,14 @@ pub fn assert_same_topology<const D: usize>(
 ///
 /// Returns [`FlipWorkflowError::NoNondegenerateSimplex`] when no
 /// non-degenerate simplex satisfies the requested [`CandidateFilter`].
+/// The adversarial 4D and 5D clusters deliberately include thin simplices
+/// whose rounded Gram matrices have a near-zero or negative pivot. Exclude
+/// only these two factorization rejections from adversarial support selection.
+/// All other measure failures return [`FlipWorkflowError::Volume`] with the key.
+///
+/// # Panics
+///
+/// Panics if a successful measure returns a non-finite or non-positive volume.
 pub fn largest_volume_simplex<const D: usize>(
     dt: &FlipTriangulation<D>,
     filter: CandidateFilter,
@@ -687,9 +705,24 @@ pub fn largest_volume_simplex<const D: usize>(
         if !filter.accepts(&points) {
             continue;
         }
-        let Ok(volume) = simplex_volume(&points) else {
-            continue;
+        let volume = match simplex_volume(&points) {
+            Ok(volume) => volume,
+            Err(CircumcenterError::LinearAlgebraFailure {
+                source: LaError::Singular { .. } | LaError::NotPositiveSemidefinite { .. },
+            }) if matches!(D, 4 | 5) && filter == CandidateFilter::TouchesAdversarialFeature => {
+                continue;
+            }
+            Err(source) => {
+                return Err(FlipWorkflowError::Volume {
+                    simplex_key,
+                    source: Box::new(source),
+                });
+            }
         };
+        assert!(
+            volume.is_finite() && volume > 0.0,
+            "invalid volume {volume} for {simplex_key:?}"
+        );
         if largest
             .as_ref()
             .is_none_or(|(_, largest_volume)| volume.total_cmp(largest_volume).is_gt())
@@ -1041,13 +1074,6 @@ pub fn forward_k3<const D: usize>(
 /// flip does not report an inserted triangle, or
 /// [`FlipWorkflowError::InverseFlipFailed`] when the inverse triangle move
 /// fails.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "k=3 inverse roundtrips are exercised by slow 4D/5D fixture tests"
-    )
-)]
 pub fn roundtrip_k3<const D: usize>(
     dt: &mut FlipTriangulation<D>,
     ridge: RidgeHandle,
@@ -1093,13 +1119,6 @@ pub fn roundtrip_k3<const D: usize>(
 ///
 /// Returns an error when the k=3 forward flip or
 /// [`Triangulation::validate_realization`] validation fails.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "k=3 forward-only setup is exercised by high-dimensional slow benchmark fixtures"
-    )
-)]
 pub fn verify_k3_forward<const D: usize>(
     base_dt: &FlipTriangulation<D>,
     ridge: RidgeHandle,
@@ -1164,13 +1183,6 @@ pub fn verify_k2_roundtrip<const D: usize>(
 /// Returns an error when snapshotting, the k=3 roundtrip,
 /// [`Triangulation::validate_realization`] validation, or exact topology comparison
 /// fails.
-#[cfg_attr(
-    not(feature = "slow-tests"),
-    allow(
-        dead_code,
-        reason = "k=3 inverse roundtrips are exercised by slow 4D/5D fixture tests"
-    )
-)]
 pub fn verify_k3_roundtrip<const D: usize>(
     base_dt: &FlipTriangulation<D>,
     ridge: RidgeHandle,
