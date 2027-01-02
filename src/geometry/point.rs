@@ -73,7 +73,11 @@ pub(crate) struct ValidatedCoordinates<const D: usize> {
 }
 
 impl<const D: usize> ValidatedCoordinates<D> {
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured 4D and 5D circumsphere solves benefit from inlining center validation"
+    )]
+    #[inline(always)]
     pub(crate) fn try_new(mut values: [f64; D]) -> Result<Self, CoordinateValidationError> {
         for (index, coord) in values.iter_mut().enumerate() {
             if !coord.is_finite() {

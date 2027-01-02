@@ -115,6 +115,7 @@ where
         .publish())
     }
 
+    /// Recheck Level 5 before committing if evidence is absent, stale, or from another owner.
     fn certificate_for(
         triangulation: &Triangulation<K, U, V, D>,
         certificate: Option<DelaunayLevelFiveCertificate<D>>,

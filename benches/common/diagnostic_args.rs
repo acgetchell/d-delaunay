@@ -8,7 +8,8 @@ use std::{
 };
 
 /// A rejected diagnostic invocation, before starting any benchmark workload.
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum DiagnosticArgumentError {
     #[error("benchmark argument {position} must be valid UTF-8")]
     NonUtf8 { position: usize },

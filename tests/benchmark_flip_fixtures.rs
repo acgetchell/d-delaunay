@@ -315,14 +315,14 @@ fn unrepresentable_volume_is_not_a_missing_flip_candidate() {
         err,
         FlipWorkflowError::Volume {
             simplex_key: key,
-            source: Box::new(CircumcenterError::InvalidMeasure {
+            source: CircumcenterError::InvalidMeasure {
                 reason: CircumcenterFailureReason::NonFiniteMeasure {
                     measure: DegenerateMeasure::Area,
                     value: CoordinateConversionValue::NonFinite(
                         InvalidCoordinateValue::PositiveInfinity,
                     ),
                 },
-            }),
+            },
         }
     );
 }
@@ -369,7 +369,7 @@ fn rank_rejection_is_specific_to_adversarial_support_selection() {
     assert_matches!(
         largest_volume_simplex(&dt, CandidateFilter::Any),
         Err(FlipWorkflowError::Volume { simplex_key, source }) if simplex_key == *thin
-            && matches!(*source, CircumcenterError::LinearAlgebraFailure {
+            && matches!(source, CircumcenterError::LinearAlgebraFailure {
                 source: LaError::Singular { .. },
             })
     );

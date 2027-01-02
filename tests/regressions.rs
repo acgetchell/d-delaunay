@@ -49,6 +49,7 @@ use delaunay::prelude::validation::{
 use delaunay::vertex;
 
 use ciborium::Value as CborValue;
+use duplicate_cloud::{duplicate_cloud_options, expected_duplicate_cloud_ids};
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Value};
 use tracing::Level;
@@ -58,6 +59,7 @@ use uuid::Uuid;
 
 use std::array::from_fn;
 use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::env::{current_exe, var_os};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -83,8 +85,32 @@ use profiling_fixtures::{benchmark_logging, log_memory_sample, measure_construct
 pub mod bench_utils;
 #[path = "../benches/common/diagnostic_args.rs"]
 mod diagnostic_args;
+#[path = "common/duplicate_cloud.rs"]
+mod duplicate_cloud;
 #[path = "../benches/common/profiling_fixtures.rs"]
 pub mod profiling_fixtures;
+
+#[test]
+fn duplicate_cloud_distinguishes_rounded_and_exact_epsilon_ties() {
+    let vertices = [
+        vertex!([1e-6, 1e-6]).unwrap(),
+        vertex!([1.6e-6_f64.next_up(), 1.8e-6_f64.next_down()]).unwrap(),
+        vertex!([1e-6, 2e-6]).unwrap(),
+        vertex!([0.0, 0.0]).unwrap(),
+    ];
+    // The second point lies just inside the radius. The third is exactly
+    // epsilon from the first and must survive despite being near the second.
+    let expected = HashSet::from([vertices[0].uuid(), vertices[2].uuid(), vertices[3].uuid()]);
+    let dt = DelaunayTriangulation::builder(&vertices)
+        .construction_options(duplicate_cloud_options())
+        .build()
+        .unwrap();
+    assert_eq!(
+        dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>(),
+        expected
+    );
+    assert_eq!(expected_duplicate_cloud_ids(&vertices), expected);
+}
 
 #[cfg(test)]
 mod benchmark_commands {

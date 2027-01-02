@@ -610,6 +610,8 @@ where
     /// # Performance
     ///
     /// Each facet stores exactly `D` indices into the copied boundary vertices.
+    /// Construction converts each boundary vertex to exact coordinates once
+    /// and releases those temporary coordinates before certification.
     /// Certification checks each supporting plane against every source vertex
     /// outside its facet. Later queries inspect only the owned hull.
     ///
@@ -675,6 +677,8 @@ where
             }
         })?;
         let mut vertices: Vec<ConvexHullVertex<U, D>> = Vec::new();
+        // Share the hull's vertex indices so adjacent facets reuse each conversion.
+        let mut exact_vertices = Vec::new();
         let mut vertex_indices = FastHashMap::<Uuid, usize>::default();
         let mut facets = Vec::with_capacity(boundary.len());
         let mut facet_keys = FastHashSet::default();
@@ -727,6 +731,7 @@ where
                     Entry::Vacant(entry) => {
                         let index = vertices.len();
                         vertices.push(ConvexHullVertex::from(vertex));
+                        exact_vertices.push(vertex.point().coords().map(exact_coordinate));
                         entry.insert(index);
                         index
                     }
@@ -754,7 +759,8 @@ where
                 return Err(ConvexHullConstructionError::DegenerateFacet { facet_index });
             }
 
-            let centroid = facet_centroid(facet_points, &centroid_weights).map_err(|source| {
+            let exact_points = stored_indices.map(|index| &exact_vertices[index]);
+            let centroid = facet_centroid(exact_points, &centroid_weights).map_err(|source| {
                 ConvexHullConstructionError::FacetCentroid {
                     facet_index,
                     source,
@@ -769,6 +775,7 @@ where
             });
         }
 
+        drop(exact_vertices);
         if facets.is_empty() {
             return Err(ConvexHullConstructionError::InsufficientData {
                 reason: ConvexHullInsufficientDataReason::NoBoundaryFacets,
@@ -984,16 +991,18 @@ impl<U, const D: usize> ConvexHullDraft<U, D> {
     }
 }
 
+fn exact_coordinate(value: f64) -> BigRational {
+    BigRational::from_float(value).expect("finite point coordinate")
+}
+
 /// Round each exact mean once so cancellation cannot make it depend on vertex order.
 fn facet_centroid<const D: usize>(
-    points: [&Point<D>; D],
+    points: [&[BigRational; D]; D],
     weights: &[BigRational; D],
 ) -> Result<[f64; D], CoordinateConversionError> {
     let mut centroid = [0.0; D];
     for (axis, coordinate) in centroid.iter_mut().enumerate() {
-        let values = points.map(|point| {
-            BigRational::from_float(point.coords()[axis]).expect("validated convex hull point")
-        });
+        let values = points.map(|point| point[axis].clone());
         *coordinate = rational_dot(&values, weights)?.to_rounded_f64()?;
     }
     Ok(centroid)
@@ -1035,12 +1044,11 @@ fn scaled_centroid_distance_squared<U, const D: usize>(
     facet: ConvexHullFacetView<'_, U, D>,
     point: &Point<D>,
 ) -> BigRational {
-    let exact = |x| BigRational::from_float(x).expect("finite point coordinate");
     let mut squared = BigRational::ZERO;
     for (axis, &coordinate) in point.coords().iter().enumerate() {
-        let query = exact(coordinate);
+        let query = exact_coordinate(coordinate);
         let delta = facet.vertices().fold(BigRational::ZERO, |sum, vertex| {
-            sum + (&query - exact(vertex.point().coords()[axis]))
+            sum + (&query - exact_coordinate(vertex.point().coords()[axis]))
         });
         squared += &delta * &delta;
     }
@@ -1060,6 +1068,27 @@ mod tests {
     use approx::assert_relative_eq;
     use std::{assert_matches, sync::mpsc, thread};
 
+    // Recompute from each facet's own vertices, independently of the shared
+    // coordinate storage and the weighted dot product used during construction.
+    fn assert_exact_centroids<const D: usize>(hull: &ConvexHull<(), D>) {
+        let divisor = BigRational::from_integer(D.into());
+        for facet in hull.facets() {
+            for (axis, actual) in facet.facet.centroid.iter().enumerate() {
+                let sum = facet
+                    .vertices()
+                    .map(|vertex| BigRational::from_float(vertex.point().coords()[axis]).unwrap())
+                    .sum::<BigRational>();
+                let expected = (sum / &divisor).to_rounded_f64().unwrap();
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "facet {}, axis {axis}",
+                    facet.index()
+                );
+            }
+        }
+    }
+
     macro_rules! simplex_hull_test {
         ($name:ident, $dimension:literal) => {
             #[test]
@@ -1070,6 +1099,7 @@ mod tests {
                 assert_eq!(hull.dimension(), $dimension);
                 assert_eq!(hull.number_of_vertices(), $dimension + 1);
                 assert_eq!(hull.number_of_facets(), $dimension + 1);
+                assert_exact_centroids(&hull);
                 assert!(
                     hull.facets()
                         .all(|facet| facet.vertices().len() == $dimension)
@@ -1121,6 +1151,7 @@ mod tests {
                 .build()
                 .unwrap();
             let hull = ConvexHull::try_from_triangulation(&tri).unwrap();
+            assert_exact_centroids(&hull);
             let query = Point::try_new([0., -1., -1.]).unwrap();
             let nearest = hull.find_nearest_visible_facet(&query).unwrap().unwrap();
             for expected in &vertices[1..] {

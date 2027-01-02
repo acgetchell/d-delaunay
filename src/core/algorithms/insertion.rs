@@ -5063,13 +5063,33 @@ mod tests {
             StdError::source(&tds_reason).and_then(|source| source.downcast_ref::<TdsError>());
         assert_eq!(tds_error, Some(&tds_source));
 
-        let insertion_error = InsertionError::HullExtension { reason: tds_reason };
+        let insertion_error = InsertionError::HullExtension {
+            reason: tds_reason.clone(),
+        };
+        assert_eq!(
+            insertion_error_kind(&insertion_error),
+            InsertionErrorKind::HullExtension
+        );
         let insertion_source = StdError::source(&insertion_error)
             .and_then(|source| source.downcast_ref::<HullExtensionReason>());
         assert_matches!(
             insertion_source,
             Some(HullExtensionReason::Tds { source: _ })
         );
+
+        // Bootstrap can retry a geometric obstruction, but perturbing the
+        // point cannot fix a predicate failure or a broken TDS.
+        for (reason, retryable) in [
+            (HullExtensionReason::NoVisibleFacets, true),
+            (tds_reason, false),
+            (predicate_reason, false),
+        ] {
+            let stage = InitialSimplexUnexpectedInsertionStage::HullExtension { reason };
+            assert_eq!(
+                InsertionError::can_retry_initial_simplex_stage(&stage),
+                retryable
+            );
+        }
     }
 
     /// Macro to generate cavity replacement filling tests for different dimensions.
@@ -5946,6 +5966,10 @@ mod tests {
             };
             let error = InsertionError::from(cause.clone());
             assert!(!error.is_retryable());
+            assert_eq!(
+                insertion_error_kind(&error),
+                InsertionErrorKind::CavityFilling
+            );
             assert_eq!(error, InsertionError::CavityFilling { reason: cause });
         }
     }

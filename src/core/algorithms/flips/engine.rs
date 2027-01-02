@@ -1040,6 +1040,96 @@ mod tests {
 
     use std::assert_matches;
     use std::iter::once;
+
+    /// Two valid simplices on opposite sides of their shared facet.
+    fn flip_trial_pair<const D: usize>() -> (Tds<(), (), D>, SimplexKey, SimplexKey) {
+        let mut tds: Tds<(), (), D> = Tds::empty();
+        let vertices = insert_standard_simplex_vertices(&mut tds);
+        let mut neighbor_vertices = vertices[..D].to_vec();
+        let simplex_key = tds
+            .insert_simplex_with_mapping(Simplex::try_new_with_data(vertices, None).unwrap())
+            .unwrap();
+        let mut reflected = [0.0; D];
+        reflected[D - 1] = -1.0;
+        neighbor_vertices.push(
+            tds.insert_vertex_with_mapping(vertex!(reflected).unwrap())
+                .unwrap(),
+        );
+        // Opposite sides of the shared facet need opposite facet orderings.
+        neighbor_vertices.swap(0, 1);
+        let neighbor_key = tds
+            .insert_simplex_with_mapping(
+                Simplex::try_new_with_data(neighbor_vertices, None).unwrap(),
+            )
+            .unwrap();
+        tds.assign_neighbors().unwrap();
+        tds.is_valid().unwrap();
+        (tds, simplex_key, neighbor_key)
+    }
+
+    /// A retired key must leave both storage and all neighbor lists.
+    fn assert_flip_trial_rejects_removed_neighbor<const D: usize>() {
+        let (tds, simplex_key, neighbor_key) = flip_trial_pair::<D>();
+        validate_flip_trial_cavity(&tds, &[simplex_key], &[], &[]).unwrap();
+        assert_eq!(
+            validate_flip_trial_cavity(&tds, &[simplex_key], &[], &[neighbor_key]),
+            Err(TdsValidationFailure::RemovedSimplexStillPresent {
+                simplex_key: neighbor_key,
+            })
+        );
+
+        let simplex = tds.simplex(simplex_key).unwrap();
+        assert_eq!(simplex.neighbor_key(D), Some(Some(neighbor_key)));
+        validate_flip_trial_simplex_neighbors(&tds, simplex_key, simplex, &[]).unwrap();
+        let neighbor = tds.simplex(neighbor_key).unwrap();
+        validate_flip_trial_simplex_neighbors(&tds, neighbor_key, neighbor, &[]).unwrap();
+
+        assert_eq!(
+            validate_flip_trial_simplex_neighbors(&tds, simplex_key, simplex, &[neighbor_key]),
+            Err(TdsValidationFailure::InvalidNeighbors {
+                reason: NeighborValidationError::ReferencedRemovedNeighbor {
+                    simplex_key,
+                    simplex_uuid: simplex.uuid(),
+                    facet_index: D,
+                    neighbor_key,
+                },
+            })
+        );
+        tds.is_valid().unwrap();
+    }
+
+    /// A live neighbor cannot serve as the incident simplex of the opposite vertex.
+    fn assert_flip_trial_checks_vertex_incidence<const D: usize>() {
+        let (mut tds, simplex_key, neighbor_key) = flip_trial_pair::<D>();
+        let simplex = tds.simplex(simplex_key).unwrap();
+        let opposite = simplex.vertices()[D];
+        let repeated = simplex.vertices()[0];
+        let mut malformed = simplex.clone();
+        malformed.clear_vertex_keys();
+        for &vertex in &simplex.vertices()[..D] {
+            malformed.push_vertex_key(vertex);
+        }
+        malformed.push_vertex_key(repeated);
+        assert_eq!(
+            validate_flip_trial_simplex_vertices(&tds, simplex_key, &malformed),
+            Err(TdsValidationFailure::RepeatedSimplexVertex {
+                simplex_key,
+                vertex_key: repeated,
+            })
+        );
+
+        tds.vertex_mut_for_test(opposite)
+            .unwrap()
+            .set_incident_simplex(Some(neighbor_key));
+        assert_eq!(
+            validate_flip_trial_simplex(&tds, simplex_key, &[]),
+            Err(TdsValidationFailure::IncidentSimplexMismatch {
+                vertex_key: opposite,
+                simplex_key: neighbor_key,
+            })
+        );
+    }
+
     /// A flip trial must reject a missing UUID mapping even when the simplex geometry is valid.
     fn assert_flip_trial_rejects_missing_mapping<const D: usize>(entity: EntityKind) {
         let mut tds: Tds<(), (), D> = Tds::empty();
@@ -1149,50 +1239,6 @@ mod tests {
         for (key, simplex) in tds.simplices() {
             validate_flip_trial_simplex_neighbors(&tds, key, simplex, &[]).unwrap();
         }
-    }
-
-    /// Checks that a retired key cannot remain linked even while still in storage.
-    fn assert_flip_trial_rejects_removed_neighbor<const D: usize>() {
-        let mut tds: Tds<(), (), D> = Tds::empty();
-        let vertices = insert_standard_simplex_vertices(&mut tds);
-        let mut neighbor_vertices = vertices[..D].to_vec();
-        let simplex_key = tds
-            .insert_simplex_with_mapping(Simplex::try_new_with_data(vertices, None).unwrap())
-            .unwrap();
-        let mut reflected = [0.0; D];
-        reflected[D - 1] = -1.0;
-        neighbor_vertices.push(
-            tds.insert_vertex_with_mapping(vertex!(reflected).unwrap())
-                .unwrap(),
-        );
-        // Opposite sides of the shared facet need opposite facet orderings.
-        neighbor_vertices.swap(0, 1);
-        let neighbor_key = tds
-            .insert_simplex_with_mapping(
-                Simplex::try_new_with_data(neighbor_vertices, None).unwrap(),
-            )
-            .unwrap();
-        tds.assign_neighbors().unwrap();
-        tds.is_valid().unwrap();
-
-        let simplex = tds.simplex(simplex_key).unwrap();
-        assert_eq!(simplex.neighbor_key(D), Some(Some(neighbor_key)));
-        validate_flip_trial_simplex_neighbors(&tds, simplex_key, simplex, &[]).unwrap();
-        let neighbor = tds.simplex(neighbor_key).unwrap();
-        validate_flip_trial_simplex_neighbors(&tds, neighbor_key, neighbor, &[]).unwrap();
-
-        assert_eq!(
-            validate_flip_trial_simplex_neighbors(&tds, simplex_key, simplex, &[neighbor_key]),
-            Err(TdsValidationFailure::InvalidNeighbors {
-                reason: NeighborValidationError::ReferencedRemovedNeighbor {
-                    simplex_key,
-                    simplex_uuid: simplex.uuid(),
-                    facet_index: D,
-                    neighbor_key,
-                },
-            })
-        );
-        tds.is_valid().unwrap();
     }
 
     /// A wrong mirror slot must identify both neighbors and preserve the original parity failure.
@@ -1343,6 +1389,11 @@ mod tests {
                 #[test]
                 fn [<flip_trial_rejects_removed_neighbor_ $dim d>]() {
                     assert_flip_trial_rejects_removed_neighbor::<$dim>();
+                }
+
+                #[test]
+                fn [<flip_trial_checks_vertex_incidence_ $dim d>]() {
+                    assert_flip_trial_checks_vertex_incidence::<$dim>();
                 }
             }
         };

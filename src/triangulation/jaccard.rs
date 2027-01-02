@@ -735,6 +735,7 @@ mod tests {
         assert_matches!(err, FacetError::BoundaryFacetRetrievalFailed { .. });
     }
 
+    /// Counts up to and including 2^53 convert exactly, but the next integer would round.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn jaccard_counts_require_exact_integer_conversion() {

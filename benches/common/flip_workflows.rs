@@ -169,7 +169,16 @@ pub enum FlipWorkflowError {
         simplex_key: SimplexKey,
         /// Original measure failure.
         #[source]
-        source: Box<CircumcenterError>,
+        source: CircumcenterError,
+    },
+
+    /// A successful measure must still be suitable for ranking flip supports.
+    #[error("invalid volume {volume} for flip support {simplex_key:?}")]
+    InvalidVolume {
+        /// Simplex whose measure violated the positive finite volume contract.
+        simplex_key: SimplexKey,
+        /// Value returned by the measurement.
+        volume: f64,
     },
 
     /// No non-degenerate simplex satisfied the selection policy.
@@ -692,9 +701,8 @@ pub fn assert_same_topology<const D: usize>(
 /// only these two factorization rejections from adversarial support selection.
 /// All other measure failures return [`FlipWorkflowError::Volume`] with the key.
 ///
-/// # Panics
-///
-/// Panics if a successful measure returns a non-finite or non-positive volume.
+/// Returns [`FlipWorkflowError::InvalidVolume`] if a successful measure
+/// yields a non-finite or non-positive value.
 pub fn largest_volume_simplex<const D: usize>(
     dt: &FlipTriangulation<D>,
     filter: CandidateFilter,
@@ -706,7 +714,13 @@ pub fn largest_volume_simplex<const D: usize>(
             continue;
         }
         let volume = match simplex_volume(&points) {
-            Ok(volume) => volume,
+            Ok(volume) if volume.is_finite() && volume > 0.0 => volume,
+            Ok(volume) => {
+                return Err(FlipWorkflowError::InvalidVolume {
+                    simplex_key,
+                    volume,
+                });
+            }
             Err(CircumcenterError::LinearAlgebraFailure {
                 source: LaError::Singular { .. } | LaError::NotPositiveSemidefinite { .. },
             }) if matches!(D, 4 | 5) && filter == CandidateFilter::TouchesAdversarialFeature => {
@@ -715,14 +729,10 @@ pub fn largest_volume_simplex<const D: usize>(
             Err(source) => {
                 return Err(FlipWorkflowError::Volume {
                     simplex_key,
-                    source: Box::new(source),
+                    source,
                 });
             }
         };
-        assert!(
-            volume.is_finite() && volume > 0.0,
-            "invalid volume {volume} for {simplex_key:?}"
-        );
         if largest
             .as_ref()
             .is_none_or(|(_, largest_volume)| volume.total_cmp(largest_volume).is_gt())

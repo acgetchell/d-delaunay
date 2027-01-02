@@ -5,6 +5,7 @@
 use crate::bench_utils::OrAbort;
 use delaunay::prelude::geometry::Point;
 
+/// Abort setup if a fixture supplies a non-finite coordinate.
 pub fn finite_point<const D: usize>(coords: [f64; D]) -> Point<D> {
     Point::try_new(coords).or_abort()
 }

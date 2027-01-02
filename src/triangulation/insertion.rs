@@ -174,6 +174,7 @@ fn retryable_conflict_trace_detail(error: &InsertionError) -> Option<impl Displa
     }))
 }
 
+/// Classify cavity failures for tracing without formatting the full conflict.
 #[cfg(debug_assertions)]
 const fn conflict_category(error: &ConflictError) -> &'static str {
     match error {
@@ -3136,6 +3137,7 @@ mod tests {
         assert_eq!(conflict_simplices.len(), 19);
     }
 
+    /// A formatting callback may reenter the collector without deadlocking.
     #[test]
     fn duplicate_detection_debug_releases_lock_before_calling_writer() {
         struct InspectWriter<'a>(&'a DuplicateDetectionCollector);
@@ -3160,6 +3162,7 @@ mod tests {
         .unwrap();
     }
 
+    /// A poisoned lock must not erase the last shared metrics snapshot.
     #[test]
     fn duplicate_detection_recovers_the_last_shared_snapshot_after_worker_panic() {
         let collector = DuplicateDetectionCollector::default();
@@ -3869,6 +3872,7 @@ mod tests {
         assert_eq!(tri.number_of_simplices(), 1);
     }
 
+    /// Repair must visit both replacements in the order produced by a boundary split.
     #[test]
     fn boundary_split_repair_seeds_follow_replacement_order_2d() {
         let vertices = standard_simplex_vertices::<2>();
@@ -3898,6 +3902,7 @@ mod tests {
         tri.validate_realization().unwrap();
     }
 
+    /// A surviving neighbor seeds repair but needs no new realization check.
     #[test]
     fn hull_realization_excludes_the_surviving_repair_neighbor_3d() {
         let tds = build_initial_simplex::<(), (), 3>(&standard_simplex_vertices::<3>()).unwrap();
@@ -3920,6 +3925,7 @@ mod tests {
         tri.validate_realization().unwrap();
     }
 
+    /// Filtering retired keys must preserve the buffer and repeated live entries.
     #[test]
     fn live_replacements_reuse_storage_and_preserve_multiplicity_2d() {
         let tds = build_initial_simplex::<(), (), 2>(&standard_simplex_vertices::<2>()).unwrap();

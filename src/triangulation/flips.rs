@@ -1134,11 +1134,13 @@ mod tests {
         check_flip_audit_rollback(None);
     }
 
+    /// Global validation must catch defects beyond the modified simplices.
     #[test]
     fn forced_global_flip_audit_catches_an_isolated_vertex_outside_the_local_scope() {
         check_flip_audit_rollback(Some(ValidationPolicy::Always));
     }
 
+    /// Check that a failed topology audit restores the entire pre-flip owner.
     fn check_flip_audit_rollback(policy: Option<ValidationPolicy>) {
         let vertices = vec![
             vertex!([0.0, 0.0]).unwrap(),

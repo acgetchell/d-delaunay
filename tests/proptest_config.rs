@@ -15,6 +15,7 @@ use std::env;
 use std::process::Command;
 
 const CHILD_EXPECTED_CASES: &str = "DELAUNAY_PROPTEST_CONFIG_CHILD_EXPECTED_CASES";
+const REPOSITORY_WRAPPER_TEST: &str = "repository_wrapper_runs_with_shared_configuration";
 const LOCAL_DEFAULT_CASES: u32 = 12;
 
 thread_local! {
@@ -36,9 +37,13 @@ repo_proptest! {
 
 #[test]
 fn repository_wrapper_runs_with_shared_configuration() {
-    CASES_RUN.set(0);
-    count_repository_cases();
-    assert_eq!(CASES_RUN.get(), repository_default().cases);
+    assert_cases_in_isolated_process(
+        REPOSITORY_WRAPPER_TEST,
+        repository_default,
+        count_repository_cases,
+        env::var("PROPTEST_CASES").ok().as_deref(),
+        repository_default().cases,
+    );
 }
 
 #[test]
@@ -53,13 +58,31 @@ fn malformed_cases_cannot_silently_select_a_different_budget() {
     }
 }
 
+fn isolated_test(test_name: &str) -> Command {
+    let executable = env::current_exe().expect("current integration-test executable");
+    let mut command = Command::new(executable);
+    command.args(["--exact", test_name, "--nocapture"]);
+    command
+}
+
+#[test]
+fn case_counting_works_with_fork_and_timeout_overrides() {
+    for (fork, timeout) in [("true", "0"), ("false", "10000")] {
+        let output = isolated_test(REPOSITORY_WRAPPER_TEST)
+            .env("PROPTEST_CASES", "3")
+            .env("PROPTEST_FORK", fork)
+            .env("PROPTEST_TIMEOUT", timeout)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "case counting failed with fork={fork}, timeout={timeout}: {output:?}"
+        );
+    }
+}
+
 fn assert_invalid_cases(raw: &str) {
-    let output = Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "repository_wrapper_runs_with_shared_configuration",
-            "--nocapture",
-        ])
+    let output = isolated_test(REPOSITORY_WRAPPER_TEST)
         .env("PROPTEST_CASES", raw)
         .output()
         .unwrap();
@@ -105,13 +128,12 @@ fn assert_cases_in_isolated_process(
         return;
     }
 
-    let test_executable =
-        env::current_exe().expect("the current integration-test executable must exist");
-    let mut command = Command::new(test_executable);
+    let mut command = isolated_test(test_name);
     command
-        .arg("--exact")
-        .arg(test_name)
-        .arg("--nocapture")
+        // Only the counting probes require each case to run on the thread
+        // that reads CASES_RUN. A nonzero timeout also enables forking.
+        .env_remove("PROPTEST_FORK")
+        .env_remove("PROPTEST_TIMEOUT")
         .env(CHILD_EXPECTED_CASES, expected_cases.to_string());
     if let Some(proptest_cases) = proptest_cases {
         command.env("PROPTEST_CASES", proptest_cases);

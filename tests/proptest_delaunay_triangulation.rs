@@ -33,6 +33,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "common/duplicate_cloud.rs"]
+mod duplicate_cloud;
 #[path = "common/owner_snapshot.rs"]
 mod owner_snapshot;
 #[macro_use]
@@ -55,6 +57,7 @@ use delaunay::prelude::insertion::{InsertionError, InsertionOutcome};
 use delaunay::prelude::validation::ValidationPolicy;
 use delaunay::{vertex, vertices_from_points};
 
+use duplicate_cloud::{duplicate_cloud_options, expected_duplicate_cloud_ids};
 use la_stack::{BigInt, BigRational};
 use num_traits::{One, Zero};
 use owner_snapshot::{FailureSnapshot, snapshot_failure_state};
@@ -1388,9 +1391,10 @@ macro_rules! gen_high_dim_delaunay_smoke {
 
                     let cloud_vertices =
                         vertices_from_points(&cloud_points);
-                    let options = ConstructionOptions::default()
-                        .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
-                    let cloud_dt = match DelaunayTriangulation::builder(&cloud_vertices).construction_options(options).build() {
+                    let cloud_dt = match DelaunayTriangulation::builder(&cloud_vertices)
+                        .construction_options(duplicate_cloud_options())
+                        .build()
+                    {
                         Ok(dt) => dt,
                         Err(err) => {
                             stats.duplicate_cloud_failures += 1;
@@ -2035,10 +2039,8 @@ macro_rules! gen_duplicate_cloud_test {
                         target: "delaunay::proptest::coverage", tracing::Level::INFO,
                         message, dim, points, unique, kept_vertices, build_elapsed
                     )).then(Instant::now);
-                    let options = ConstructionOptions::default()
-                        .with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
                     let dt = DelaunayTriangulation::builder(&vertices)
-                        .construction_options(options)
+                        .construction_options(duplicate_cloud_options())
                         .build()
                         .map_err(|error| TestCaseError::fail(format!(
                             "{}D duplicate-cloud construction failed: {error:?}",
@@ -2055,20 +2057,9 @@ macro_rules! gen_duplicate_cloud_test {
                         );
                     }
 
-                    // The first occurrence wins before insertion ordering. Use
-                    // independent Euclidean distances instead of the grid index.
-                    let mut expected: Vec<&Vertex<(), $dim>> = Vec::new();
-                    for vertex in &vertices {
-                        if expected.iter().all(|other| {
-                            vertex.point().coords().iter().zip(other.point().coords())
-                                .fold(0.0_f64, |r, (x, y)| r.hypot(x - y)) >= 1e-6
-                        }) {
-                            expected.push(vertex);
-                        }
-                    }
                     prop_assert_eq!(
                         dt.vertices().map(|(_, v)| v.uuid()).collect::<HashSet<_>>(),
-                        expected.iter().map(|v| v.uuid()).collect::<HashSet<_>>()
+                        expected_duplicate_cloud_ids(&vertices)
                     );
 
                     // Structural/topological validity (Levels 1–3) for kept subset
@@ -2140,11 +2131,8 @@ fn duplicate_cloud_4d_ignores_geometrically_unavailable_inverse_flips() {
     ]
     .map(|coords| Point::try_new(coords).expect("finite point coordinates"));
     let vertices = vertices_from_points(&points);
-    let options =
-        ConstructionOptions::default().with_dedup_policy(DedupPolicy::try_epsilon(1e-6).unwrap());
-
     let dt = DelaunayTriangulation::builder(&vertices)
-        .construction_options(options)
+        .construction_options(duplicate_cloud_options())
         .build()
         .expect("the globally Delaunay duplicate cloud should publish");
 

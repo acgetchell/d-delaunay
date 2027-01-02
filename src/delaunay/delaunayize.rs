@@ -773,6 +773,7 @@ where
     U: Clone + PartialEq,
     V: Clone,
 {
+    /// Bind rebuild operations here so ordinary flip repair need not clone payloads.
     const fn new() -> Self {
         Self {
             snapshot: snapshot_rebuild_state,
